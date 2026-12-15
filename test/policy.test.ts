@@ -280,7 +280,7 @@ describe("agent", () => {
     expect(runs[0].error).toContain("model unavailable");
   });
 
-  it("on shutdown, places no more tasks, and waits for a running agent and for the starts under way", async () => {
+  it("on shutdown, places and sends no more tasks, and waits for a running agent and for the starts already sent", async () => {
     let answer!: () => void;
     const thinking = new Promise<void>((r) => (answer = r));
     const steps = [call(["set_user_quota", { user: "alice", maxCores: null, reason: "lift the limit" }]), say("Lifted.")];
@@ -295,11 +295,18 @@ describe("agent", () => {
     c.slaim.store.setUserQuota("alice", 0.5); // alice's job cannot start until the agent lifts this
     await c.api("alice", "POST", "/api/jobs", job(1));
     const realStart = c.executor.startTask.bind(c.executor);
-    c.executor.startTask = async (...args) => {
-      await new Promise((r) => setTimeout(r, 30)); // a start takes a moment
-      return realStart(...args);
+    const moment = () => new Promise((r) => setTimeout(r, 30));
+    c.executor.startTask = async (target, spec, stillWanted) => {
+      if (spec.runDir === "2-0") {
+        const sent = await realStart(target, spec, stillWanted); // sent at once; the answer takes a moment
+        await moment();
+        return sent;
+      }
+      await moment(); // waits for a free session to the worker
+      return realStart(target, spec, stillWanted);
     };
-    await c.api("bob", "POST", "/api/jobs", job(1)); // bob's task is being started
+    await c.api("bob", "POST", "/api/jobs", job(1)); // task 2: its start command is sent
+    await c.api("bob", "POST", "/api/jobs", job(1, { tasks: [{ command: "./other" }] })); // task 3: its start is queued
     await c.api("alice", "POST", "/api/requests", { text: "please lift my quota" });
 
     const stopped = c.slaim.stop(); // the agent is still thinking
@@ -307,9 +314,13 @@ describe("agent", () => {
     await stopped; // must not close the database under the agent or under the start
 
     const again = testCluster({ dataDir: c.config.dataDir, executor: c.executor });
-    // The start under way was awaited and confirmed before the database closed.
+    // The start already sent was awaited and confirmed before the database closed.
     expect(again.slaim.store.getTask(2)!).toMatchObject({ state: "running", machine: "m1" });
     expect(again.slaim.store.getTask(2)!.startedAt).not.toBeNull();
+    // The queued start was never sent (its task could not have fetched inputs): the task waits again.
+    expect(again.slaim.store.getTask(3)!).toMatchObject({ state: "lost", machine: null, attempt: 1 });
+    expect(c.executor.task("3-0")).toBeUndefined();
+    expect(again.slaim.store.pendingKills("m1")).toEqual([]);
     // The agent finished its work, but the task it made room for was not started by a head on its way out...
     expect(again.slaim.store.getUser("alice")!.quotaCores).toBeNull();
     expect(again.slaim.store.getTask(1)!.state).toBe("pending");
@@ -317,6 +328,8 @@ describe("agent", () => {
     // ...it starts when the head runs again.
     await again.tick();
     expect(again.slaim.store.getTask(1)!).toMatchObject({ state: "running", machine: "m1" });
+    expect(again.slaim.store.getTask(3)!).toMatchObject({ state: "running", machine: "m1" });
+    expect(c.executor.task("3-1")).toBeDefined();
     await again.slaim.stop();
   });
 

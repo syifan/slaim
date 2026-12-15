@@ -118,12 +118,23 @@ export interface Placement {
 export const groupKey = (t: { jobId: number; fingerprint: string }) => `${t.jobId}|${t.fingerprint}`;
 
 /**
- * Reduces a command line to its executable and argument structure, so runs of
- * the same program with different values share a fingerprint:
- * `OMP=4 ./sim --size 100 in.txt` → `./sim --size _ _`.
+ * Reduces a command line to its executables and argument structure, so runs
+ * of the same program with different values share a fingerprint:
+ * `OMP=4 ./sim --size 100 in.txt` → `./sim --size _ _`. A line of several
+ * commands (`curl … -o sim && chmod +x sim && ./sim --size 100`) keeps the
+ * executable of each. This is no shell parser: it splits at `&&`, `||`, `;`
+ * and `|` wherever they stand.
  */
 export function fingerprint(command: string): string {
-  const tokens = command.trim().split(/\s+/);
+  return command
+    .split(/(&&|\|\||;|\|)/)
+    .map((part, i) => (i % 2 === 1 ? part : fingerprintSimple(part.trim()))) // operators are at the odd places
+    .filter((part) => part !== "")
+    .join(" ");
+}
+
+function fingerprintSimple(command: string): string {
+  const tokens = command.split(/\s+/);
   while (tokens.length > 1 && /^\w+=/.test(tokens[0]!)) tokens.shift();
   return tokens
     .map((token, i) => {

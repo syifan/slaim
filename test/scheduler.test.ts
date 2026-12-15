@@ -1,3 +1,4 @@
+import { PULL_AND_RUN_EXAMPLE } from "../src/instructions.ts";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_PARAMS,
@@ -69,6 +70,16 @@ describe("fingerprint", () => {
     expect(fingerprint("./sim --size 200 --mode=slow other.txt")).toBe(fingerprint("./sim --size 100 --mode=fast in.txt"));
     expect(fingerprint("OMP_NUM_THREADS=4  ./sim -v")).toBe("./sim -v");
     expect(fingerprint("./other --size 100")).not.toBe(fingerprint("./sim --size 100"));
+  });
+
+  it("keeps the executable of every command of a line", () => {
+    expect(fingerprint("cd run; A=1 ./sim --size 100 | tee log || exit 3;")).toBe("cd _ ; ./sim --size _ | tee _ || exit _ ;");
+    // The documented way to fetch a program and run it: the program run at the end counts.
+    const pullAndRun = (program: string, size: number) =>
+      fingerprint(PULL_AND_RUN_EXAMPLE.replaceAll("sim", program).replace("--size 64", `--size ${size}`));
+    expect(pullAndRun("sim", 64)).toBe("curl -fsS -H _ _ _ -o _ _ && chmod _ _ && ./sim --size _ _ _");
+    expect(pullAndRun("sim", 128)).toBe(pullAndRun("sim", 64));
+    expect(pullAndRun("solver", 64)).not.toBe(pullAndRun("sim", 64));
   });
 });
 

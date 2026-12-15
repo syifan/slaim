@@ -98,8 +98,9 @@ export class Dispatcher {
   }
 
   /**
-   * Stops placing tasks, for good: the head is shutting down. Starts already
-   * under way go on; waiting tasks stay queued for the next run of the head.
+   * Stops placing tasks, for good: the head is shutting down. Start commands
+   * already sent are seen through; starts not sent yet are given up, and
+   * their tasks, like all waiting tasks, are left for the next run of the head.
    */
   pause(): void {
     this.paused = true;
@@ -127,13 +128,14 @@ export class Dispatcher {
   private async start(task: Task, machine: Machine): Promise<void> {
     const job = this.store.getJob(task.jobId)!;
     const dir = runDir(task);
-    const stillWanted = () => {
-      const current = this.store.getTask(task.id);
-      return current?.state === "running" && current.attempt === task.attempt;
+    const current = () => {
+      const now = this.store.getTask(task.id);
+      return now?.state === "running" && now.attempt === task.attempt;
     };
     try {
       // A start can wait for a connection to its worker. If the task was
-      // cancelled or requeued by the time its turn comes, nothing is sent.
+      // cancelled or requeued by the time its turn comes, or the head is
+      // shutting down (the task could not fetch its inputs), nothing is sent.
       const sent = await this.executor.startTask(
         targetOf(machine),
         {
@@ -150,9 +152,14 @@ export class Dispatcher {
             SLAIM_ARCH: machine.arch ?? "",
           },
         },
-        stillWanted,
+        () => !this.paused && current(),
       );
-      if (!sent) return;
+      if (!sent) {
+        // Nothing ran. If the task is still on this attempt, it was the
+        // shutdown that stopped it: it waits for the next run of the head.
+        this.store.loseTask(task, { kill: false });
+        return;
+      }
     } catch (e) {
       const message = `starting task ${task.id} failed: ${(e as Error).message}`;
       console.error(`${machine.name}: ${message}`);
@@ -169,7 +176,7 @@ export class Dispatcher {
       }
       return;
     }
-    if (stillWanted()) this.store.confirmTaskStart(task.id);
+    if (current()) this.store.confirmTaskStart(task.id);
     else if (this.store.isRegistered(machine)) this.store.addKill(machine.name, dir); // cancelled or requeued while it was starting
   }
 }
