@@ -1,6 +1,6 @@
 import { tool } from "ai";
 import { z } from "zod";
-import type { Store } from "../db.ts";
+import { capacity, type Store } from "../db.ts";
 
 const reason = z.string().min(1).describe("Why you make this change. Shown to users and admins.");
 const fail = (error: string) => ({ ok: false as const, error });
@@ -20,9 +20,9 @@ export function snapshot(store: Store) {
         arch: m.arch,
         labels: m.labels,
         preference: m.preference,
-        cores: m.capCores ?? m.cores,
-        memoryMb: Math.round(m.capMemoryMb ?? m.memoryMb ?? 0),
-        gpus: m.capGpus ?? m.gpus,
+        cores: capacity(m).cores,
+        memoryMb: Math.round(capacity(m).memoryMb),
+        gpus: capacity(m).gpus,
         runningTasks: here.length,
         coresInUse: here.reduce((n, t) => n + t.job.cores, 0),
         measuredLoad: m.load1,
@@ -66,10 +66,19 @@ export function snapshot(store: Store) {
  * file.
  */
 export function agentTools(store: Store, runId: number) {
-  const log = (action: string, detail: Record<string, unknown>, why: string) => {
-    store.logAgentAction(runId, action, detail, why);
-    return { ok: true as const };
-  };
+  /**
+   * Makes one change together with its log entry, or neither: no change
+   * without a recorded reason. `apply` returns the details to log, or a
+   * message if the change cannot be made.
+   */
+  const change = (action: string, why: string, apply: () => Record<string, unknown> | string) =>
+    store.transaction(() => {
+      const detail = apply();
+      if (typeof detail === "string") return fail(detail);
+      store.logAgentAction(runId, action, detail, why);
+      return { ok: true as const, ...detail };
+    });
+
   return {
     query_state: tool({
       description: "Current machines, unfinished jobs, users and quotas, reservations, scheduler parameters and open requests.",
@@ -99,11 +108,12 @@ export function agentTools(store: Store, runId: number) {
     set_job_priority: tool({
       description: "Set a job's priority (-100 to 100, default 0). Higher runs first.",
       inputSchema: z.object({ jobId: z.number().int(), priority: z.number().int().min(-100).max(100), reason }),
-      execute: async ({ jobId, priority, reason }) => {
-        const before = store.getJob(jobId)?.priority;
-        if (!store.setJobPriority(jobId, priority)) return fail(`no job ${jobId}`);
-        return log("set_job_priority", { jobId, priority, before }, reason);
-      },
+      execute: async ({ jobId, priority, reason }) =>
+        change("set_job_priority", reason, () => {
+          const before = store.getJob(jobId)?.priority;
+          if (!store.setJobPriority(jobId, priority)) return `no job ${jobId}`;
+          return { jobId, priority, before };
+        }),
     }),
     create_reservation: tool({
       description:
@@ -115,48 +125,51 @@ export function agentTools(store: Store, runId: number) {
         endsAt: z.iso.datetime({ offset: true }).describe("ISO 8601 time."),
         reason,
       }),
-      execute: async ({ machine, user, startsAt, endsAt, reason }) => {
-        const start = startsAt ? Date.parse(startsAt) : Date.now();
-        const end = Date.parse(endsAt);
-        if (!store.getMachine(machine)) return fail(`no machine ${machine}`);
-        const owner = store.getUser(user);
-        if (!owner) return fail(`no user ${user}`);
-        if (end <= start || end <= Date.now()) return fail("the window must end after it starts and in the future");
-        const clash = store
-          .activeReservations()
-          .find((r) => r.machine === machine && r.user !== owner.login && r.startsAt < end && start < r.endsAt);
-        if (clash) return fail(`overlaps reservation ${clash.id} of ${clash.user}`);
-        const id = store.addReservation({ machine, user: owner.login, startsAt: start, endsAt: end, reason });
-        return { ...log("create_reservation", { reservationId: id, machine, user: owner.login, startsAt: start, endsAt: end }, reason), reservationId: id };
-      },
+      execute: async ({ machine, user, startsAt: from, endsAt: until, reason }) =>
+        change("create_reservation", reason, () => {
+          const startsAt = from ? Date.parse(from) : Date.now();
+          const endsAt = Date.parse(until);
+          if (!store.getMachine(machine)) return `no machine ${machine}`;
+          const owner = store.getUser(user);
+          if (!owner) return `no user ${user}`;
+          if (endsAt <= startsAt || endsAt <= Date.now()) return "the window must end after it starts and in the future";
+          const clash = store
+            .activeReservations()
+            .find((r) => r.machine === machine && r.user !== owner.login && r.startsAt < endsAt && startsAt < r.endsAt);
+          if (clash) return `overlaps reservation ${clash.id} of ${clash.user}`;
+          const reservationId = store.addReservation({ machine, user: owner.login, startsAt, endsAt, reason });
+          return { reservationId, machine, user: owner.login, startsAt, endsAt };
+        }),
     }),
     cancel_reservation: tool({
       description: "Cancel a reservation that has not ended.",
       inputSchema: z.object({ reservationId: z.number().int(), reason }),
-      execute: async ({ reservationId, reason }) => {
-        if (!store.cancelReservation(reservationId)) return fail(`no active reservation ${reservationId}`);
-        return log("cancel_reservation", { reservationId }, reason);
-      },
+      execute: async ({ reservationId, reason }) =>
+        change("cancel_reservation", reason, () =>
+          store.cancelReservation(reservationId) ? { reservationId } : `no active reservation ${reservationId}`,
+        ),
     }),
     set_machine_preference: tool({
       description: "Set how eagerly a machine is used (integer, default 0). A task goes to the fitting machine with the highest preference.",
       inputSchema: z.object({ machine: z.string(), preference: z.number().int().min(-100).max(100), reason }),
-      execute: async ({ machine, preference, reason }) => {
-        const before = store.getMachine(machine)?.preference;
-        if (before === undefined) return fail(`no machine ${machine}`);
-        store.updateMachine(machine, { preference });
-        return log("set_machine_preference", { machine, preference, before }, reason);
-      },
+      execute: async ({ machine, preference, reason }) =>
+        change("set_machine_preference", reason, () => {
+          const before = store.getMachine(machine)?.preference;
+          if (before === undefined) return `no machine ${machine}`;
+          store.updateMachine(machine, { preference });
+          return { machine, preference, before };
+        }),
     }),
     set_user_quota: tool({
       description: "Limit the total cores a user's running tasks may hold, or pass null to lift the limit.",
       inputSchema: z.object({ user: z.string(), maxCores: z.number().positive().nullable(), reason }),
-      execute: async ({ user, maxCores, reason }) => {
-        const u = store.getUser(user);
-        if (!u) return fail(`no user ${user}`);
-        store.setUserQuota(u.login, maxCores);
-        return log("set_user_quota", { user: u.login, maxCores, before: u.quotaCores }, reason);
-      },
+      execute: async ({ user, maxCores, reason }) =>
+        change("set_user_quota", reason, () => {
+          const u = store.getUser(user);
+          if (!u) return `no user ${user}`;
+          store.setUserQuota(u.login, maxCores);
+          return { user: u.login, maxCores, before: u.quotaCores };
+        }),
     }),
     set_scheduler_params: tool({
       description:
@@ -168,18 +181,16 @@ export function agentTools(store: Store, runId: number) {
         maxLoadFactor: z.number().positive().optional(),
         reason,
       }),
-      execute: async ({ reason, ...changes }) => {
-        const before = store.getParams();
-        return log("set_scheduler_params", { before, after: store.setParams(changes) }, reason);
-      },
+      execute: async ({ reason, ...changes }) =>
+        change("set_scheduler_params", reason, () => ({ before: store.getParams(), after: store.setParams(changes) })),
     }),
     resolve_request: tool({
       description: "Close a user's request: 'done' if you did what it asks, 'declined' if not. The reason is shown to the user.",
       inputSchema: z.object({ requestId: z.number().int(), status: z.enum(["done", "declined"]), reason }),
-      execute: async ({ requestId, status, reason }) => {
-        if (!store.resolveRequest(requestId, status, reason, runId)) return fail(`no open request ${requestId}`);
-        return log("resolve_request", { requestId, status }, reason);
-      },
+      execute: async ({ requestId, status, reason }) =>
+        change("resolve_request", reason, () =>
+          store.resolveRequest(requestId, status, reason, runId) ? { requestId, status } : `no open request ${requestId}`,
+        ),
     }),
   };
 }

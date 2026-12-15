@@ -222,6 +222,30 @@ describe("agent", () => {
     expect((await c.api("alice", "GET", "/api/tasks/2")).body.machine).toBe("arm");
   });
 
+  it("makes no change whose reason could not be logged", async () => {
+    const model = scripted(
+      call(
+        ["set_job_priority", { jobId: 1, priority: 70, reason: "urgent" }],
+        ["set_user_quota", { user: "bob", maxCores: 2, reason: "limit bob" }],
+        ["set_scheduler_params", { slowStartTasks: 9, reason: "faster" }],
+      ),
+      say("Tried."),
+    );
+    const c = testCluster({ model });
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    c.slaim.store.logAgentAction = () => {
+      throw new Error("database is full");
+    };
+    await c.api("alice", "POST", "/api/requests", { text: "make job 1 urgent" });
+    await c.slaim.policy.idle();
+    expect(model.doGenerateCalls).toHaveLength(2);
+    expect(shown(model, 1)).toContain("database is full");
+    expect(c.slaim.store.getJob(1)!.priority).toBe(0);
+    expect(c.slaim.store.getUser("bob")!.quotaCores).toBeNull();
+    expect(c.slaim.store.getParams().slowStartTasks).toBe(2);
+    expect((await c.api("alice", "GET", "/api/agent/runs")).body[0].changes).toEqual([]);
+  });
+
   it("offers the model no tool beyond the scheduler's parameters", async () => {
     const model = scripted(say("Nothing to do."));
     const c = testCluster({ model });

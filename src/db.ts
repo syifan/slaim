@@ -7,7 +7,7 @@ import { DEFAULT_PARAMS, type SchedulerParams } from "./scheduler.ts";
  */
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
-  login TEXT PRIMARY KEY,
+  login TEXT PRIMARY KEY COLLATE NOCASE,   -- GitHub logins are case-insensitive
   isAdmin INTEGER NOT NULL DEFAULT 0,
   quotaCores REAL,
   createdAt INTEGER NOT NULL
@@ -286,6 +286,16 @@ export interface MemoryGroup {
 
 type Row = Record<string, unknown>;
 
+/** What slaim may use of a machine: its probed size, limited by the admin's caps. */
+export function capacity(m: Machine): { cores: number; memoryMb: number; gpus: number } {
+  const limited = (probed: number | null, cap: number | null) => Math.min(probed ?? 0, cap ?? Infinity);
+  return {
+    cores: limited(m.cores, m.capCores),
+    memoryMb: limited(m.memoryMb, m.capMemoryMb),
+    gpus: limited(m.gpus, m.capGpus),
+  };
+}
+
 /** Where a task attempt lives on its worker, under the work directory. */
 export const runDir = (t: { id: number; attempt: number }) => `${t.id}-${t.attempt}`;
 
@@ -334,7 +344,7 @@ export class Store {
   private toUser = (r: Row): User => ({ ...(r as unknown as User), isAdmin: !!r.isAdmin });
 
   getUser(login: string): User | undefined {
-    const r = this.get<Row>("SELECT * FROM users WHERE login = ? COLLATE NOCASE", login);
+    const r = this.get<Row>("SELECT * FROM users WHERE login = ?", login);
     return r && this.toUser(r);
   }
 
@@ -342,7 +352,7 @@ export class Store {
     return this.all<Row>("SELECT * FROM users ORDER BY login").map(this.toUser);
   }
 
-  /** Adds the user or updates the admin flag of an existing one. */
+  /** Adds the user, or updates the admin flag of an existing one (whose spelling of the login is kept). */
   upsertUser(login: string, isAdmin: boolean): void {
     this.run(
       "INSERT INTO users (login, isAdmin, createdAt) VALUES (?, ?, ?) ON CONFLICT(login) DO UPDATE SET isAdmin = excluded.isAdmin",
@@ -422,6 +432,7 @@ export class Store {
     this.run(`UPDATE machines SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE name = ?`, ...values, name);
   }
 
+  /** Removes a machine, and with it the kills still pending there. */
   deleteMachine(name: string): void {
     this.run("DELETE FROM machines WHERE name = ?", name);
     this.run("DELETE FROM pending_kills WHERE machine = ?", name);
@@ -593,25 +604,31 @@ export class Store {
   }
 
   /**
-   * A running task's process or worker is gone: the task is lost and waits
-   * for a new attempt. With `kill`, whatever is left of this attempt is
-   * killed once its worker is reachable again.
+   * The process or worker of a running task attempt is gone: the task is
+   * lost and waits for a new attempt. With `kill`, whatever is left of this
+   * attempt is killed once its worker is reachable again. Returns false,
+   * changing nothing, if the task is no longer running this attempt, e.g.
+   * because it was cancelled or already requeued.
    */
-  loseTask(id: number, opts: { kill: boolean }): void {
-    this.transaction(() => {
-      const t = this.getTask(id);
-      if (!t || t.state !== "running") return;
+  loseTask(attempt: { id: number; attempt: number }, opts: { kill: boolean }): boolean {
+    return this.transaction(() => {
+      const t = this.getTask(attempt.id);
+      if (!t || t.state !== "running" || t.attempt !== attempt.attempt) return false;
       if (opts.kill) this.addKill(t.machine!, runDir(t));
       this.run(
         "UPDATE tasks SET state = 'lost', machine = NULL, attempt = attempt + 1, placedAt = NULL, startedAt = NULL WHERE id = ?",
-        id,
+        t.id,
       );
+      return true;
     });
   }
 
-  /** Asks for a task attempt to be killed at the next poll of its worker. */
+  /** Asks for a task attempt to be killed at the next poll of its worker. Ignored for a removed machine. */
   addKill(machine: string, dir: string): void {
-    this.run("INSERT OR IGNORE INTO pending_kills (machine, runDir) VALUES (?, ?)", machine, dir);
+    this.run(
+      "INSERT OR IGNORE INTO pending_kills (machine, runDir) SELECT name, ? FROM machines WHERE name = ?",
+      dir, machine,
+    );
   }
 
   pendingKills(machine: string): string[] {

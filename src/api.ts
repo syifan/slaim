@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readdir, rename, stat } from "node:fs/promises";
+import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -10,14 +10,14 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import { newSecret, type Auth } from "./auth.ts";
 import type { Config } from "./config.ts";
-import { runDir, type Machine, type Store, type Task, type User } from "./db.ts";
-import { targetOf, type Dispatcher } from "./dispatcher.ts";
+import { capacity, runDir, type Machine, type Store, type Task, type User } from "./db.ts";
+import { schedulerInput, targetOf, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
 import { joinScript } from "./join.ts";
 import type { Monitor } from "./monitor.ts";
 import type { PolicyEngine } from "./policy/engine.ts";
-import { fingerprint, scheduledMemoryMb } from "./scheduler.ts";
+import { fingerprint, runningUsage, scheduledMemoryMb } from "./scheduler.ts";
 
 export interface ApiContext {
   config: Config;
@@ -132,6 +132,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   const { config, store, auth, executor, dispatcher, monitor, policy } = ctx;
   const app = new Hono<Env>();
   const inputDir = (jobId: number) => join(config.dataDir, "inputs", String(jobId));
+  const stagingDir = join(config.dataDir, "uploads");
   const joinCommand = `curl -fsSL ${config.publicUrl}/join.sh | sudo sh`;
 
   app.onError((e, c) => {
@@ -254,20 +255,28 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   });
   app.post("/api/jobs/:id/cancel", async (c) => {
     store.cancelJob(ownJob(c).id);
-    // Carries out the kills right away rather than at the next tick, and
-    // gives the freed resources to other tasks.
-    void monitor.tick().catch((e) => console.error(e));
+    // Carries out the kills right away rather than at the next periodic
+    // tick, and gives the freed resources to other tasks.
+    void monitor.requestTick().catch((e) => console.error(e));
     return c.json(store.getJobSummary(id(c)));
   });
 
   app.put("/api/jobs/:id/inputs/*", async (c) => {
     const job = ownJob(c);
     const file = join(inputDir(job.id), relativePath(c, "/inputs/"));
-    await mkdir(dirname(file), { recursive: true });
-    const partial = `${file}.${randomBytes(4).toString("hex")}.part`;
-    const body = c.req.raw.body;
-    await pipeline(body ? Readable.fromWeb(body as never) : Readable.from([]), createWriteStream(partial));
-    await rename(partial, file);
+    // Staged outside the inputs, so that a half-received file is never
+    // listed or served, and moved into place when complete.
+    const staged = join(stagingDir, randomBytes(8).toString("hex"));
+    await mkdir(stagingDir, { recursive: true });
+    try {
+      const body = c.req.raw.body;
+      await pipeline(body ? Readable.fromWeb(body as never) : Readable.from([]), createWriteStream(staged));
+      await mkdir(dirname(file), { recursive: true });
+      await rename(staged, file);
+    } catch (e) {
+      await rm(staged, { force: true });
+      throw new HTTPException(400, { message: `the upload failed: ${(e as Error).message}` });
+    }
     return c.json({ ok: true, size: (await stat(file)).size }, 201);
   });
   app.get("/api/jobs/:id/inputs", async (c) => {
@@ -275,7 +284,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const entries = await readdir(root, { recursive: true, withFileTypes: true }).catch(() => []);
     const files = [];
     for (const e of entries) {
-      if (!e.isFile() || e.name.endsWith(".part")) continue;
+      if (!e.isFile()) continue;
       const full = join(e.parentPath, e.name);
       files.push({ path: full.slice(root.length + 1), size: (await stat(full)).size });
     }
@@ -318,22 +327,37 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   });
   app.get("/api/tasks/:id/archive", async (c) => {
     const { target, dir } = taskLocation(c);
-    return download(await reach(executor.archive(target, dir)), "application/gzip");
+    const stream = await reach(executor.archive(target, dir));
+    if (!stream) throw new HTTPException(404, { message: "the task's directory does not exist on its worker" });
+    return download(stream, "application/gzip");
   });
 
   // ---- cluster state for the dashboard
 
-  const machineView = (m: Machine) => {
-    const running = store.runningTasks(m.name);
-    return {
-      ...m,
-      runningTasks: running.length,
-      usedCores: running.reduce((n, t) => n + t.job.cores, 0),
-      usedMemoryMb: running.reduce((n, t) => n + t.job.memoryMb, 0),
-      usedGpus: running.reduce((n, t) => n + t.job.gpus, 0),
-    };
+  /**
+   * Machines with what slaim may use of them (`capacity`) and what their
+   * running tasks hold: as declared, and `scheduledMemoryMb` as the
+   * scheduler books it after learning the tasks' real memory use.
+   */
+  const machineViews = () => {
+    const input = schedulerInput(store, Date.now());
+    const booked = runningUsage(input);
+    return store.listMachines().map((m) => {
+      const running = input.running.filter((t) => t.machine === m.name);
+      const sum = (of: (t: (typeof running)[number]) => number) => running.reduce((n, t) => n + of(t), 0);
+      return {
+        ...m,
+        capacity: capacity(m),
+        runningTasks: running.length,
+        usedCores: sum((t) => t.declared.cores),
+        usedMemoryMb: sum((t) => t.declared.memoryMb),
+        scheduledMemoryMb: sum((t) => booked.get(t.id)!.memoryMb),
+        usedGpus: sum((t) => t.declared.gpus),
+      };
+    });
   };
-  app.get("/api/machines", (c) => c.json(store.listMachines().map(machineView)));
+  const machineView = (m: Machine) => machineViews().find((v) => v.name === m.name)!;
+  app.get("/api/machines", (c) => c.json(machineViews()));
   app.get("/api/reservations", (c) => c.json(store.activeReservations()));
   app.get("/api/params", (c) => c.json(store.getParams()));
 
@@ -461,11 +485,22 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     store.updateMachine(machine(c).name, { preference });
     return c.json(machineView(machine(c)));
   });
+  /**
+   * Removes a drained machine. Not while slaim still has to kill cancelled
+   * or requeued tasks there, which needs the machine to answer once more;
+   * `?force=true` gives those up, for a machine that is gone for good.
+   */
   app.delete("/api/admin/machines/:name", (c) => {
     const m = machine(c);
     if (m.status === "ready" && !m.draining) throw new HTTPException(409, { message: "drain the machine first" });
     const running = store.runningTasks(m.name).length;
     if (running > 0) throw new HTTPException(409, { message: `${running} tasks are still running on the machine` });
+    const unfinished = store.pendingKills(m.name).length + dispatcher.startingOn(m.name);
+    if (unfinished > 0 && c.req.query("force") !== "true") {
+      throw new HTTPException(409, {
+        message: `${unfinished} cancelled or requeued tasks may still be running on the machine; slaim kills them when it next reaches it. Wait, or remove with ?force=true if the machine is gone for good.`,
+      });
+    }
     store.deleteMachine(m.name);
     return c.json({ ok: true });
   });

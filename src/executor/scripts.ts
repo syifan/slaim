@@ -10,6 +10,7 @@ import type { OutputFile, PollResult, ProbeResult, TaskSpec, TaskStatus } from "
  *   stdout, stderr    the task's output; the task's working directory is here
  *   .slaim/pid        the wrapper's pid
  *   .slaim/pgid       the process group of the wrapper and the task
+ *   .slaim/ident      the wrapper's start time, to tell it from a later process with its pid
  *   .slaim/exit_code  written when the task ends
  *   .slaim/peak_kb    peak memory of the process group, sampled by the wrapper
  */
@@ -24,14 +25,56 @@ function heredoc(path: string, content: string): string {
 }
 
 /**
+ * Shell functions shared by the scripts.
+ *
+ * `ident PID` prints something that identifies a process beyond its pid, so
+ * that a recycled pid is not mistaken for it: its start time (in clock ticks
+ * since boot from /proc on Linux, as a date from ps elsewhere). It prints
+ * nothing if there is no such process.
+ *
+ * `owns DIR` is true while the wrapper that was started for the task attempt
+ * in DIR is alive, is the same process as at launch and still leads the
+ * recorded process group. It sets `g` to that group.
+ */
+const FUNCTIONS = `
+ident() {
+  if [ -r "/proc/$1/stat" ]; then
+    awk '{ print $22 }' "/proc/$1/stat" 2>/dev/null
+  else
+    ps -o lstart= -p "$1" 2>/dev/null
+  fi
+}
+owns() {
+  pid=$(cat "$1/.slaim/pid" 2>/dev/null)
+  id=$(cat "$1/.slaim/ident" 2>/dev/null)
+  g=$(cat "$1/.slaim/pgid" 2>/dev/null)
+  [ -n "$pid" ] && [ -n "$id" ] && [ -n "$g" ] &&
+    [ "$(ident "$pid")" = "$id" ] &&
+    [ "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" = "$g" ]
+}
+`.trim();
+
+/**
  * Runs the task, samples the memory of its process group and records the
  * exit code. Memory is the sum over the group's processes of VmHWM where
  * /proc has it (Linux) and of RSS from ps elsewhere (macOS); the peak over
  * all samples is kept. Sampling starts every second and backs off to five.
+ *
+ * The task's environment is applied only to the task: the wrapper keeps the
+ * worker's own, so that a task with, say, a restricted PATH cannot break the
+ * bookkeeping.
+ *
+ * On SIGTERM (a kill by slaim, or a shutdown) the wrapper stays until the
+ * task is gone and then records no exit code: the task did not end by
+ * itself. Staying lets a later SIGKILL find the group through the wrapper.
  */
 const WRAPPER = `
-. ./.slaim/env.sh
-sh ./.slaim/command.sh > stdout 2> stderr &
+terminated=
+trap 'terminated=1' TERM
+(
+  . ./.slaim/env.sh
+  exec /bin/sh ./.slaim/command.sh
+) > stdout 2> stderr &
 child=$!
 pgid=$(cat .slaim/pgid)
 sample() {
@@ -54,7 +97,14 @@ sample() {
   done
 ) &
 wait "$child"
-echo $? > .slaim/exit_code.tmp && mv .slaim/exit_code.tmp .slaim/exit_code
+code=$?
+# A trapped signal interrupts wait; go on waiting until the task has ended.
+while kill -0 "$child" 2>/dev/null; do
+  wait "$child"
+  code=$?
+done
+[ -z "$terminated" ] || exit 0
+echo "$code" > .slaim/exit_code.tmp && mv .slaim/exit_code.tmp .slaim/exit_code
 `.trim();
 
 /**
@@ -68,6 +118,7 @@ export function startScript(workDir: string, spec: TaskSpec): string {
     .join("\n");
   return [
     "set -eu",
+    FUNCTIONS,
     `d=${taskRoot(workDir)}/${sq(spec.runDir)}`,
     `mkdir -p "$d/.slaim"`,
     `cd "$d"`,
@@ -75,35 +126,13 @@ export function startScript(workDir: string, spec: TaskSpec): string {
     heredoc(".slaim/command.sh", spec.command),
     heredoc(".slaim/wrapper.sh", WRAPPER),
     `ps -o pgid= -p $$ | tr -d ' ' > .slaim/pgid`,
-    `nohup sh .slaim/wrapper.sh > /dev/null 2>&1 < /dev/null &`,
+    `nohup /bin/sh .slaim/wrapper.sh > /dev/null 2>&1 < /dev/null &`,
     `echo $! > .slaim/pid`,
+    `ident $! > .slaim/ident || true`,
   ].join("\n");
 }
 
-export function pollScript(workDir: string, watch: string[], kill: string[]): string {
-  return `
-mkdir -p ${taskRoot(workDir)} && cd ${taskRoot(workDir)} || exit 1
-for t in ${kill.map(sq).join(" ")}; do
-  g=$(cat "$t/.slaim/pgid" 2>/dev/null)
-  if [ -n "$g" ] && [ ! -f "$t/.slaim/exit_code" ]; then
-    kill -s TERM -- "-$g" 2>/dev/null
-    (sleep 5; kill -s KILL -- "-$g" 2>/dev/null) > /dev/null 2>&1 &
-  fi
-done
-for t in ${watch.map(sq).join(" ")}; do
-  s="$t/.slaim"
-  pid=$(cat "$s/pid" 2>/dev/null)
-  if [ -f "$s/exit_code" ]; then
-    st="exited $(cat "$s/exit_code")"
-  elif [ -n "$pid" ] && [ "$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')" = "$(cat "$s/pgid" 2>/dev/null)" ]; then
-    st="running -"
-  elif [ -f "$s/exit_code" ]; then
-    st="exited $(cat "$s/exit_code")"
-  else
-    st="gone -"
-  fi
-  echo "task $t $st $(cat "$s/peak_kb" 2>/dev/null || echo -)"
-done
+const METRICS = `
 if [ -r /proc/loadavg ]; then
   echo "load1 $(cut -d' ' -f1 /proc/loadavg)"
   echo "freemem_kb $(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)"
@@ -114,6 +143,38 @@ else
     END { printf "freemem_kb %d\\n", n * size / 1024 }'
 fi
 echo "freedisk_kb $(df -Pk "$HOME" | awk 'NR == 2 { print $4 }')"
+`.trim();
+
+/**
+ * Kills are sent to a task's process group, and only while `owns` holds: a
+ * record left from before a reboot, whose pid and group now belong to
+ * something else, is skipped. SIGTERM first; SIGKILL five seconds later if
+ * the wrapper is still there, i.e. the task ignored SIGTERM.
+ */
+export function pollScript(workDir: string, watch: string[], kill: string[]): string {
+  return `
+${FUNCTIONS}
+mkdir -p ${taskRoot(workDir)} && cd ${taskRoot(workDir)} || exit 1
+for t in ${kill.map(sq).join(" ")}; do
+  if owns "$t"; then
+    kill -s TERM -- "-$g" 2>/dev/null
+    (sleep 5; owns "$t" && kill -s KILL -- "-$g" 2>/dev/null) > /dev/null 2>&1 &
+  fi
+done
+for t in ${watch.map(sq).join(" ")}; do
+  s="$t/.slaim"
+  if [ -f "$s/exit_code" ]; then
+    st="exited $(cat "$s/exit_code")"
+  elif owns "$t"; then
+    st="running -"
+  elif [ -f "$s/exit_code" ]; then
+    st="exited $(cat "$s/exit_code")"
+  else
+    st="gone -"
+  fi
+  echo "task $t $st $(cat "$s/peak_kb" 2>/dev/null || echo -)"
+done
+${METRICS}
 echo done
 `.trim();
 }
@@ -170,7 +231,7 @@ if [ "$os" = macos ]; then
 else
   echo "memory_kb $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
 fi
-echo "freedisk_kb $(df -Pk "$HOME" | awk 'NR == 2 { print $4 }')"
+${METRICS}
 if command -v nvidia-smi > /dev/null 2>&1; then
   gpus=$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | grep -c .)
 elif command -v rocm-smi > /dev/null 2>&1; then
@@ -200,6 +261,8 @@ export function parseProbe(output: string): ProbeResult {
     cores: number(f, "cores"),
     memoryMb: number(f, "memory_kb") / 1024,
     freeDiskMb: number(f, "freedisk_kb") / 1024,
+    load1: number(f, "load1"),
+    freeMemoryMb: number(f, "freemem_kb") / 1024,
     gpus: number(f, "gpus"),
     missingTools: (f.get("missing") ?? "").split(" ").filter(Boolean),
   };
@@ -228,8 +291,11 @@ export function parseList(output: string): OutputFile[] {
     .sort((a, b) => a.path.localeCompare(b.path));
 }
 
-export const statScript = (workDir: string, runDir: string, path: string) =>
-  `[ -f ${taskRoot(workDir)}/${sq(runDir)}/${sq(path)} ] || exit ${NOT_FOUND}`;
+/** Succeeds if the task's directory exists, or with `path` if that file exists in it. */
+export const existsScript = (workDir: string, runDir: string, path?: string) =>
+  path === undefined
+    ? `[ -d ${taskRoot(workDir)}/${sq(runDir)} ] || exit ${NOT_FOUND}`
+    : `[ -f ${taskRoot(workDir)}/${sq(runDir)}/${sq(path)} ] || exit ${NOT_FOUND}`;
 
 export const catScript = (workDir: string, runDir: string, path: string) =>
   `exec cat ${taskRoot(workDir)}/${sq(runDir)}/${sq(path)}`;

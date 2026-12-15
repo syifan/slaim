@@ -3,7 +3,16 @@
  * agent how to use this slaim server. Served as plain text at /llms.txt and
  * shown on the website.
  */
+/**
+ * The command of the documented upload-and-run example: pull the binary that
+ * matches the worker, make it executable, run it. The integration tests run
+ * exactly this, so the documentation cannot drift from what works.
+ */
+export const PULL_AND_RUN_EXAMPLE =
+  `curl -fsS -H "Authorization: Bearer $SLAIM_JOB_TOKEN" -o sim "$SLAIM_URL/api/jobs/$SLAIM_JOB_ID/inputs/bin/sim-$SLAIM_OS-$SLAIM_ARCH" && chmod +x sim && ./sim --size 64 > result.txt`;
+
 export function instructions(url: string): string {
+  const example = JSON.stringify(PULL_AND_RUN_EXAMPLE).replaceAll("`", "\\`");
   return `# slaim
 
 > slaim is a job scheduler for a small cluster. You submit jobs (lists of
@@ -35,33 +44,34 @@ Then create a long-lived token: \`POST /api/tokens\` with \`{"name": "my agent"}
 
 A job lists every task explicitly. There is no templating: to run 1000
 simulations, send 1000 tasks. Resources are per task and are your estimate.
+A task's command is a shell command line; this job needs no input files:
 
     curl -X POST ${url}/api/jobs \\
       -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
       -d '{
-        "name": "cache sweep",
+        "name": "hello",
         "intent": "urgent, paper deadline Friday",
-        "resources": {"cores": 1, "memoryMb": 2000, "gpus": 0, "diskMb": 500},
-        "constraints": {"os": "linux", "arch": "x86_64", "labels": ["bigmem"]},
+        "resources": {"cores": 1, "memoryMb": 500, "gpus": 0, "diskMb": 100},
         "priority": 0,
-        "hold": true,
         "tasks": [
-          {"command": "./sim --size 64 > result.txt", "env": {"OMP_NUM_THREADS": "1"}},
-          {"command": "./sim --size 128 > result.txt"}
+          {"command": "echo \\"task $SLAIM_TASK_INDEX says $GREETING\\" > result.txt", "env": {"GREETING": "hi"}},
+          {"command": "uname -a > result.txt"}
         ]
       }'
 
 - \`resources.cores\` and \`resources.memoryMb\` are required; \`gpus\` and
   \`diskMb\` default to 0. GPUs are only counted: a task sees all GPUs of
   its machine.
-- \`constraints\` is optional: \`os\` is "linux" or "macos", \`arch\` is
+- \`constraints\` is optional, e.g.
+  \`"constraints": {"os": "linux", "arch": "x86_64", "labels": ["bigmem"]}\`:
+  \`os\` is "linux" or "macos", \`arch\` is
   "x86_64" or "arm64", \`labels\` must all be present on the machine
   (see \`GET /api/machines\`).
 - \`priority\` is -100 to 100, default 0. Higher runs first.
 - \`intent\` is free text for slaim's policy agent, which may change the
   job's priority because of it. Leave it out if there is nothing to say.
 - \`hold: true\` keeps the job from starting until you call
-  \`POST /api/jobs/<id>/start\`. Use it when you upload input files.
+  \`POST /api/jobs/<id>/start\`. Use it when you upload input files (section 3).
 - For many tasks you can send JSON Lines instead
   (\`Content-Type: application/x-ndjson\`): the job object without \`tasks\`
   on the first line, then one task object per line.
@@ -76,30 +86,47 @@ high is shown on the dashboard.
 
 ## 3. Input files
 
-There is no shared file system. Upload inputs to the head, and let each task
-pull what it needs.
+There is no shared file system. To run your own program, upload it (and any
+data) to the head as job inputs, and let each task pull what it needs:
 
-    curl -X PUT --data-binary @sim-linux-x86_64 \\
-      -H "Authorization: Bearer $SLAIM_TOKEN" \\
-      ${url}/api/jobs/<id>/inputs/bin/sim-linux-x86_64
-    curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" ${url}/api/jobs/<id>/start
+1. Submit the job with \`"hold": true\`, so that no task starts before the
+   inputs are there. Each task's command pulls, then runs:
 
-\`GET /api/jobs/<id>/inputs\` lists the uploaded files.
+       curl -X POST ${url}/api/jobs \\
+         -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
+         -d @job.json
 
-Every task runs with \`sh\` in its own empty directory on a worker and has
-these environment variables:
+   with job.json:
+
+       {
+         "name": "cache sweep",
+         "hold": true,
+         "resources": {"cores": 1, "memoryMb": 2000},
+         "tasks": [
+           {"command": ${example}}
+         ]
+       }
+
+2. Upload the inputs, here one binary per kind of worker in the cluster:
+
+       curl -X PUT --data-binary @build/sim-linux-x86_64 \\
+         -H "Authorization: Bearer $SLAIM_TOKEN" \\
+         ${url}/api/jobs/<id>/inputs/bin/sim-linux-x86_64
+
+   \`GET /api/jobs/<id>/inputs\` lists what is uploaded.
+
+3. Release the job:
+
+       curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" ${url}/api/jobs/<id>/start
+
+Every task runs with \`/bin/sh\` in its own empty directory on a worker and
+has these environment variables:
 
 - \`SLAIM_URL\`, \`SLAIM_JOB_ID\`, \`SLAIM_TASK_ID\`, \`SLAIM_TASK_INDEX\`
   (position in the job's task list, from 0)
 - \`SLAIM_JOB_TOKEN\`: a token that can read this job's inputs, nothing else
 - \`SLAIM_OS\` ("linux" or "macos") and \`SLAIM_ARCH\` ("x86_64" or "arm64")
   of the worker, so the task can fetch the matching binary
-
-A task therefore usually starts by pulling its inputs:
-
-    curl -fsS -H "Authorization: Bearer $SLAIM_JOB_TOKEN" \\
-      -o sim "$SLAIM_URL/api/jobs/$SLAIM_JOB_ID/inputs/bin/sim-$SLAIM_OS-$SLAIM_ARCH" \\
-      && chmod +x sim && ./sim --size 64 > result.txt
 
 Tasks may also fetch inputs from anywhere else (git clone, any URL). Workers
 have only standard tools: sh, curl, tar and the like.

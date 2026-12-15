@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, useApi } from "./api.ts";
-import { Table, Tag, useAction, when } from "./common.tsx";
+import { NumberField, Table, Tag, useAction, when } from "./common.tsx";
 
 function Policies() {
   const policies = useApi<any[]>("/api/admin/policies", 30_000);
@@ -12,6 +12,7 @@ function Policies() {
       <p className="muted">Scheduling policy in plain language. The policy agent applies it by setting priorities, reservations, quotas and slow-start parameters.</p>
       <Table
         rows={policies.data}
+        rowKey={(p) => p.id}
         empty="No policies."
         columns={{
           Policy: (p) => p.text,
@@ -39,6 +40,7 @@ function Users() {
       <h2>Users</h2>
       <Table
         rows={users.data}
+        rowKey={(u) => u.login}
         empty="No users."
         columns={{
           "GitHub user": (u) => u.login,
@@ -111,6 +113,7 @@ function Machines() {
       {error}
       <Table
         rows={machines.data}
+        rowKey={(m) => m.name}
         empty="No machines."
         columns={{
           Machine: (m) => <b>{m.name}</b>,
@@ -118,12 +121,7 @@ function Machines() {
           Status: (m) => <><Tag value={m.draining ? "draining" : m.status} /> <span className="error">{m.error}</span></>,
           Tasks: (m) => m.runningTasks,
           "Preference (higher is used first)": (m) => (
-            <input
-              style={{ width: 60 }}
-              type="number"
-              defaultValue={m.preference}
-              onBlur={(e) => Number(e.target.value) !== m.preference && post(m.name, "preference", { preference: Number(e.target.value) })}
-            />
+            <NumberField value={m.preference} width={60} onCommit={(preference) => post(m.name, "preference", { preference })} />
           ),
           "": (m) => (
             <span className="row">
@@ -158,13 +156,7 @@ function Params() {
       {params.data &&
         Object.entries(labels).map(([key, label]) => (
           <div className="row" key={key}>
-            <input
-              style={{ width: 70 }}
-              type="number"
-              step="any"
-              defaultValue={params.data![key]}
-              onBlur={(e) => Number(e.target.value) !== params.data![key] && act(() => api("PUT", "/api/admin/params", { [key]: Number(e.target.value) }))}
-            />
+            <NumberField value={params.data![key]!} onCommit={(value) => act(() => api("PUT", "/api/admin/params", { [key]: value }))} />
             <span>{label}</span>
           </div>
         ))}

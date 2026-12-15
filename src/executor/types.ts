@@ -13,6 +13,9 @@ export interface ProbeResult {
   cores: number;
   memoryMb: number;
   freeDiskMb: number;
+  /** Load and free memory at the time of the probe. */
+  load1: number;
+  freeMemoryMb: number;
   gpus: number;
   /** Tools slaim needs on the worker that were not found. */
   missingTools: string[];
@@ -60,10 +63,13 @@ export interface Executor {
   poll(target: Target, watch: string[], kill: string[]): Promise<PollResult>;
   /** Files in a task's directory, or null if the directory does not exist. */
   listFiles(target: Target, runDir: string): Promise<OutputFile[] | null>;
-  /** Streams one file of a task's directory, or null if there is no such file. */
+  /**
+   * Streams one file of a task's directory, or null if there is no such file.
+   * The stream ends without an error only if the whole file was delivered.
+   */
   readFile(target: Target, runDir: string, path: string): Promise<Readable | null>;
-  /** Streams a task's directory as a gzipped tar archive. */
-  archive(target: Target, runDir: string): Promise<Readable>;
+  /** Streams a task's directory as a gzipped tar archive, or null if the directory does not exist. */
+  archive(target: Target, runDir: string): Promise<Readable | null>;
   /** Releases connections. */
   close(): Promise<void>;
 }

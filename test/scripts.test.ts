@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Readable } from "node:stream";
 import { text } from "node:stream/consumers";
 import { describe, expect, it } from "vitest";
 import { SshExecutor } from "../src/executor/ssh.ts";
@@ -20,6 +21,13 @@ class LocalExecutor extends SshExecutor {
   }
   protected override argv(): string[] {
     return ["perl", "-MPOSIX", "-e", "setsid(); exec @ARGV", "env", `HOME=${this.home}`, "sh"];
+  }
+  /** Streams the output of an arbitrary script, as the file downloads do. */
+  streamOf(script: string): Promise<Readable> {
+    return this.stream(here, script);
+  }
+  dir(runDir: string): string {
+    return join(this.home, "slaim/tasks", runDir);
   }
 }
 
@@ -72,10 +80,11 @@ describe("worker scripts on this machine", () => {
       { path: "stdout", size: 34 },
     ]);
     expect(await executor.listFiles(here, "99-0")).toBeNull();
+    expect(await executor.archive(here, "99-0")).toBeNull();
 
     const archive = join(tempDir(), "task.tgz");
     const chunks: Buffer[] = [];
-    for await (const chunk of await executor.archive(here, "7-0")) chunks.push(chunk as Buffer);
+    for await (const chunk of (await executor.archive(here, "7-0"))!) chunks.push(chunk as Buffer);
     writeFileSync(archive, Buffer.concat(chunks));
     const listing = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" });
     expect(listing).toContain("out/result.csv");
@@ -93,6 +102,49 @@ describe("worker scripts on this machine", () => {
     expect(done).toMatchObject({ state: "exited", exitCode: 0 });
     expect(done.peakMemoryMb).toBeGreaterThan(35);
     expect(done.peakMemoryMb).toBeLessThan(500);
+  });
+
+  it("runs a task with a broken PATH and still records its failure, once", async () => {
+    const executor = new LocalExecutor();
+    // The task's environment must not reach the wrapper, which needs ps, awk, mv and so on.
+    await executor.startTask(here, { runDir: "13-0", command: "echo started; ls; echo unreachable-tool-result=$?; /bin/sleep 1; exit 9", env: { PATH: "/nonexistent" } });
+    const status = await until(executor, "13-0", (s) => s.state !== "running");
+    expect(status).toMatchObject({ state: "exited", exitCode: 9 });
+    expect(status.peakMemoryMb).toBeGreaterThan(0); // the sampler worked too
+    expect(readFileSync(join(executor.dir("13-0"), "stdout"), "utf8")).toBe("started\nunreachable-tool-result=127\n");
+    expect(readFileSync(join(executor.dir("13-0"), ".slaim/exit_code"), "utf8")).toBe("9\n");
+  });
+
+  it("fails a download that breaks off instead of passing it for complete", async () => {
+    const executor = new LocalExecutor();
+    const partial = await executor.streamOf("printf 'first half'; exit 3");
+    const chunks: string[] = [];
+    const failure = await new Promise<Error | null>((resolve) => {
+      partial.on("data", (d) => chunks.push(String(d)));
+      partial.on("error", resolve);
+      partial.on("end", () => resolve(null));
+    });
+    expect(chunks.join("")).toBe("first half");
+    expect(failure?.message).toMatch(/broke off \(exit 3\)/);
+    // A complete one ends normally.
+    expect(await text(await executor.streamOf("printf whole"))).toBe("whole");
+  });
+
+  it("keeps polling a worker while downloads from it are open", async () => {
+    const executor = new LocalExecutor();
+    // More long downloads than there are stream sessions; none is read.
+    const streams = await Promise.race([
+      Promise.all([1, 2, 3].map(() => executor.streamOf("sleep 4"))),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("streams did not open")), 2000)),
+    ]);
+    const waiting = [executor.streamOf("sleep 4"), executor.streamOf("sleep 4")]; // these queue up
+    const begun = Date.now();
+    await executor.poll(here, [], []);
+    await executor.probe(here);
+    await executor.startTask(here, { runDir: "14-0", command: "true", env: {} });
+    expect(Date.now() - begun).toBeLessThan(2000); // well before any download ends
+    for (const s of streams) s.destroy();
+    for (const s of await Promise.all(waiting)) s.destroy();
   });
 
   it("reports load, free memory and free disk", async () => {
@@ -123,4 +175,39 @@ describe("worker scripts on this machine", () => {
     // Killing a finished or unknown task does nothing.
     await executor.poll(here, [], ["11-0", "12-0"]);
   });
+
+  it("does not signal a process group named by a stale record", async () => {
+    const executor = new LocalExecutor();
+    await executor.startTask(here, { runDir: "20-0", command: "sleep 30", env: {} });
+    await until(executor, "20-0", (s) => s.state === "running");
+    // A record as left by a task from before a reboot: its pid and process
+    // group now belong to something else (here: to the live task 20-0), and
+    // only the recorded start time tells them apart.
+    cpSync(executor.dir("20-0"), executor.dir("21-0"), { recursive: true });
+    writeFileSync(join(executor.dir("21-0"), ".slaim/ident"), "Thu Jan  1 00:00:00 1970\n");
+
+    const polled = await executor.poll(here, ["20-0", "21-0"], ["21-0"]);
+    expect(polled.tasks.get("21-0")!.state).toBe("gone"); // not mistaken for running either
+    await new Promise((r) => setTimeout(r, 6000)); // past the delayed SIGKILL
+    expect((await executor.poll(here, ["20-0"], [])).tasks.get("20-0")!.state).toBe("running");
+
+    // The genuine record still kills its own group.
+    await executor.poll(here, [], ["20-0"]);
+    expect((await until(executor, "20-0", (s) => s.state !== "running")).state).toBe("gone");
+  }, 20_000);
+
+  it("kills a task that ignores SIGTERM with SIGKILL", async () => {
+    const executor = new LocalExecutor();
+    const marker = `slaim-stubborn-${process.pid}-${Date.now()}`;
+    await executor.startTask(here, { runDir: "22-0", command: `trap '' TERM; sh -c 'trap "" TERM; sleep 600; : ${marker}' & wait`, env: {} });
+    await until(executor, "22-0", (s) => s.state === "running");
+    await new Promise((r) => setTimeout(r, 300)); // let the traps be set
+    await executor.poll(here, [], ["22-0"]);
+    await new Promise((r) => setTimeout(r, 1500));
+    expect((await executor.poll(here, ["22-0"], [])).tasks.get("22-0")!.state).toBe("running"); // SIGTERM was ignored
+    const gone = await until(executor, "22-0", (s) => s.state !== "running");
+    expect(gone.state).toBe("gone");
+    const left = execFileSync("sh", ["-c", `ps -A -o args= | grep -c "[:] ${marker}" || true`], { encoding: "utf8" }).trim();
+    expect(left).toBe("0");
+  }, 20_000);
 });

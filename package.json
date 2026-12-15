@@ -23,6 +23,7 @@
     "test:integration": "vitest run --config vitest.integration.config.ts"
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.120",
     "@ai-sdk/openai": "^4.0.134",
     "@hono/node-server": "^2.1.13",
     "ai": "^7.1.5",

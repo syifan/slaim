@@ -5,7 +5,7 @@
  */
 
 export interface SchedulerParams {
-  /** Tasks of a command group that may run while the group's peak memory is unknown. */
+  /** Tasks of a command (fingerprint), over all jobs, that may run while its peak memory is unknown. */
   slowStartTasks: number;
   /** A running task's peak-so-far counts as known once it has run this long. */
   slowStartProbeSeconds: number;
@@ -126,20 +126,21 @@ export function fingerprint(command: string): string {
 }
 
 /**
- * The observed peak memory of each command group: history of finished tasks
+ * The observed peak memory of a task's command: history of finished tasks
  * (same job first, else same fingerprint in other jobs), raised by running
- * tasks that have run long enough to be informative.
+ * tasks of the same fingerprint, in any job, that have run long enough to be
+ * informative.
  */
 function observedPeaks(input: SchedulerInput): (t: TaskBase) => number | null {
   const probing = new Map<string, number>();
   for (const t of input.running) {
     if (t.peakMemoryMb === null) continue;
     if (input.now - t.placedAt < input.params.slowStartProbeSeconds * 1000) continue;
-    probing.set(groupKey(t), Math.max(probing.get(groupKey(t)) ?? 0, t.peakMemoryMb));
+    probing.set(t.fingerprint, Math.max(probing.get(t.fingerprint) ?? 0, t.peakMemoryMb));
   }
   return (t) => {
     const finished = input.history.sameJob.get(groupKey(t)) ?? input.history.anyJob.get(t.fingerprint);
-    const live = probing.get(groupKey(t));
+    const live = probing.get(t.fingerprint);
     if (finished === undefined && live === undefined) return null;
     return Math.max(finished ?? 0, live ?? 0);
   };
@@ -168,6 +169,20 @@ function subtract(free: Resources, used: Resources): void {
   free.diskMb -= used.diskMb;
 }
 
+/** What the ledger books for a task: its declaration, with the memory raised to what was learnt. */
+function bookedUsage(input: SchedulerInput, observed = observedPeaks(input)) {
+  return (t: TaskBase, ownPeakMb: number | null): Resources => ({
+    ...t.declared,
+    memoryMb: Math.max(scheduledMemoryMb(t.declared.memoryMb, observed(t), input.params.memoryMargin), ownPeakMb ?? 0),
+  });
+}
+
+/** The scheduled usage of every running task, by task id. */
+export function runningUsage(input: SchedulerInput): Map<number, Resources> {
+  const usage = bookedUsage(input);
+  return new Map(input.running.map((t) => [t.id, usage(t, t.peakMemoryMb)]));
+}
+
 /**
  * Greedy placement in priority order, trying machines by preference (higher
  * first), then by name. For every worker:
@@ -181,10 +196,7 @@ function subtract(free: Resources, used: Resources): void {
 export function schedule(input: SchedulerInput): Placement[] {
   const { params, now } = input;
   const observed = observedPeaks(input);
-  const usage = (t: TaskBase, ownPeakMb: number | null): Resources => ({
-    ...t.declared,
-    memoryMb: Math.max(scheduledMemoryMb(t.declared.memoryMb, observed(t), params.memoryMargin), ownPeakMb ?? 0),
-  });
+  const usage = bookedUsage(input, observed);
 
   // Ledger, plus the headroom the worker actually has according to the last
   // measurement. Tasks placed after that measurement are not in it yet, so
@@ -199,10 +211,11 @@ export function schedule(input: SchedulerInput): Placement[] {
     });
   }
   const userCores = new Map<string, number>();
-  const groupRunning = new Map<string, number>();
+  // Slow start counts the running tasks of a fingerprint across all jobs.
+  const fingerprintRunning = new Map<string, number>();
   const book = (t: TaskBase, machine: MachineState | undefined, used: Resources, placedAt: number) => {
     userCores.set(t.user, (userCores.get(t.user) ?? 0) + used.cores);
-    groupRunning.set(groupKey(t), (groupRunning.get(groupKey(t)) ?? 0) + 1);
+    fingerprintRunning.set(t.fingerprint, (fingerprintRunning.get(t.fingerprint) ?? 0) + 1);
     if (!machine) return;
     subtract(free.get(machine.name)!, used);
     if (machine.measuredAt === null || placedAt >= machine.measuredAt) {
@@ -225,7 +238,7 @@ export function schedule(input: SchedulerInput): Placement[] {
   const queue = [...input.pending].sort((a, b) => b.priority - a.priority || a.jobId - b.jobId || a.id - b.id);
   const placements: Placement[] = [];
   for (const t of queue) {
-    if (observed(t) === null && (groupRunning.get(groupKey(t)) ?? 0) >= params.slowStartTasks) continue;
+    if (observed(t) === null && (fingerprintRunning.get(t.fingerprint) ?? 0) >= params.slowStartTasks) continue;
     const quota = input.quotaCores.get(t.user);
     if (quota !== undefined && (userCores.get(t.user) ?? 0) + t.declared.cores > quota) continue;
     const need = usage(t, null);

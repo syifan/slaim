@@ -232,6 +232,21 @@ describe("memory learning", () => {
     expect(schedule(input({ history: unknown, pending: [...a, ...b] }))).toHaveLength(4);
   });
 
+  it("slow start counts a command across jobs, and jobs share what running tasks reveal", () => {
+    // Two jobs submit the same unseen command: together they get the allowance once.
+    const a = Array.from({ length: 3 }, () => pending({ jobId: 1 }));
+    const b = Array.from({ length: 3 }, () => pending({ jobId: 2 }));
+    const placements = schedule(input({ history: unknown, pending: [...a, ...b] }));
+    expect(placements.map((p) => p.taskId)).toEqual([a[0]!.id, a[1]!.id]);
+    expect(schedule(input({ history: unknown, running: [running("m1", { jobId: 1 }), running("m1", { jobId: 1 })], pending: b }))).toHaveLength(0);
+    // A task of job 1 that has run long enough tells job 2 the command's memory use: 3000 × 1.2 = 3600 MB each.
+    const mature = running("m1", { jobId: 1, placedAt: 1_000_000 - 200_000, peakMemoryMb: 3000 });
+    expect(schedule(input({ history: unknown, running: [mature], pending: b }))).toHaveLength(3);
+    // The job's own finished tasks still count for more than other jobs' history.
+    const history = { sameJob: new Map([["2|./sim", 500]]), anyJob: new Map([["./sim", 9000]]) };
+    expect(schedule(input({ history, pending: Array.from({ length: 10 }, () => pending({ jobId: 2 })) }))).toHaveLength(8);
+  });
+
   it("opens up once a peak is known, booking max(declared, peak × margin)", () => {
     // Declared 1000 MB, but tasks of this job peaked at 4000 MB: 4000 × 1.2 = 4800 MB each, so 3 fit in 16000.
     const history = { sameJob: new Map([["1|./sim", 4000]]), anyJob: new Map<string, number>() };

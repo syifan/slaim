@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState, type Key, type ReactNode } from "react";
 
 export const Tag = ({ value }: { value: string | null | undefined }) => (value ? <span className={`tag ${value}`}>{value}</span> : null);
 
@@ -15,7 +15,21 @@ export function Bar({ used, total }: { used: number; total: number | null }) {
   );
 }
 
-export function Table<T>({ rows, columns, empty }: { rows: T[] | undefined; columns: Record<string, (row: T) => ReactNode>; empty: string }) {
+/**
+ * `rowKey` identifies a row across reloads. Give it whenever rows hold
+ * inputs, so that an input stays with its row when rows come and go.
+ */
+export function Table<T>({
+  rows,
+  columns,
+  empty,
+  rowKey,
+}: {
+  rows: T[] | undefined;
+  columns: Record<string, (row: T) => ReactNode>;
+  empty: string;
+  rowKey?: (row: T) => Key;
+}) {
   if (!rows) return <p className="muted">Loading…</p>;
   if (rows.length === 0) return <p className="muted">{empty}</p>;
   return (
@@ -25,10 +39,35 @@ export function Table<T>({ rows, columns, empty }: { rows: T[] | undefined; colu
       </thead>
       <tbody>
         {rows.map((row, i) => (
-          <tr key={i}>{Object.entries(columns).map(([name, cell]) => <td key={name}>{cell(row)}</td>)}</tr>
+          <tr key={rowKey ? rowKey(row) : i}>{Object.entries(columns).map(([name, cell]) => <td key={name}>{cell(row)}</td>)}</tr>
         ))}
       </tbody>
     </table>
+  );
+}
+
+/**
+ * A number that lives on the server. It shows the server's value, following
+ * reloads, except while the user is editing it; leaving the field (or Enter)
+ * commits the edit if it is a number different from the server's value.
+ */
+export function NumberField({ value, onCommit, width = 70 }: { value: number; onCommit: (value: number) => void; width?: number }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = () => {
+    const edited = draft === null || draft.trim() === "" ? NaN : Number(draft);
+    if (Number.isFinite(edited) && edited !== value) onCommit(edited);
+    setDraft(null);
+  };
+  return (
+    <input
+      style={{ width }}
+      type="number"
+      step="any"
+      value={draft ?? value}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+    />
   );
 }
 

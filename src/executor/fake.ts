@@ -7,8 +7,11 @@ interface FakeTask {
   files: Map<string, string>;
 }
 
+/** What a probe finds, apart from the load and free memory of the moment. */
+type Hardware = Omit<ProbeResult, "load1" | "freeMemoryMb">;
+
 export interface FakeWorker {
-  probe: ProbeResult;
+  probe: Hardware;
   reachable: boolean;
   load1: number;
   freeMemoryMb: number;
@@ -20,7 +23,7 @@ export interface FakeWorker {
 export class FakeExecutor implements Executor {
   workers = new Map<string, FakeWorker>();
 
-  addWorker(host: string, probe: Partial<ProbeResult> = {}): FakeWorker {
+  addWorker(host: string, probe: Partial<Hardware> = {}): FakeWorker {
     const worker: FakeWorker = {
       probe: { os: "linux", arch: "x86_64", cores: 8, memoryMb: 16384, freeDiskMb: 100_000, gpus: 0, missingTools: [], ...probe },
       reachable: true,
@@ -57,7 +60,8 @@ export class FakeExecutor implements Executor {
   }
 
   async probe(target: Target): Promise<ProbeResult> {
-    return this.worker(target).probe;
+    const w = this.worker(target);
+    return { ...w.probe, load1: w.load1, freeMemoryMb: w.freeMemoryMb };
   }
 
   async startTask(target: Target, spec: TaskSpec): Promise<void> {
@@ -86,7 +90,8 @@ export class FakeExecutor implements Executor {
     return content === undefined ? null : Readable.from([Buffer.from(content)]);
   }
 
-  async archive(target: Target, runDir: string): Promise<Readable> {
+  async archive(target: Target, runDir: string): Promise<Readable | null> {
+    if (!this.worker(target).tasks.has(runDir)) return null;
     return Readable.from([Buffer.from(`archive of ${runDir} on ${target.host}`)]);
   }
 

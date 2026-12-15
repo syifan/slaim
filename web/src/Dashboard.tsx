@@ -17,6 +17,7 @@ export function Dashboard() {
       <h2>Machines</h2>
       <Table
         rows={machines.data}
+        rowKey={(m) => m.name}
         empty="No machines yet. An admin adds them on the Admin page."
         columns={{
           Machine: (m) => <b>{m.name}</b>,
@@ -25,9 +26,14 @@ export function Dashboard() {
           Labels: (m) => m.labels.join(", "),
           Preference: (m) => m.preference,
           Tasks: (m) => m.runningTasks,
-          Cores: (m) => <>{m.usedCores} / {m.capCores ?? m.cores ?? "?"} <Bar used={m.usedCores} total={m.capCores ?? m.cores} /></>,
-          "Memory (declared)": (m) => <>{gb(m.usedMemoryMb)} / {gb(m.capMemoryMb ?? m.memoryMb)} <Bar used={m.usedMemoryMb} total={m.capMemoryMb ?? m.memoryMb} /></>,
-          GPUs: (m) => `${m.usedGpus} / ${m.capGpus ?? m.gpus ?? "?"}`,
+          Cores: (m) => <>{m.usedCores} / {m.capacity.cores} <Bar used={m.usedCores} total={m.capacity.cores} /></>,
+          "Memory scheduled": (m) => (
+            <span title="What the scheduler books for the running tasks, after learning their real memory use">
+              {gb(m.scheduledMemoryMb)} / {gb(m.capacity.memoryMb)} <Bar used={m.scheduledMemoryMb} total={m.capacity.memoryMb} />
+            </span>
+          ),
+          "Memory declared": (m) => gb(m.usedMemoryMb),
+          GPUs: (m) => `${m.usedGpus} / ${m.capacity.gpus}`,
           "Measured load": (m) => m.load1?.toFixed(1),
           "Free memory": (m) => m.freeMemoryMb != null && gb(m.freeMemoryMb),
           "Free disk": (m) => m.freeDiskMb != null && gb(m.freeDiskMb),

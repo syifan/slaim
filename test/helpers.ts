@@ -66,7 +66,7 @@ export function testCluster(
       if (res.status !== 201 || res.body.status !== "ready") throw new Error(`adding ${name} failed: ${JSON.stringify(res.body)}`);
     },
     async tick() {
-      await slaim.monitor.tick();
+      await slaim.monitor.requestTick();
       await slaim.dispatcher.settled();
     },
   };

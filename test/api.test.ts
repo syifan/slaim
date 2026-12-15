@@ -1,3 +1,5 @@
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { job, testCluster } from "./helpers.ts";
 
@@ -108,6 +110,34 @@ describe("files", () => {
     expect((await c.api(null, "GET", `/api/jobs/${j.id}/inputs`, undefined, { authorization: `Bearer ${jobToken}` })).status).toBe(401);
   });
 
+  it("lists a file named *.part, and leaves nothing behind when an upload breaks off", async () => {
+    const c = testCluster();
+    const { body: j } = await c.api("alice", "POST", "/api/jobs", job(1, { hold: true }));
+    await c.api("alice", "PUT", `/api/jobs/${j.id}/inputs/data.part`, "a real file");
+    expect((await c.api("alice", "GET", `/api/jobs/${j.id}/inputs`)).body).toEqual([{ path: "data.part", size: 11 }]);
+
+    const { token } = (await c.api(null, "POST", "/api/auth/dev-login", { login: "alice" })).body;
+    const broken = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("half of the fi"));
+        controller.error(new Error("connection reset"));
+      },
+    });
+    const res = await c.slaim.app.request(`/api/jobs/${j.id}/inputs/big.bin`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${token}` },
+      body: broken,
+      duplex: "half",
+    } as RequestInit);
+    expect(res.status).toBe(400);
+    expect((await c.api("alice", "GET", `/api/jobs/${j.id}/inputs`)).body).toEqual([{ path: "data.part", size: 11 }]);
+    expect((await c.api("alice", "GET", `/api/jobs/${j.id}/inputs/big.bin`)).status).toBe(404);
+    expect(readdirSync(join(c.config.dataDir, "uploads"))).toEqual([]); // no staged file left
+    // An upload that replaces a file is complete or not there at all.
+    await c.api("alice", "PUT", `/api/jobs/${j.id}/inputs/data.part`, "replaced");
+    expect((await c.api("alice", "GET", `/api/jobs/${j.id}/inputs/data.part`)).body).toBe("replaced");
+  });
+
   it("streams a task's output files from its worker", async () => {
     const c = testCluster();
     await c.addMachine("m1");
@@ -127,6 +157,13 @@ describe("files", () => {
 
     c.executor.workers.get("m1")!.reachable = false;
     expect((await c.api("alice", "GET", "/api/tasks/1/files/stdout")).status).toBe(502);
+    expect((await c.api("alice", "GET", "/api/tasks/1/archive")).status).toBe(502);
+
+    // The directory is gone from the worker: the archive is a 404 like the files, not an empty download.
+    c.executor.workers.get("m1")!.reachable = true;
+    c.executor.workers.get("m1")!.tasks.clear();
+    expect((await c.api("alice", "GET", "/api/tasks/1/files")).status).toBe(404);
+    expect((await c.api("alice", "GET", "/api/tasks/1/archive")).status).toBe(404);
   });
 });
 

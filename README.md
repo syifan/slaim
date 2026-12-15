@@ -90,22 +90,31 @@ The head uses the system `ssh`, so host aliases from the head account's
 `~/.ssh/config` and Tailscale names work as machine addresses.
 
 To remove a machine: drain it on the admin page, wait for its tasks, remove it.
+slaim refuses while it still has cancelled or requeued tasks to kill there
+(it does so when it next reaches the machine); for a machine that is gone for
+good, `DELETE /api/admin/machines/<name>?force=true` removes it anyway.
 
 Each machine has a preference (default 0); a task goes to the fitting machine
 with the highest preference, then by name. Admins set it on the admin page,
 and the policy agent sets it for policies such as "use the x86 machines
 before the arm64 ones".
 
-If a task cannot be started on a machine (for example its disk is full), the
-machine goes into the `error` state with the message shown on the website and
-gets no new tasks. The head probes it again every `monitor.reprobeMinutes`;
-"Probe" on the admin page does so at once.
+A machine gets tasks only while it is `ready`, which takes a successful probe
+(the probe also measures its load and free memory). If a task cannot be
+started on a machine (for example its disk is full), the machine goes into
+the `error` state with the message shown on the website; the head probes it
+again every `monitor.reprobeMinutes`, and "Probe" on the admin page does so
+at once. A machine that stops answering is `unreachable`; when it answers
+again it is probed before it is used.
 
 ### 5. Policy agent
 
-Set `OPENAI_API_KEY` in the head's environment (or `agent.apiKey` in the
-config). Without a key the scheduler works as usual, but requests, intents
-and policies get no answer.
+The agent uses OpenAI's `gpt-6.2-sol` by default: set `OPENAI_API_KEY` in the
+head's environment (or `agent.apiKey` in the config). For Anthropic, set
+`"agent": {"provider": "anthropic", "model": "<model id>"}` and
+`ANTHROPIC_API_KEY`. `agent.baseURL` points either provider at a compatible
+server. Without a key the scheduler works as usual, but requests, intents and
+policies get no answer.
 
 ## Configuration
 
@@ -130,9 +139,10 @@ The head takes the path of a JSON config file as its argument (default
 | `monitor.unreachableAfterPolls` | `3` | Failed polls in a row before a worker's tasks count as lost and are requeued. |
 | `monitor.reprobeMinutes` | `5` | How often a machine on which a task start failed (state `error`) is probed again. |
 | `monitor.longWaitMinutes` | `60` | A job that could not start anything for this long wakes the policy agent. |
-| `agent.model` | `gpt-6.2-sol` | Model of the policy agent. |
-| `agent.baseURL` | OpenAI | Base URL of another OpenAI-compatible server. |
-| `agent.apiKey` | `$OPENAI_API_KEY` | API key. |
+| `agent.provider` | `openai` | `openai` or `anthropic`. |
+| `agent.model` | `gpt-6.2-sol` | Model of the policy agent. Required for `anthropic`. |
+| `agent.baseURL` | the provider's | Base URL of a compatible server, e.g. an OpenAI-compatible one. |
+| `agent.apiKey` | `$OPENAI_API_KEY` or `$ANTHROPIC_API_KEY` | API key. |
 | `agent.maxSteps` | `20` | Upper bound on model calls in one agent run. |
 
 Scheduler parameters (slow start, memory margin, load factor) are not in the

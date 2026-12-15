@@ -140,6 +140,23 @@ describe("users and admins", () => {
     ]);
   });
 
+  it("treats GitHub logins as case-insensitive: one identity per user", async () => {
+    // An existing database knows the user as "Alice-Dev"; the config names the admin "alice-dev".
+    const first = testCluster();
+    first.slaim.store.upsertUser("Alice-Dev", false);
+    await first.slaim.stop();
+    const c = testCluster({ dataDir: first.config.dataDir, config: { auth: { admins: ["alice-dev", "ADMIN"], devMode: true } } });
+    const users = c.slaim.store.listUsers().map((u) => [u.login, u.isAdmin]);
+    expect(users).toEqual([["admin", true], ["alice", false], ["Alice-Dev", true], ["bob", false]]);
+
+    // Any spelling logs in as, and manages, the same user.
+    expect((await c.api(null, "POST", "/api/auth/dev-login", { login: "ALICE-dev" })).body).toMatchObject({ status: "ok", login: "Alice-Dev" });
+    await c.api("admin", "PUT", "/api/admin/users/alice-DEV", { isAdmin: false, quotaCores: 8 });
+    expect(c.slaim.store.getUser("alice-dev")).toMatchObject({ login: "Alice-Dev", isAdmin: false, quotaCores: 8 });
+    expect((await c.api("admin", "DELETE", "/api/admin/users/ALICE-DEV")).status).toBe(200);
+    expect(c.slaim.store.listUsers()).toHaveLength(3);
+  });
+
   it("keeps at least one admin", async () => {
     const c = testCluster();
     expect((await c.api("admin", "PUT", "/api/admin/users/admin", { isAdmin: false })).status).toBe(409);

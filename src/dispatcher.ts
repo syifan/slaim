@@ -1,4 +1,4 @@
-import { runDir, type Job, type Machine, type Store, type Task } from "./db.ts";
+import { capacity, runDir, type Job, type Machine, type Store, type Task } from "./db.ts";
 import type { Executor, Target } from "./executor/types.ts";
 import { schedule, type MachineState, type Resources, type SchedulerInput } from "./scheduler.ts";
 
@@ -6,23 +6,20 @@ export const targetOf = (m: Machine): Target => ({ host: m.host, port: m.port, u
 
 const declared = (job: Job): Resources => ({ cores: job.cores, memoryMb: job.memoryMb, gpus: job.gpus, diskMb: job.diskMb });
 
-const cap = (probed: number | null, limit: number | null) => Math.min(probed ?? 0, limit ?? Infinity);
-
-/** What the scheduler needs to know about a machine. Unprobed machines have no capacity. */
+/**
+ * What the scheduler needs to know about a machine. A machine takes tasks
+ * only when it is ready, not draining, and its load and free memory have
+ * been measured.
+ */
 function machineState(m: Machine): MachineState {
   return {
     name: m.name,
-    schedulable: m.status === "ready" && !m.draining,
+    schedulable: m.status === "ready" && !m.draining && m.measuredAt !== null,
     os: m.os ?? "",
     arch: m.arch ?? "",
     labels: m.labels,
     preference: m.preference,
-    capacity: {
-      cores: cap(m.cores, m.capCores),
-      memoryMb: cap(m.memoryMb, m.capMemoryMb),
-      gpus: cap(m.gpus, m.capGpus),
-      diskMb: m.freeDiskMb ?? 0,
-    },
+    capacity: { ...capacity(m), diskMb: m.freeDiskMb ?? 0 },
     cores: m.cores ?? 0,
     load1: m.load1,
     freeMemoryMb: m.freeMemoryMb,
@@ -65,8 +62,8 @@ export function schedulerInput(store: Store, now: number): SchedulerInput {
  * them and starts the tasks on their workers.
  */
 export class Dispatcher {
-  /** Tasks whose start command is on its way to a worker. */
-  private starting = new Map<number, Promise<void>>();
+  /** Tasks whose start command is on its way to a worker, by task id. */
+  private starting = new Map<number, { machine: string; done: Promise<void> }>();
 
   private store: Store;
   private executor: Executor;
@@ -88,8 +85,15 @@ export class Dispatcher {
     for (const p of schedule(schedulerInput(this.store, Date.now()))) {
       if (!this.store.placeTask(p.taskId, p.machine)) continue;
       const task = this.store.getTask(p.taskId)!;
-      const start = this.start(task, machines.get(p.machine)!).finally(() => this.starting.delete(task.id));
-      this.starting.set(task.id, start);
+      // A task can be lost and placed again while an earlier start is still
+      // under way, so the entry is removed only by the start that owns it.
+      const entry = {
+        machine: p.machine,
+        done: this.start(task, machines.get(p.machine)!).finally(() => {
+          if (this.starting.get(task.id) === entry) this.starting.delete(task.id);
+        }),
+      };
+      this.starting.set(task.id, entry);
     }
   }
 
@@ -98,9 +102,14 @@ export class Dispatcher {
     return this.starting.has(taskId);
   }
 
+  /** How many starts are on their way to this machine. */
+  startingOn(machine: string): number {
+    return [...this.starting.values()].filter((s) => s.machine === machine).length;
+  }
+
   /** Resolves when no start is in flight. */
   async settled(): Promise<void> {
-    while (this.starting.size > 0) await Promise.all(this.starting.values());
+    while (this.starting.size > 0) await Promise.all([...this.starting.values()].map((s) => s.done));
   }
 
   private async start(task: Task, machine: Machine): Promise<void> {
@@ -122,18 +131,21 @@ export class Dispatcher {
         },
       });
     } catch (e) {
-      // The start may have half happened: the task waits for another attempt
-      // and anything left of this one is killed. The machine takes no more
-      // tasks until a probe of it succeeds, so a machine that cannot start
-      // tasks is not tried over and over.
       const message = `starting task ${task.id} failed: ${(e as Error).message}`;
       console.error(`${machine.name}: ${message}`);
-      this.store.loseTask(task.id, { kill: true });
-      this.store.updateMachine(machine.name, { status: "error", error: message });
+      // The start may have half happened, so whatever is left of it is
+      // killed. If the task is still on this attempt it waits for another;
+      // if it was cancelled or requeued meanwhile, it is left alone.
+      if (!this.store.loseTask(task, { kill: true })) this.store.addKill(machine.name, dir);
+      // The machine takes no more tasks until a probe of it succeeds, so a
+      // machine that cannot start tasks is not tried over and over.
+      if (this.store.getMachine(machine.name)?.status === "ready") {
+        this.store.updateMachine(machine.name, { status: "error", error: message });
+      }
       return;
     }
     const current = this.store.getTask(task.id)!;
     if (current.state === "running" && current.attempt === task.attempt) this.store.confirmTaskStart(task.id);
-    else this.store.addKill(machine.name, dir); // cancelled while it was starting
+    else this.store.addKill(machine.name, dir); // cancelled or requeued while it was starting
   }
 }

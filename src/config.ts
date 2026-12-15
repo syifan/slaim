@@ -31,7 +31,11 @@ const configSchema = z.strictObject({
       /** Default service account on workers. */
       user: z.string().regex(/^[a-z_][a-z0-9_-]*$/).default("slaim"),
       /** Task directory on workers, relative to the service account's home. */
-      workDir: z.string().regex(/^[\w.-]+(\/[\w.-]+)*$/).default("slaim"),
+      workDir: z
+        .string()
+        .regex(/^[\w.-]+(\/[\w.-]+)*$/)
+        .refine((p) => p.split("/").every((s) => s !== "." && s !== ".."), { message: "must not contain . or .. segments" })
+        .default("slaim"),
       /** Directory for ControlMaster sockets; keep the path short. */
       controlDir: z.string().optional(),
       /** Extra arguments for every ssh invocation, e.g. ["-o", "StrictHostKeyChecking=no"]. */
@@ -51,15 +55,17 @@ const configSchema = z.strictObject({
     .prefault({}),
   agent: z
     .strictObject({
-      /** Only "openai" is built in; `baseURL` points it at any OpenAI-compatible server. */
-      provider: z.literal("openai").default("openai"),
-      model: z.string().default("gpt-6.2-sol"),
+      provider: z.enum(["openai", "anthropic"]).default("openai"),
+      /** Defaults to gpt-6.2-sol for openai; required for anthropic. */
+      model: z.string().optional(),
+      /** Another server that speaks the provider's API, e.g. an OpenAI-compatible one. */
       baseURL: z.string().optional(),
-      /** Falls back to the OPENAI_API_KEY environment variable. Without a key the agent is off. */
+      /** Falls back to OPENAI_API_KEY or ANTHROPIC_API_KEY in the environment. Without a key the agent is off. */
       apiKey: z.string().optional(),
       maxSteps: z.number().int().positive().default(20),
     })
-    .prefault({}),
+    .prefault({})
+    .refine((a) => a.provider === "openai" || a.model !== undefined, { message: "agent.model is required for this provider" }),
 });
 
 export type Config = z.infer<typeof configSchema>;

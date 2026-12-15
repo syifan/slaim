@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createSlaim, type Slaim } from "../../src/app.ts";
 import { parseConfig } from "../../src/config.ts";
 import { SshExecutor } from "../../src/executor/ssh.ts";
+import { PULL_AND_RUN_EXAMPLE } from "../../src/instructions.ts";
 import { ensureHeadKey } from "../../src/keys.ts";
 
 /**
@@ -145,6 +146,10 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
       expect(added.body.cores).toBeGreaterThan(0);
       expect(added.body.memoryMb).toBeGreaterThan(256);
       expect(added.body.freeDiskMb).toBeGreaterThan(0);
+      // The probe measured the machine, so the scheduler may use it at once.
+      expect(added.body.freeMemoryMb).toBeGreaterThan(0);
+      expect(added.body.load1).toBeGreaterThanOrEqual(0);
+      expect(added.body.measuredAt).toBeGreaterThan(0);
     }
   });
 
@@ -185,6 +190,35 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     const listing = execFileSync("tar", ["-tz"], { input: Buffer.from(await archive.arrayBuffer()), encoding: "utf8" });
     expect(listing).toContain("out.txt");
     expect(listing).not.toContain(".slaim");
+  });
+
+  it("runs the upload-and-run example of the instructions as written", async () => {
+    const job = await api("POST", "/api/jobs", {
+      name: "cache sweep",
+      hold: true,
+      resources: { cores: 1, memoryMb: 2000 },
+      tasks: [{ command: PULL_AND_RUN_EXAMPLE }],
+    });
+    expect(job.status).toBe(201);
+    const { arch } = (await api("GET", "/api/machines")).body[0];
+    const program = '#!/bin/sh\necho "simulated with $*"\n';
+    expect((await api("PUT", `/api/jobs/${job.body.id}/inputs/bin/sim-linux-${arch}`, program)).status).toBe(201);
+    await api("POST", `/api/jobs/${job.body.id}/start`);
+    const [task] = (await api("GET", `/api/jobs/${job.body.id}/tasks`)).body;
+    expect(await waitFor(task.id, finished)).toMatchObject({ state: "succeeded" });
+    expect((await api("GET", `/api/tasks/${task.id}/files/result.txt`)).body).toBe("simulated with --size 64\n");
+  });
+
+  it("records the failure of a task whose environment breaks PATH, once", async () => {
+    const res = await api("POST", "/api/jobs", {
+      resources: { cores: 1, memoryMb: 100 },
+      tasks: [{ command: "echo started; ls; exit 9", env: { PATH: "/nonexistent" } }],
+    });
+    const [task] = (await api("GET", `/api/jobs/${res.body.id}/tasks`)).body;
+    expect(await waitFor(task.id, finished)).toMatchObject({ state: "failed", exitCode: 9, attempt: 0 });
+    await new Promise((r) => setTimeout(r, 1500));
+    expect((await api("GET", `/api/tasks/${task.id}`)).body).toMatchObject({ state: "failed", attempt: 0 });
+    expect((await api("GET", `/api/tasks/${task.id}/files/stdout`)).body).toBe("started\n");
   });
 
   it("marks a task that exits non-zero as failed and keeps its output", async () => {

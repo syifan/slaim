@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { userInfo } from "node:os";
-import type { Readable } from "node:stream";
+import { PassThrough, type Readable } from "node:stream";
 import * as scripts from "./scripts.ts";
 import type { Executor, OutputFile, PollResult, ProbeResult, Target, TaskSpec } from "./types.ts";
 
@@ -17,8 +17,13 @@ export interface SshOptions {
   timeoutMs?: number;
 }
 
-/** sshd accepts 10 sessions per connection by default (MaxSessions); stay well below. */
-const MAX_SESSIONS_PER_HOST = 4;
+/**
+ * Sessions per host. sshd accepts 10 per connection by default (MaxSessions);
+ * stay below. File streams can last long, so they have a limit of their own
+ * and can never hold up the short control commands (poll, probe, start).
+ */
+const MAX_SESSIONS = { control: 4, stream: 3 };
+type SessionKind = keyof typeof MAX_SESSIONS;
 
 /**
  * Runs sh scripts on workers through the system `ssh` binary, so the head's
@@ -60,13 +65,15 @@ export class SshExecutor implements Executor {
     ];
   }
 
-  private async acquire(target: Target): Promise<() => void> {
-    const key = `${target.user}@${target.host}:${target.port}`;
-    this.targets.set(key, target);
+  /** Waits for a free session of this kind on the host; the result gives it back. */
+  private async acquire(target: Target, kind: SessionKind): Promise<() => void> {
+    const host = `${target.user}@${target.host}:${target.port}`;
+    this.targets.set(host, target);
+    const key = `${kind} ${host}`;
     let s = this.sessions.get(key);
     if (!s) this.sessions.set(key, (s = { active: 0, waiting: [] }));
     const slot = s;
-    if (slot.active >= MAX_SESSIONS_PER_HOST) await new Promise<void>((resolve) => slot.waiting.push(resolve));
+    if (slot.active >= MAX_SESSIONS[kind]) await new Promise<void>((resolve) => slot.waiting.push(resolve));
     else slot.active++;
     return () => {
       const next = slot.waiting.shift();
@@ -85,7 +92,7 @@ export class SshExecutor implements Executor {
 
   /** Runs a script to completion; resolves with its exit status and stdout. */
   private async run(target: Target, script: string): Promise<{ code: number; stdout: string; stderr: string }> {
-    const release = await this.acquire(target);
+    const release = await this.acquire(target, "control");
     try {
       return await new Promise((resolve, reject) => {
         const child = this.spawnShell(target, script);
@@ -112,19 +119,35 @@ export class SshExecutor implements Executor {
     return r.stdout;
   }
 
-  /** Streams a script's stdout. Holds one of the host's session slots until the stream ends. */
-  private async stream(target: Target, script: string): Promise<Readable> {
-    const release = await this.acquire(target);
+  /**
+   * Streams a script's stdout. The returned stream ends normally only when
+   * the script has delivered all its output and exited with 0; a failing
+   * script or a dropped connection makes it fail, so that a truncated file
+   * cannot pass for a complete one.
+   */
+  protected async stream(target: Target, script: string): Promise<Readable> {
+    const release = await this.acquire(target, "stream");
     const child = this.spawnShell(target, script);
-    child.stderr!.resume();
-    const out = child.stdout!;
+    const out = new PassThrough();
+    let stderr = "";
+    child.stderr!.on("data", (d) => (stderr += d));
+    child.stdout!.pipe(out, { end: false });
     child.on("error", (e) => out.destroy(e));
+    // `close` comes after the exit and after stdout has been read to its end.
     child.on("close", (code) => {
       release();
-      if (code !== 0) out.destroy(new Error(`stream from ${target.host} ended with exit ${code}`));
+      if (code === 0) out.end();
+      else out.destroy(new Error(`stream from ${target.host} broke off (exit ${code}): ${stderr.trim()}`));
     });
-    out.on("close", () => child.kill());
+    out.on("close", () => child.kill()); // the reader went away
     return out;
+  }
+
+  /** Whether the task directory, or a file in it, exists. */
+  private async exists(target: Target, runDir: string, path?: string): Promise<boolean> {
+    const r = await this.run(target, scripts.existsScript(this.options.workDir, runDir, path));
+    if (r.code !== 0 && r.code !== scripts.NOT_FOUND) throw new Error(`reading from ${target.host} failed: ${r.stderr.trim()}`);
+    return r.code === 0;
   }
 
   async probe(target: Target): Promise<ProbeResult> {
@@ -147,13 +170,12 @@ export class SshExecutor implements Executor {
   }
 
   async readFile(target: Target, runDir: string, path: string): Promise<Readable | null> {
-    const r = await this.run(target, scripts.statScript(this.options.workDir, runDir, path));
-    if (r.code === scripts.NOT_FOUND) return null;
-    if (r.code !== 0) throw new Error(`reading a file on ${target.host} failed: ${r.stderr.trim()}`);
+    if (!(await this.exists(target, runDir, path))) return null;
     return this.stream(target, scripts.catScript(this.options.workDir, runDir, path));
   }
 
-  archive(target: Target, runDir: string): Promise<Readable> {
+  async archive(target: Target, runDir: string): Promise<Readable | null> {
+    if (!(await this.exists(target, runDir))) return null;
     return this.stream(target, scripts.archiveScript(this.options.workDir, runDir));
   }
 

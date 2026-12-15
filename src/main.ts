@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createOpenAI } from "@ai-sdk/openai";
 import { serve } from "@hono/node-server";
 import { createSlaim } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { SshExecutor } from "./executor/ssh.ts";
 import { ensureHeadKey } from "./keys.ts";
+import { agentModel } from "./policy/model.ts";
 
 const configPath = process.argv[2] ?? process.env.SLAIM_CONFIG ?? "slaim.config.json";
 if (!existsSync(configPath)) {
@@ -17,8 +17,8 @@ const config = loadConfig(configPath);
 mkdirSync(config.dataDir, { recursive: true });
 const key = ensureHeadKey(config.dataDir);
 
-const apiKey = config.agent.apiKey ?? process.env.OPENAI_API_KEY;
-if (!apiKey) console.warn("No agent.apiKey or OPENAI_API_KEY: the policy agent is off; requests will stay open.");
+const model = agentModel(config.agent, process.env);
+if (!model) console.warn("No API key for the policy agent's model: the agent is off; requests will stay open.");
 if (config.auth.devMode) console.warn("Dev mode is on: anyone who can reach this server can log in as any user.");
 if (config.auth.admins.length === 0) console.warn("auth.admins is empty: nobody can administer this cluster.");
 
@@ -30,7 +30,7 @@ const slaim = createSlaim(config, {
     controlDir: config.ssh.controlDir,
     extraArgs: config.ssh.extraArgs,
   }),
-  model: apiKey ? createOpenAI({ apiKey, baseURL: config.agent.baseURL })(config.agent.model) : null,
+  model,
   headPublicKey: key.publicKey,
   webDir: existsSync(webDir) ? webDir : undefined,
 });
