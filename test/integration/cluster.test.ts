@@ -1,0 +1,266 @@
+import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { serve, type ServerType } from "@hono/node-server";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createSlaim, type Slaim } from "../../src/app.ts";
+import { parseConfig } from "../../src/config.ts";
+import { SshExecutor } from "../../src/executor/ssh.ts";
+import { ensureHeadKey } from "../../src/keys.ts";
+
+/**
+ * End-to-end tests against real workers: Docker containers that run sshd and
+ * have nothing of slaim installed. The head runs in this process with the
+ * real SshExecutor, and everything goes through its HTTP API.
+ */
+
+const IMAGE = "slaim-test-worker";
+const hasDocker = spawnSync("docker", ["info"], { stdio: "ignore" }).status === 0;
+if (!hasDocker) console.warn("Docker is not available: skipping the integration tests.");
+
+// Asynchronous, because the head runs in this process and containers call back into it.
+const run = promisify(execFile);
+const docker = async (...args: string[]) => (await run("docker", args)).stdout.trim();
+
+interface Head {
+  slaim: Slaim;
+  server: ServerType;
+  url: string;
+}
+
+describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
+  const dataDir = mkdtempSync("/tmp/slaim-it-");
+  const workers: { name: string; container: string; port: number }[] = [];
+  let head: Head;
+  let token: string;
+
+  /** Starts a head on the shared data directory, as a (re)started service would. */
+  async function startHead(): Promise<Head> {
+    // Containers reach the host as host.docker.internal: through the bridge
+    // on Linux (so listen on all interfaces), through loopback on Docker Desktop.
+    const host = process.platform === "linux" ? "0.0.0.0" : "127.0.0.1";
+    let slaim!: Slaim;
+    const server = serve({ fetch: (req) => slaim.app.fetch(req), hostname: host, port: 0 });
+    await new Promise((resolve) => server.once("listening", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const config = parseConfig({
+      dataDir,
+      publicUrl: `http://host.docker.internal:${port}`,
+      auth: { admins: ["admin"], devMode: true },
+      monitor: { pollIntervalSeconds: 0.5, unreachableAfterPolls: 2 },
+    });
+    const key = ensureHeadKey(dataDir);
+    slaim = createSlaim(config, {
+      executor: new SshExecutor({
+        keyPath: key.keyPath,
+        workDir: config.ssh.workDir,
+        controlDir: join(dataDir, "cm"),
+        extraArgs: ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"],
+      }),
+      model: null,
+      headPublicKey: key.publicKey,
+    });
+    slaim.start();
+    return { slaim, server, url: `http://127.0.0.1:${port}` };
+  }
+
+  async function stopHead(h: Head): Promise<void> {
+    await new Promise((resolve) => h.server.close(resolve));
+    await h.slaim.stop();
+  }
+
+  async function api(method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
+    const res = await fetch(head.url + path, {
+      method,
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+      body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+    });
+    const text = await res.text();
+    try {
+      return { status: res.status, body: JSON.parse(text) };
+    } catch {
+      return { status: res.status, body: text };
+    }
+  }
+
+  /** Submits a job of one task (1 core, 100 MB) and returns the task's id. */
+  async function submit(command: string, extra: Record<string, unknown> = {}): Promise<{ jobId: number; taskId: number }> {
+    const res = await api("POST", "/api/jobs", { resources: { cores: 1, memoryMb: 100 }, tasks: [{ command }], ...extra });
+    expect(res.status).toBe(201);
+    const [task] = (await api("GET", `/api/jobs/${res.body.id}/tasks`)).body;
+    return { jobId: res.body.id, taskId: task.id };
+  }
+
+  async function waitFor(taskId: number, done: (task: any) => boolean, seconds = 30): Promise<any> {
+    let task;
+    for (let i = 0; i < seconds * 5; i++) {
+      task = (await api("GET", `/api/tasks/${taskId}`)).body;
+      if (done(task)) return task;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    throw new Error(`task ${taskId} is stuck: ${JSON.stringify(task)}`);
+  }
+  const finished = (t: any) => ["succeeded", "failed"].includes(t.state);
+  const started = (t: any) => t.state === "running" && t.startedAt !== null;
+
+  beforeAll(async () => {
+    await docker("build", "-q", "-t", IMAGE, import.meta.dirname);
+    for (const name of ["w1", "w2"]) {
+      const container = await docker("run", "-d", "--rm", "-p", "127.0.0.1::22", "--add-host=host.docker.internal:host-gateway", IMAGE);
+      const port = Number((await docker("port", container, "22")).split("\n")[0]!.split(":").pop());
+      workers.push({ name, container, port });
+    }
+    head = await startHead();
+    token = (await api("POST", "/api/auth/dev-login", { login: "admin" })).body.token;
+  });
+
+  afterAll(async () => {
+    if (head) await stopHead(head);
+    for (const w of workers) spawnSync("docker", ["rm", "-f", w.container], { stdio: "ignore" });
+  });
+
+  it("joins machines with the join script, probes them and marks them ready", async () => {
+    const { command } = (await api("GET", "/api/admin/join")).body;
+    expect(command).toBe(`curl -fsSL ${head.url.replace("127.0.0.1", "host.docker.internal")}/join.sh | sudo sh`);
+    for (const w of workers) {
+      // Before joining there is no account: the probe fails and says so.
+      if (w.name === "w1") {
+        const early = await api("POST", "/api/admin/machines", { name: "early", host: "127.0.0.1", port: w.port });
+        expect(early.body.status).toBe("unprobed");
+        expect(early.body.error).toMatch(/Permission denied|failed/);
+        expect((await api("DELETE", "/api/admin/machines/early")).status).toBe(200);
+      }
+      // The container runs as root and has no sudo; otherwise this is the join command. Twice: it is idempotent.
+      const join = command.replace("| sudo sh", "| sh");
+      await docker("exec", w.container, "sh", "-c", join);
+      expect(await docker("exec", w.container, "sh", "-c", join)).toContain("is ready for slaim");
+      expect(await docker("exec", w.container, "sh", "-c", "wc -l < /home/slaim/.ssh/authorized_keys")).toBe("1");
+
+      const added = await api("POST", "/api/admin/machines", { name: w.name, host: "127.0.0.1", port: w.port, labels: [w.name] });
+      expect(added.status).toBe(201);
+      expect(added.body).toMatchObject({ status: "ready", error: null, os: "linux", gpus: 0, sshUser: "slaim" });
+      expect(["x86_64", "arm64"]).toContain(added.body.arch);
+      expect(added.body.cores).toBeGreaterThan(0);
+      expect(added.body.memoryMb).toBeGreaterThan(256);
+      expect(added.body.freeDiskMb).toBeGreaterThan(0);
+    }
+  });
+
+  it("runs a job end to end: upload inputs, pull them in the task, fetch outputs", async () => {
+    const job = await api("POST", "/api/jobs", {
+      name: "e2e",
+      hold: true,
+      resources: { cores: 1, memoryMb: 100 },
+      tasks: [
+        {
+          command: `curl -fsS -H "Authorization: Bearer $SLAIM_JOB_TOKEN" -o in.txt "$SLAIM_URL/api/jobs/$SLAIM_JOB_ID/inputs/data/in.txt" &&
+            tr a-z A-Z < in.txt > out.txt && mkdir -p deep/er && echo nested > deep/er/file &&
+            echo "$GREETING from task $SLAIM_TASK_ID (index $SLAIM_TASK_INDEX) on $SLAIM_OS/$SLAIM_ARCH"`,
+          env: { GREETING: "it's \"hello\"" },
+        },
+      ],
+    });
+    expect(job.body.state).toBe("held");
+    const id = job.body.id;
+    expect((await api("PUT", `/api/jobs/${id}/inputs/data/in.txt`, "hello slaim\n")).status).toBe(201);
+    const [task] = (await api("GET", `/api/jobs/${id}/tasks`)).body;
+    await new Promise((r) => setTimeout(r, 1200));
+    expect((await api("GET", `/api/tasks/${task.id}`)).body.state).toBe("pending"); // held
+    expect((await api("POST", `/api/jobs/${id}/start`)).status).toBe(200);
+
+    const done = await waitFor(task.id, finished);
+    expect(done).toMatchObject({ state: "succeeded", exitCode: 0, machine: "w1", attempt: 0 });
+    expect((await api("GET", `/api/jobs/${id}`)).body).toMatchObject({ state: "succeeded", taskCounts: { succeeded: 1 } });
+
+    expect((await api("GET", `/api/tasks/${task.id}/files`)).body.map((f: any) => f.path)).toEqual(["deep/er/file", "in.txt", "out.txt", "stderr", "stdout"]);
+    expect((await api("GET", `/api/tasks/${task.id}/files/out.txt`)).body).toBe("HELLO SLAIM\n");
+    expect((await api("GET", `/api/tasks/${task.id}/files/deep/er/file`)).body).toBe("nested\n");
+    const { arch } = (await api("GET", "/api/machines")).body[0];
+    expect((await api("GET", `/api/tasks/${task.id}/files/stdout`)).body).toBe(`it's "hello" from task ${task.id} (index 0) on linux/${arch}\n`);
+    expect((await api("GET", `/api/tasks/${task.id}/files/nope`)).status).toBe(404);
+
+    const archive = await fetch(`${head.url}/api/tasks/${task.id}/archive`, { headers: { authorization: `Bearer ${token}` } });
+    const listing = execFileSync("tar", ["-tz"], { input: Buffer.from(await archive.arrayBuffer()), encoding: "utf8" });
+    expect(listing).toContain("out.txt");
+    expect(listing).not.toContain(".slaim");
+  });
+
+  it("marks a task that exits non-zero as failed and keeps its output", async () => {
+    const { jobId, taskId } = await submit("echo boom >&2; exit 7");
+    expect(await waitFor(taskId, finished)).toMatchObject({ state: "failed", exitCode: 7 });
+    expect((await api("GET", `/api/jobs/${jobId}`)).body.state).toBe("failed");
+    expect((await api("GET", `/api/tasks/${taskId}/files/stderr`)).body).toBe("boom\n");
+    await new Promise((r) => setTimeout(r, 1500));
+    expect((await api("GET", `/api/tasks/${taskId}`)).body).toMatchObject({ state: "failed", attempt: 0 }); // not retried
+  });
+
+  it("measures peak memory and shows the mismatch with the declaration", async () => {
+    // Holds about 300 MB against 100 MB declared.
+    const { jobId, taskId } = await submit(`x=$(head -c 300000000 /dev/zero | tr '\\0' a); sleep 3; echo \${#x}`);
+    const running = await waitFor(taskId, started);
+    expect(running.machine).toBe("w1");
+    const done = await waitFor(taskId, finished);
+    expect(done.state).toBe("succeeded");
+    expect(done.peakMemoryMb).toBeGreaterThan(250);
+    expect(done.peakMemoryMb).toBeLessThan(2000);
+    const group = (await api("GET", "/api/memory")).body.find((g: any) => g.jobId === jobId);
+    expect(group).toMatchObject({ declaredMb: 100, mismatch: "over" });
+    expect(group.scheduledMb).toBeCloseTo(done.peakMemoryMb * 1.2, 0);
+    // The poll also brought the machine's load and free memory.
+    const [w1] = (await api("GET", "/api/machines")).body;
+    expect(w1.load1).toBeGreaterThanOrEqual(0);
+    expect(w1.freeMemoryMb).toBeGreaterThan(0);
+    expect(w1.measuredAt).toBeGreaterThan(Date.now() - 10_000);
+  });
+
+  it("cancels a job and kills its processes on the worker", async () => {
+    const { jobId, taskId } = await submit("sh -c 'sleep 311' & sleep 312");
+    await waitFor(taskId, started);
+    const sleeping = () => spawnSync("docker", ["exec", workers[0]!.container, "pgrep", "-f", "^sleep 31[12]$"], { encoding: "utf8" }).stdout.trim();
+    expect(sleeping().split("\n")).toHaveLength(2);
+    const other = await submit("sleep 2; echo untouched");
+
+    expect((await api("POST", `/api/jobs/${jobId}/cancel`)).body.state).toBe("cancelled");
+    for (let i = 0; i < 50 && sleeping() !== ""; i++) await new Promise((r) => setTimeout(r, 100));
+    expect(sleeping()).toBe("");
+    expect((await api("GET", `/api/tasks/${taskId}`)).body.state).toBe("cancelled");
+    // Another task on the same machine is not hit.
+    expect(await waitFor(other.taskId, finished)).toMatchObject({ state: "succeeded", machine: "w1" });
+  });
+
+  it("survives a head restart: the task keeps running and is picked up again", async () => {
+    const { taskId } = await submit("sleep 4; echo done > result");
+    await waitFor(taskId, started);
+    await stopHead(head);
+    await new Promise((r) => setTimeout(r, 500));
+    head = await startHead(); // same database, new process state
+    const after = (await api("GET", `/api/tasks/${taskId}`)).body;
+    expect(after.state).toBe("running");
+    const done = await waitFor(taskId, finished);
+    expect(done).toMatchObject({ state: "succeeded", attempt: 0 });
+    expect((await api("GET", `/api/tasks/${taskId}/files/result`)).body).toBe("done\n");
+    // A task that ended while the head was away is recorded too.
+    const quick = await submit("sleep 1; exit 5");
+    await waitFor(quick.taskId, started);
+    await stopHead(head);
+    await new Promise((r) => setTimeout(r, 2000));
+    head = await startHead();
+    expect(await waitFor(quick.taskId, finished)).toMatchObject({ state: "failed", exitCode: 5, attempt: 0 });
+  });
+
+  it("honours constraints and requeues the tasks of a worker that disappears", async () => {
+    const pinned = await submit("echo here", { constraints: { labels: ["w2"] } });
+    expect(await waitFor(pinned.taskId, finished)).toMatchObject({ state: "succeeded", machine: "w2" });
+
+    const { taskId } = await submit("sleep 3; echo made it");
+    expect((await waitFor(taskId, started)).machine).toBe("w1");
+    await docker("kill", workers[0]!.container);
+    const done = await waitFor(taskId, finished, 60);
+    expect(done).toMatchObject({ state: "succeeded", machine: "w2", attempt: 1 });
+    expect((await api("GET", `/api/tasks/${taskId}/files/stdout`)).body).toBe("made it\n");
+    const [w1] = (await api("GET", "/api/machines")).body;
+    expect(w1).toMatchObject({ name: "w1", status: "unreachable" });
+  });
+});

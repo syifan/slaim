@@ -1,0 +1,25 @@
+# systemd unit for the slaim head.
+#
+#   sudo useradd --system --create-home --home-dir /var/lib/slaim slaim-head
+#   sudo cp deploy/slaim.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now slaim
+#
+# Adjust the paths below to where you put slaim and its config file.
+[Unit]
+Description=slaim head (cluster job scheduler)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=slaim-head
+WorkingDirectory=/opt/slaim
+ExecStart=/usr/bin/node /opt/slaim/dist/main.js /etc/slaim/config.json
+# The policy agent's key: a file with the line OPENAI_API_KEY=...
+EnvironmentFile=-/etc/slaim/env
+Restart=always
+RestartSec=5
+# Tasks run on the workers, detached; restarting the head does not touch them.
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

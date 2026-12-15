@@ -1,0 +1,148 @@
+import { describe, expect, it } from "vitest";
+import { hashToken } from "../src/auth.ts";
+import { BUILTIN_GITHUB_CLIENT_ID } from "../src/config.ts";
+import { testCluster } from "./helpers.ts";
+
+/** A stand-in for GitHub: answers the device-flow endpoints from a script and records the calls. */
+function fakeGitHub(tokenAnswers: Record<string, unknown>[], login = "alice") {
+  const calls: { url: string; body: any; authorization?: string }[] = [];
+  const fetch = (async (url: string, init: RequestInit = {}) => {
+    const headers = init.headers as Record<string, string>;
+    calls.push({ url, body: init.body ? JSON.parse(init.body as string) : undefined, authorization: headers.authorization });
+    if (url === "https://github.com/login/device/code") {
+      return Response.json({ device_code: "dev-123", user_code: "ABCD-1234", verification_uri: "https://github.com/login/device", interval: 5, expires_in: 900 });
+    }
+    if (url === "https://github.com/login/oauth/access_token") return Response.json(tokenAnswers.shift());
+    if (url === "https://api.github.com/user") return Response.json({ login });
+    return new Response("not found", { status: 404 });
+  }) as typeof globalThis.fetch;
+  return { fetch, calls };
+}
+
+describe("dev mode", () => {
+  it("logs in known users without GitHub and refuses unknown ones", async () => {
+    const c = testCluster();
+    const ok = await c.api(null, "POST", "/api/auth/dev-login", { login: "alice" });
+    expect(ok.body).toMatchObject({ status: "ok", login: "alice" });
+    const me = await c.slaim.app.request("/api/me", { headers: { authorization: `Bearer ${ok.body.token}` } });
+    expect(await me.json()).toMatchObject({ login: "alice", isAdmin: false });
+    expect((await c.api(null, "POST", "/api/auth/dev-login", { login: "mallory" })).body).toEqual({ status: "not_allowed", login: "mallory" });
+  });
+
+  it("is off unless configured", async () => {
+    const c = testCluster({ config: { auth: { admins: ["admin"] } } });
+    expect((await c.api(null, "POST", "/api/auth/dev-login", { login: "admin" })).body.status).toBe("failed");
+    expect((await c.api(null, "GET", "/api/info")).body.devMode).toBe(false);
+  });
+});
+
+describe("tokens", () => {
+  it("rejects requests without a valid token", async () => {
+    const c = testCluster();
+    expect((await c.api(null, "GET", "/api/jobs")).status).toBe(401);
+    expect((await c.api(null, "GET", "/api/jobs", undefined, { authorization: "Bearer nope" })).status).toBe(401);
+    expect((await c.api(null, "GET", "/api/admin/users")).status).toBe(401);
+  });
+
+  it("creates, lists and revokes personal tokens, storing only hashes", async () => {
+    const c = testCluster();
+    const created = await c.api("alice", "POST", "/api/tokens", { name: "my agent" });
+    expect(created.status).toBe(201);
+    const { token, id } = created.body;
+    expect(token).toMatch(/^slaim_pat_/);
+
+    const withToken = { authorization: `Bearer ${token}` };
+    expect((await c.api(null, "GET", "/api/me", undefined, withToken)).body.login).toBe("alice");
+
+    const list = (await c.api("alice", "GET", "/api/tokens")).body;
+    expect(list.map((t: any) => [t.name, t.kind])).toEqual([["website login", "session"], ["my agent", "api"]]);
+    expect(JSON.stringify(list)).not.toContain(token);
+    expect(list[1].lastUsedAt).toBeGreaterThan(0);
+    // The database holds the hash, never the token.
+    expect(c.slaim.store.useToken(hashToken(token))?.login).toBe("alice");
+    expect(c.slaim.store.useToken(token)).toBeUndefined();
+
+    expect((await c.api("bob", "DELETE", `/api/tokens/${id}`)).status).toBe(404); // not bob's
+    expect((await c.api("alice", "DELETE", `/api/tokens/${id}`)).status).toBe(200);
+    expect((await c.api(null, "GET", "/api/me", undefined, withToken)).status).toBe(401);
+  });
+
+  it("stops working when the user is removed", async () => {
+    const c = testCluster();
+    const { token } = (await c.api("bob", "POST", "/api/tokens", { name: "t" })).body;
+    await c.api("admin", "DELETE", "/api/admin/users/bob");
+    expect((await c.api(null, "GET", "/api/me", undefined, { authorization: `Bearer ${token}` })).status).toBe(401);
+  });
+});
+
+describe("GitHub device flow", () => {
+  it("shows a code, polls until GitHub confirms and issues a session token", async () => {
+    const gh = fakeGitHub([{ error: "authorization_pending" }, { error: "slow_down", interval: 10 }, { access_token: "gho_secret" }], "Alice");
+    const c = testCluster({ fetch: gh.fetch, config: { auth: { admins: ["admin"] } } });
+
+    const start = await c.api(null, "POST", "/api/auth/device/start");
+    expect(start.body).toEqual({ deviceCode: "dev-123", userCode: "ABCD-1234", verificationUri: "https://github.com/login/device", interval: 5, expiresIn: 900 });
+    expect(gh.calls[0]!.body).toEqual({ client_id: BUILTIN_GITHUB_CLIENT_ID });
+
+    const poll = () => c.api(null, "POST", "/api/auth/device/poll", { deviceCode: "dev-123" });
+    expect((await poll()).body).toEqual({ status: "pending" });
+    expect((await poll()).body).toEqual({ status: "pending", interval: 10 });
+    const done = (await poll()).body;
+    // GitHub logins are case-insensitive; the stored spelling wins.
+    expect(done).toMatchObject({ status: "ok", login: "alice" });
+    expect(gh.calls[1]!.body).toEqual({
+      client_id: BUILTIN_GITHUB_CLIENT_ID,
+      device_code: "dev-123",
+      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+    });
+    expect(gh.calls.at(-1)).toMatchObject({ url: "https://api.github.com/user", authorization: "Bearer gho_secret" });
+    expect((await c.api(null, "GET", "/api/me", undefined, { authorization: `Bearer ${done.token}` })).body.login).toBe("alice");
+  });
+
+  it("turns away GitHub users who are not members", async () => {
+    const gh = fakeGitHub([{ access_token: "gho_x" }], "stranger");
+    const c = testCluster({ fetch: gh.fetch });
+    const r = await c.api(null, "POST", "/api/auth/device/poll", { deviceCode: "dev-123" });
+    expect(r.body).toEqual({ status: "not_allowed", login: "stranger" });
+  });
+
+  it("reports an expired or refused code", async () => {
+    const gh = fakeGitHub([{ error: "expired_token" }, { error: "access_denied" }]);
+    const c = testCluster({ fetch: gh.fetch });
+    const poll = () => c.api(null, "POST", "/api/auth/device/poll", { deviceCode: "dev-123" });
+    expect((await poll()).body).toEqual({ status: "failed", error: "expired_token" });
+    expect((await poll()).body).toEqual({ status: "failed", error: "access_denied" });
+  });
+
+  it("uses a configured client ID", async () => {
+    const gh = fakeGitHub([]);
+    const c = testCluster({ fetch: gh.fetch, config: { auth: { admins: [], githubClientId: "Iv1.custom" } } });
+    await c.api(null, "POST", "/api/auth/device/start");
+    expect(gh.calls[0]!.body).toEqual({ client_id: "Iv1.custom" });
+  });
+});
+
+describe("users and admins", () => {
+  it("makes the configured admins admins, and lets only admins manage users", async () => {
+    const c = testCluster();
+    expect((await c.api("admin", "GET", "/api/me")).body.isAdmin).toBe(true);
+    expect((await c.api("alice", "GET", "/api/admin/users")).status).toBe(403);
+    expect((await c.api("alice", "PUT", "/api/admin/users/alice", { isAdmin: true })).status).toBe(403);
+
+    expect((await c.api("admin", "PUT", "/api/admin/users/carol", { isAdmin: false })).body).toMatchObject({ login: "carol", isAdmin: false });
+    expect((await c.api("carol", "GET", "/api/me")).status).toBe(200);
+    await c.api("admin", "PUT", "/api/admin/users/carol", { isAdmin: true, quotaCores: 16 });
+    expect((await c.api("carol", "GET", "/api/admin/users")).body.map((u: any) => [u.login, u.isAdmin, u.quotaCores])).toEqual([
+      ["admin", true, null],
+      ["alice", false, null],
+      ["bob", false, null],
+      ["carol", true, 16],
+    ]);
+  });
+
+  it("keeps at least one admin", async () => {
+    const c = testCluster();
+    expect((await c.api("admin", "PUT", "/api/admin/users/admin", { isAdmin: false })).status).toBe(409);
+    expect((await c.api("admin", "DELETE", "/api/admin/users/admin")).status).toBe(409);
+  });
+});
