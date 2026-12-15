@@ -68,6 +68,11 @@ describe("job submission", () => {
     expect((await c.api("alice", "GET", "/api/jobs/2/tasks?state=running")).body).toHaveLength(3);
     expect((await c.api("alice", "GET", "/api/jobs/2/tasks?limit=1&offset=2")).body.map((t: any) => t.idx)).toEqual([2]);
     expect((await c.api("alice", "GET", "/api/tasks?state=running")).body).toHaveLength(3);
+    // Logins are case-insensitive in filters too.
+    expect(await ids("?user=ALICE")).toEqual([1]);
+    await c.api("bob", "POST", "/api/requests", { text: "anything" });
+    expect((await c.api("alice", "GET", "/api/requests?user=Bob")).body).toHaveLength(1);
+    expect((await c.api("alice", "GET", "/api/requests?user=alice")).body).toHaveLength(0);
     expect((await c.api("alice", "GET", "/api/jobs/99")).status).toBe(404);
     expect((await c.api("alice", "GET", "/api/tasks/99")).status).toBe(404);
     expect((await c.api("alice", "GET", "/api/nothing")).status).toBe(404);

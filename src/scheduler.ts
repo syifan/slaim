@@ -7,7 +7,7 @@
 export interface SchedulerParams {
   /** Tasks of a command (fingerprint), over all jobs, that may run while its peak memory is unknown. */
   slowStartTasks: number;
-  /** A running task's peak-so-far counts as known once it has run this long. */
+  /** A running task's peak-so-far counts as known once it has run this long since its confirmed start. */
   slowStartProbeSeconds: number;
   /** Scheduled memory is max(declared, observed peak × this margin). */
   memoryMargin: number;
@@ -65,6 +65,8 @@ interface TaskBase {
 export interface RunningTask extends TaskBase {
   machine: string;
   placedAt: number;
+  /** When the worker confirmed that the task's process exists; null until then. */
+  startedAt: number | null;
   /** Peak memory measured so far. */
   peakMemoryMb: number | null;
 }
@@ -131,11 +133,12 @@ export function fingerprint(command: string): string {
  * tasks of the same fingerprint, in any job, that have run long enough to be
  * informative.
  */
-function observedPeaks(input: SchedulerInput): (t: TaskBase) => number | null {
+export function observedPeaks(input: SchedulerInput): (t: { jobId: number; fingerprint: string }) => number | null {
   const probing = new Map<string, number>();
   for (const t of input.running) {
-    if (t.peakMemoryMb === null) continue;
-    if (input.now - t.placedAt < input.params.slowStartProbeSeconds * 1000) continue;
+    // Only a task that has verifiably run for a while says something.
+    if (t.peakMemoryMb === null || t.startedAt === null) continue;
+    if (input.now - t.startedAt < input.params.slowStartProbeSeconds * 1000) continue;
     probing.set(t.fingerprint, Math.max(probing.get(t.fingerprint) ?? 0, t.peakMemoryMb));
   }
   return (t) => {

@@ -43,7 +43,6 @@ slaim.start();
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
     // Tasks on the workers keep running; the next start picks them up.
-    server.close();
-    void slaim.stop().finally(() => process.exit(0));
+    server.close(() => void slaim.stop().finally(() => process.exit(0)));
   });
 }

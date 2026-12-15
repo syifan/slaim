@@ -43,6 +43,7 @@ export function schedulerInput(store: Store, now: number): SchedulerInput {
       ...base(t),
       machine: t.machine!,
       placedAt: t.placedAt!,
+      startedAt: t.startedAt,
       peakMemoryMb: t.peakMemoryMb,
     })),
     pending: store.waitingTasks().map((t) => ({
@@ -62,8 +63,12 @@ export function schedulerInput(store: Store, now: number): SchedulerInput {
  * them and starts the tasks on their workers.
  */
 export class Dispatcher {
-  /** Tasks whose start command is on its way to a worker, by task id. */
-  private starting = new Map<number, { machine: string; done: Promise<void> }>();
+  /**
+   * Task attempts whose start command is on its way to a worker, by run
+   * directory. A task can be lost and placed again while an earlier start
+   * is still under way; each attempt has its own entry.
+   */
+  private starting = new Map<string, { machine: string; done: Promise<void> }>();
 
   private store: Store;
   private executor: Executor;
@@ -85,21 +90,19 @@ export class Dispatcher {
     for (const p of schedule(schedulerInput(this.store, Date.now()))) {
       if (!this.store.placeTask(p.taskId, p.machine)) continue;
       const task = this.store.getTask(p.taskId)!;
-      // A task can be lost and placed again while an earlier start is still
-      // under way, so the entry is removed only by the start that owns it.
-      const entry = {
-        machine: p.machine,
-        done: this.start(task, machines.get(p.machine)!).finally(() => {
-          if (this.starting.get(task.id) === entry) this.starting.delete(task.id);
-        }),
-      };
-      this.starting.set(task.id, entry);
+      const dir = runDir(task);
+      const done = this.start(task, machines.get(p.machine)!).finally(() => this.starting.delete(dir));
+      this.starting.set(dir, { machine: p.machine, done });
     }
   }
 
-  /** True while the task's start has not been answered by its worker; its files may not exist yet. */
-  isStarting(taskId: number): boolean {
-    return this.starting.has(taskId);
+  /**
+   * True while the start of this task attempt (given by its run directory)
+   * has not been answered by its worker: its files may not exist yet, so it
+   * can be neither polled nor killed.
+   */
+  isStarting(dir: string): boolean {
+    return this.starting.has(dir);
   }
 
   /** How many starts are on their way to this machine. */
@@ -136,7 +139,9 @@ export class Dispatcher {
       // The start may have half happened, so whatever is left of it is
       // killed. If the task is still on this attempt it waits for another;
       // if it was cancelled or requeued meanwhile, it is left alone.
-      if (!this.store.loseTask(task, { kill: true })) this.store.addKill(machine.name, dir);
+      const lost = this.store.loseTask(task, { kill: true });
+      if (!this.store.isRegistered(machine)) return; // removed meanwhile: nothing to clean up or blame
+      if (!lost) this.store.addKill(machine.name, dir);
       // The machine takes no more tasks until a probe of it succeeds, so a
       // machine that cannot start tasks is not tried over and over.
       if (this.store.getMachine(machine.name)?.status === "ready") {
@@ -146,6 +151,6 @@ export class Dispatcher {
     }
     const current = this.store.getTask(task.id)!;
     if (current.state === "running" && current.attempt === task.attempt) this.store.confirmTaskStart(task.id);
-    else this.store.addKill(machine.name, dir); // cancelled or requeued while it was starting
+    else if (this.store.isRegistered(machine)) this.store.addKill(machine.name, dir); // cancelled or requeued while it was starting
   }
 }

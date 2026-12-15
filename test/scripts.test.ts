@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
@@ -210,4 +210,30 @@ describe("worker scripts on this machine", () => {
     const left = execFileSync("sh", ["-c", `ps -A -o args= | grep -c "[:] ${marker}" || true`], { encoding: "utf8" }).trim();
     expect(left).toBe("0");
   }, 20_000);
+
+  it("kills a descendant that ignores SIGTERM even when the command's shell has exited", async () => {
+    const executor = new LocalExecutor();
+    const marker = `slaim-orphan-${process.pid}-${Date.now()}`;
+    const alive = () => execFileSync("sh", ["-c", `ps -A -o args= | grep -c "[:] ${marker}" || true`], { encoding: "utf8" }).trim();
+    // The command's shell dies of SIGTERM as usual; its child ignores it.
+    await executor.startTask(here, { runDir: "23-0", command: `sh -c 'trap "" TERM; sleep 600; : ${marker}' & wait`, env: {} });
+    await until(executor, "23-0", (s) => s.state === "running");
+    await new Promise((r) => setTimeout(r, 300)); // let the trap be set
+    await executor.poll(here, [], ["23-0"]);
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(alive()).toBe("1"); // the child survived SIGTERM; the wrapper waits with it
+    for (let i = 0; i < 80 && alive() !== "0"; i++) await new Promise((r) => setTimeout(r, 100));
+    expect(alive()).toBe("0"); // SIGKILL reached the group
+    expect((await executor.poll(here, ["23-0"], [])).tasks.get("23-0")!.state).toBe("gone");
+    expect(existsSync(join(executor.dir("23-0"), ".slaim/exit_code"))).toBe(false);
+
+    // A cancelled task whose processes all end on SIGTERM leaves nothing behind, and quickly.
+    await executor.startTask(here, { runDir: "24-0", command: "sleep 600", env: {} });
+    await until(executor, "24-0", (s) => s.state === "running");
+    const wrapper = readFileSync(join(executor.dir("24-0"), ".slaim/pid"), "utf8").trim();
+    await executor.poll(here, [], ["24-0"]);
+    await until(executor, "24-0", (s) => s.state === "gone");
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(spawnSync("kill", ["-0", wrapper]).status).not.toBe(0);
+  }, 30_000);
 });

@@ -25,9 +25,9 @@ export interface MonitorOptions {
  * machine when it answers polls again, and an `error` machine now and then.
  */
 export class Monitor {
-  private failedPolls = new Map<string, number>();
-  /** When each machine in the `error` state was last probed by a tick. */
-  private reprobedAt = new Map<string, number>();
+  /** Failed polls in a row, and when a machine in the `error` state was last probed by a tick; both by machine id. */
+  private failedPolls = new Map<number, number>();
+  private reprobedAt = new Map<number, number>();
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
   /** The tick in progress, and the one that follows it if any was requested meanwhile. */
@@ -108,52 +108,66 @@ export class Monitor {
   /**
    * Probes a machine: its hardware and tools, and its load and free memory
    * at this moment. If the probe succeeds the machine is ready; if not, its
-   * state stays as it was and `error` says what went wrong.
+   * state stays as it was and `error` says what went wrong. Returns null if
+   * the machine was removed while the probe was under way; the result is
+   * then dropped, also if a machine of the same name was registered since.
    */
-  async probe(name: string): Promise<Machine> {
-    const machine = this.store.getMachine(name);
-    if (!machine) throw new Error(`no machine ${name}`);
+  async probe(machine: Machine): Promise<Machine | null> {
+    let found;
+    let failure: string | null = null;
     try {
-      const p = await this.executor.probe(targetOf(machine));
-      if (p.missingTools.length > 0) throw new Error(`missing tools on the machine: ${p.missingTools.join(", ")}`);
-      this.store.updateMachine(name, {
+      found = await this.executor.probe(targetOf(machine));
+      if (found.missingTools.length > 0) failure = `missing tools on the machine: ${found.missingTools.join(", ")}`;
+    } catch (e) {
+      failure = (e as Error).message;
+    }
+    if (!this.store.isRegistered(machine)) return null;
+    if (failure !== null || !found) {
+      this.store.updateMachine(machine.name, { error: failure });
+    } else {
+      this.store.updateMachine(machine.name, {
         status: "ready",
         error: null,
-        os: p.os,
-        arch: p.arch,
-        cores: p.cores,
-        memoryMb: p.memoryMb,
-        gpus: p.gpus,
-        load1: p.load1,
-        freeMemoryMb: p.freeMemoryMb,
-        freeDiskMb: p.freeDiskMb,
+        os: found.os,
+        arch: found.arch,
+        cores: found.cores,
+        memoryMb: found.memoryMb,
+        gpus: found.gpus,
+        load1: found.load1,
+        freeMemoryMb: found.freeMemoryMb,
+        freeDiskMb: found.freeDiskMb,
         measuredAt: Date.now(),
       });
-      this.failedPolls.delete(name);
-    } catch (e) {
-      this.store.updateMachine(name, { error: (e as Error).message });
+      this.failedPolls.delete(machine.id);
     }
-    return this.store.getMachine(name)!;
+    return this.store.getMachine(machine.name)!;
   }
 
   private async pollMachine(machine: Machine): Promise<void> {
-    const watched = this.store.runningTasks(machine.name).filter((t) => !this.dispatcher.isStarting(t.id));
-    const kills = this.store.pendingKills(machine.name);
+    // An attempt whose start is still on its way has no files on the worker
+    // yet: it cannot be polled, and a kill for it would do nothing and be
+    // forgotten. Both wait for a poll issued after the start was answered.
+    const started = (dir: string) => !this.dispatcher.isStarting(dir);
+    const watched = this.store.runningTasks(machine.name).filter((t) => started(runDir(t)));
+    const kills = this.store.pendingKills(machine.name).filter(started);
     let result;
     try {
       result = await this.executor.poll(targetOf(machine), watched.map(runDir), kills);
     } catch (e) {
-      const failures = (this.failedPolls.get(machine.name) ?? 0) + 1;
-      this.failedPolls.set(machine.name, failures);
-      if (failures >= this.options.unreachableAfterPolls && machine.status !== "unreachable") {
-        this.store.updateMachine(machine.name, { status: "unreachable", error: (e as Error).message });
-        // The tasks may still be running there. They are requeued now and
-        // their old attempts are killed when the machine comes back.
-        for (const t of this.store.runningTasks(machine.name)) this.store.loseTask(t, { kill: true });
+      if (!this.store.isRegistered(machine)) return;
+      const failures = (this.failedPolls.get(machine.id) ?? 0) + 1;
+      this.failedPolls.set(machine.id, failures);
+      // Repeated while the machine stays away, so that no running task is
+      // ever left on an unreachable machine, e.g. after a crash of the head.
+      if (failures >= this.options.unreachableAfterPolls || machine.status === "unreachable") {
+        this.store.loseMachine(machine.name, (e as Error).message);
       }
       return;
     }
-    this.failedPolls.delete(machine.name);
+    // The machine was removed during the poll (and perhaps another one
+    // registered under its name): the answer is about a machine we no longer have.
+    if (!this.store.isRegistered(machine)) return;
+    this.failedPolls.delete(machine.id);
     this.store.clearKills(machine.name, kills);
     this.store.updateMachine(machine.name, {
       load1: result.load1,
@@ -195,10 +209,10 @@ export class Monitor {
   private async recover(machine: Machine): Promise<void> {
     if (machine.status === "unreachable") {
       this.store.updateMachine(machine.name, { status: "error", error: "reachable again, but it has not passed a probe yet" });
-    } else if (machine.status !== "error" || Date.now() - (this.reprobedAt.get(machine.name) ?? 0) < this.options.reprobeMinutes * 60_000) {
+    } else if (machine.status !== "error" || Date.now() - (this.reprobedAt.get(machine.id) ?? 0) < this.options.reprobeMinutes * 60_000) {
       return;
     }
-    this.reprobedAt.set(machine.name, Date.now());
-    await this.probe(machine.name);
+    this.reprobedAt.set(machine.id, Date.now());
+    await this.probe(machine);
   }
 }

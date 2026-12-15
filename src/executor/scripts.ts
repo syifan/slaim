@@ -64,9 +64,11 @@ owns() {
  * worker's own, so that a task with, say, a restricted PATH cannot break the
  * bookkeeping.
  *
- * On SIGTERM (a kill by slaim, or a shutdown) the wrapper stays until the
- * task is gone and then records no exit code: the task did not end by
- * itself. Staying lets a later SIGKILL find the group through the wrapper.
+ * On SIGTERM (a kill by slaim, or a shutdown) the wrapper records no exit
+ * code, since the task did not end by itself, and stays until nothing else
+ * is left in its process group. A later SIGKILL finds the group through the
+ * wrapper, so staying is what gets a descendant that ignores SIGTERM killed
+ * even when the command's own shell is already gone.
  */
 const WRAPPER = `
 terminated=
@@ -103,7 +105,20 @@ while kill -0 "$child" 2>/dev/null; do
   wait "$child"
   code=$?
 done
-[ -z "$terminated" ] || exit 0
+if [ -n "$terminated" ]; then
+  # Is anything in the group besides this shell and its own helpers (the ps
+  # and awk below, at most two levels down)?
+  others() {
+    ps -A -o pgid=,pid=,ppid= | awk -v g="$pgid" -v me="$$" '
+      $1 == g { parent[$2] = $3 }
+      END {
+        for (p in parent) if (p != me && parent[p] != me && parent[parent[p]] != me) found = 1
+        exit found ? 0 : 1
+      }'
+  }
+  while others; do sleep 1; done
+  exit 0
+fi
 echo "$code" > .slaim/exit_code.tmp && mv .slaim/exit_code.tmp .slaim/exit_code
 `.trim();
 

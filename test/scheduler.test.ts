@@ -44,6 +44,7 @@ const running = (machineName: string, over: Partial<RunningTask> & { cores?: num
   declared: { cores: over.cores ?? 1, memoryMb: over.memoryMb ?? 1000, gpus: 0, diskMb: 0 },
   machine: machineName,
   placedAt: 0,
+  startedAt: 0,
   peakMemoryMb: null,
   ...over,
 });
@@ -240,7 +241,7 @@ describe("memory learning", () => {
     expect(placements.map((p) => p.taskId)).toEqual([a[0]!.id, a[1]!.id]);
     expect(schedule(input({ history: unknown, running: [running("m1", { jobId: 1 }), running("m1", { jobId: 1 })], pending: b }))).toHaveLength(0);
     // A task of job 1 that has run long enough tells job 2 the command's memory use: 3000 × 1.2 = 3600 MB each.
-    const mature = running("m1", { jobId: 1, placedAt: 1_000_000 - 200_000, peakMemoryMb: 3000 });
+    const mature = running("m1", { jobId: 1, startedAt: 1_000_000 - 200_000, peakMemoryMb: 3000 });
     expect(schedule(input({ history: unknown, running: [mature], pending: b }))).toHaveLength(3);
     // The job's own finished tasks still count for more than other jobs' history.
     const history = { sameJob: new Map([["2|./sim", 500]]), anyJob: new Map([["./sim", 9000]]) };
@@ -271,12 +272,17 @@ describe("memory learning", () => {
   });
 
   it("takes the peak of a task that has run long enough as known", () => {
-    const young = running("m1", { placedAt: 1_000_000 - 10_000, peakMemoryMb: 3000 });
-    const old = running("m1", { placedAt: 1_000_000 - 200_000, peakMemoryMb: 3000 });
+    const young = running("m1", { startedAt: 1_000_000 - 10_000, peakMemoryMb: 3000 });
+    const old = running("m1", { startedAt: 1_000_000 - 200_000, peakMemoryMb: 3000 });
     const tasks = () => Array.from({ length: 8 }, () => pending());
     // Young probes: still slow start (2 run, so 0 more).
     expect(schedule(input({ history: unknown, running: [young, { ...young, id: 9001 }], pending: tasks() }))).toHaveLength(0);
     // An old probe: peak 3000 × 1.2 = 3600 MB each; 16000 − 2 × 3600 leaves room for 2 more.
     expect(schedule(input({ history: unknown, running: [old, { ...young, id: 9002 }], pending: tasks() }))).toHaveLength(2);
+    // Maturity counts from the confirmed start: a task placed long ago whose start is
+    // unconfirmed, or was confirmed only just now, is not informative yet.
+    const unconfirmed = { ...old, id: 9003, placedAt: 0, startedAt: null };
+    const lateStart = { ...old, id: 9004, placedAt: 0, startedAt: 1_000_000 - 5_000 };
+    expect(schedule(input({ history: unknown, running: [unconfirmed, lateStart], pending: tasks() }))).toHaveLength(0);
   });
 });

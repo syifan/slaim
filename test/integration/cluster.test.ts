@@ -241,7 +241,7 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     expect(done.peakMemoryMb).toBeLessThan(2000);
     const group = (await api("GET", "/api/memory")).body.find((g: any) => g.jobId === jobId);
     expect(group).toMatchObject({ declaredMb: 100, mismatch: "over" });
-    expect(group.scheduledMb).toBeCloseTo(done.peakMemoryMb * 1.2, 0);
+    expect(group.scheduledMb).toBeNull(); // nothing of the group is left to schedule
     // The poll also brought the machine's load and free memory.
     const [w1] = (await api("GET", "/api/machines")).body;
     expect(w1.load1).toBeGreaterThanOrEqual(0);
@@ -262,6 +262,10 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     expect((await api("GET", `/api/tasks/${taskId}`)).body.state).toBe("cancelled");
     // Another task on the same machine is not hit.
     expect(await waitFor(other.taskId, finished)).toMatchObject({ state: "succeeded", machine: "w1" });
+    // No wrapper lingers: the cancelled task's wrapper left once its process group was empty.
+    const wrappers = () => spawnSync("docker", ["exec", workers[0]!.container, "pgrep", "-f", "wrapper.sh"], { encoding: "utf8" }).stdout.trim();
+    for (let i = 0; i < 50 && wrappers() !== ""; i++) await new Promise((r) => setTimeout(r, 100));
+    expect(wrappers()).toBe("");
   });
 
   it("survives a head restart: the task keeps running and is picked up again", async () => {

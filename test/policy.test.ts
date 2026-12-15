@@ -280,6 +280,40 @@ describe("agent", () => {
     expect(runs[0].error).toContain("model unavailable");
   });
 
+  it("on shutdown, waits for a running agent and for the task starts its changes cause", async () => {
+    let answer!: () => void;
+    const thinking = new Promise<void>((r) => (answer = r));
+    const steps = [call(["set_user_quota", { user: "alice", maxCores: null, reason: "lift the limit" }]), say("Lifted.")];
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        await thinking;
+        return steps.shift()!;
+      },
+    });
+    const c = testCluster({ model });
+    await c.addMachine("m1");
+    c.slaim.store.setUserQuota("alice", 0.5); // alice's job cannot start until the agent lifts this
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    const realStart = c.executor.startTask.bind(c.executor);
+    c.executor.startTask = async (target, spec) => {
+      await new Promise((r) => setTimeout(r, 30)); // a start takes a moment
+      return realStart(target, spec);
+    };
+    await c.api("alice", "POST", "/api/requests", { text: "please lift my quota" });
+
+    const stopped = c.slaim.stop(); // the agent is still thinking
+    answer();
+    await stopped; // must not close the database under the agent or under the start
+
+    const again = testCluster({ dataDir: c.config.dataDir, executor: c.executor });
+    expect(again.slaim.store.getUser("alice")!.quotaCores).toBeNull();
+    const task = again.slaim.store.getTask(1)!;
+    expect(task).toMatchObject({ state: "running", machine: "m1" });
+    expect(task.startedAt).not.toBeNull(); // the start was awaited and confirmed before the database closed
+    expect(c.executor.task("1-0")).toBeDefined();
+    await again.slaim.stop();
+  });
+
   it("picks up requests that were open when the head stopped", async () => {
     const first = testCluster();
     await first.api("alice", "POST", "/api/requests", { text: "left over" });

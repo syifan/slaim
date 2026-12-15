@@ -104,7 +104,7 @@ export function Dashboard() {
           Command: (g) => <div className="mono cmd" title={g.fingerprint}>{g.fingerprint}</div>,
           Declared: (g) => gb(g.declaredMb),
           "Observed peak": (g) => gb(g.observedPeakMb),
-          "Now scheduled with": (g) => gb(g.scheduledMb),
+          "Scheduled now (tasks still to run)": (g) => (g.scheduledMb == null ? "none left" : gb(g.scheduledMb)),
           "": (g) => <Tag value={g.mismatch} />,
         }}
       />

@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS tokens (
   lastUsedAt INTEGER
 );
 CREATE TABLE IF NOT EXISTS machines (
-  name TEXT PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,     -- never reused: tells a registration from a later one of the same name
+  name TEXT NOT NULL UNIQUE,
   host TEXT NOT NULL,
   port INTEGER,
   sshUser TEXT NOT NULL,
@@ -142,6 +143,8 @@ export interface Token {
 }
 
 export interface Machine {
+  /** Identifies this registration; a machine removed and added again under the same name gets a new one. */
+  id: number;
   name: string;
   host: string;
   port: number | null;
@@ -281,7 +284,10 @@ export interface MemoryGroup {
   fingerprint: string;
   declaredMb: number;
   observedPeakMb: number;
+  /** Tasks with a measured peak. */
   tasks: number;
+  /** Tasks of the group that are waiting or running. */
+  liveTasks: number;
 }
 
 type Row = Record<string, unknown>;
@@ -327,8 +333,13 @@ export class Store {
     return { changes: Number(r.changes), id: Number(r.lastInsertRowid) };
   }
 
+  private inTransaction = false;
+
+  /** Runs `fn` atomically. Inside another transaction it simply joins it. */
   transaction<T>(fn: () => T): T {
+    if (this.inTransaction) return fn();
     this.db.exec("BEGIN IMMEDIATE");
+    this.inTransaction = true;
     try {
       const result = fn();
       this.db.exec("COMMIT");
@@ -336,6 +347,8 @@ export class Store {
     } catch (e) {
       this.db.exec("ROLLBACK");
       throw e;
+    } finally {
+      this.inTransaction = false;
     }
   }
 
@@ -424,8 +437,25 @@ export class Store {
     );
   }
 
+  /** True while this registration of the machine exists, i.e. it was not removed (and perhaps added anew) since it was read. */
+  isRegistered(machine: Pick<Machine, "id" | "name">): boolean {
+    return this.getMachine(machine.name)?.id === machine.id;
+  }
+
+  /**
+   * The machine stopped answering: it is unreachable and all tasks running
+   * there are lost, in one step. Safe to repeat.
+   */
+  loseMachine(name: string, error: string): void {
+    this.transaction(() => {
+      this.updateMachine(name, { status: "unreachable", error });
+      // The tasks may still be running there; their attempts are killed when the machine comes back.
+      for (const t of this.runningTasks(name)) this.loseTask(t, { kill: true });
+    });
+  }
+
   /** Updates the given columns of a machine. */
-  updateMachine(name: string, fields: Partial<Omit<Machine, "name" | "labels" | "draining">> & { draining?: boolean }): void {
+  updateMachine(name: string, fields: Partial<Omit<Machine, "id" | "name" | "labels" | "draining">> & { draining?: boolean }): void {
     const entries = Object.entries(fields).filter(([, v]) => v !== undefined);
     if (entries.length === 0) return;
     const values = entries.map(([, v]) => (typeof v === "boolean" ? Number(v) : v)) as SQLInputValue[];
@@ -496,7 +526,7 @@ export class Store {
     const where = ["1 = 1"];
     const args: SQLInputValue[] = [];
     if (filter.user) {
-      where.push("user = ?");
+      where.push("user = ? COLLATE NOCASE");
       args.push(filter.user);
     }
     if (filter.active) {
@@ -694,7 +724,9 @@ export class Store {
   /** Declared against observed memory per command group of the most recent jobs. */
   memoryGroups(limit: number): MemoryGroup[] {
     return this.all<MemoryGroup>(
-      `SELECT t.jobId, j.user, t.fingerprint, j.memoryMb AS declaredMb, max(t.peakMemoryMb) AS observedPeakMb, count(*) AS tasks
+      `SELECT t.jobId, j.user, t.fingerprint, j.memoryMb AS declaredMb, max(t.peakMemoryMb) AS observedPeakMb, count(*) AS tasks,
+         (SELECT count(*) FROM tasks l WHERE l.jobId = t.jobId AND l.fingerprint = t.fingerprint
+            AND l.state IN ('pending', 'lost', 'running')) AS liveTasks
        FROM tasks t JOIN jobs j ON j.id = t.jobId
        WHERE t.peakMemoryMb IS NOT NULL AND t.state IN ('succeeded', 'failed', 'running')
        GROUP BY t.jobId, t.fingerprint ORDER BY t.jobId DESC LIMIT ?`,
@@ -714,7 +746,7 @@ export class Store {
 
   listRequests(filter: { user?: string; status?: Request["status"]; limit: number }): Request[] {
     return this.all<Request>(
-      "SELECT * FROM requests WHERE (?1 IS NULL OR user = ?1) AND (?2 IS NULL OR status = ?2) ORDER BY id DESC LIMIT ?3",
+      "SELECT * FROM requests WHERE (?1 IS NULL OR user = ?1 COLLATE NOCASE) AND (?2 IS NULL OR status = ?2) ORDER BY id DESC LIMIT ?3",
       filter.user ?? null, filter.status ?? null, filter.limit,
     );
   }

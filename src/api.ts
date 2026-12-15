@@ -17,7 +17,7 @@ import { instructions } from "./instructions.ts";
 import { joinScript } from "./join.ts";
 import type { Monitor } from "./monitor.ts";
 import type { PolicyEngine } from "./policy/engine.ts";
-import { fingerprint, runningUsage, scheduledMemoryMb } from "./scheduler.ts";
+import { fingerprint, observedPeaks, runningUsage, scheduledMemoryMb } from "./scheduler.ts";
 
 export interface ApiContext {
   config: Config;
@@ -361,15 +361,22 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.get("/api/reservations", (c) => c.json(store.activeReservations()));
   app.get("/api/params", (c) => c.json(store.getParams()));
 
-  /** Declared against observed memory per command group; `mismatch` marks the large differences. */
+  /**
+   * Declared against observed memory per command group; `mismatch` marks
+   * the large differences. `scheduledMb` is what the scheduler books for a
+   * task of the group right now, by the scheduler's own rule; it is null for
+   * a group with no waiting or running task, which the scheduler no longer
+   * considers.
+   */
   app.get("/api/memory", (c) => {
-    const margin = store.getParams().memoryMargin;
+    const input = schedulerInput(store, Date.now());
+    const observed = observedPeaks(input);
     return c.json(
       store.memoryGroups(limit(c, 200)).map((g) => {
         const ratio = g.observedPeakMb / g.declaredMb;
         return {
           ...g,
-          scheduledMb: scheduledMemoryMb(g.declaredMb, g.observedPeakMb, margin),
+          scheduledMb: g.liveTasks > 0 ? scheduledMemoryMb(g.declaredMb, observed(g), input.params.memoryMargin) : null,
           mismatch: ratio > 1.2 ? "over" : ratio < 0.25 ? "under" : null,
         };
       }),
@@ -448,6 +455,11 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     if (!m) throw new HTTPException(404, { message: "no such machine" });
     return m;
   };
+  const probe = async (m: Machine) => {
+    const probed = await monitor.probe(m);
+    if (!probed) throw new HTTPException(409, { message: `machine ${m.name} was removed while it was being probed` });
+    return probed;
+  };
   /** Registers a machine and probes it; it is ready if the probe succeeds, else `error` says why not. */
   app.post("/api/admin/machines", async (c) => {
     const m = parse(machineSchema, await json(c));
@@ -463,12 +475,12 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       capMemoryMb: m.capMemoryMb ?? null,
       capGpus: m.capGpus ?? null,
     });
-    const probed = await monitor.probe(m.name);
+    const probed = await probe(store.getMachine(m.name)!);
     dispatcher.schedule();
     return c.json(machineView(probed), 201);
   });
   app.post("/api/admin/machines/:name/probe", async (c) => {
-    const probed = await monitor.probe(machine(c).name);
+    const probed = await probe(machine(c));
     dispatcher.schedule();
     return c.json(machineView(probed));
   });
