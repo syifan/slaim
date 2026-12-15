@@ -2,7 +2,9 @@ import { Button } from "@mantine/core";
 import { screen } from "@testing-library/react";
 import { expect, test } from "vitest";
 import { renderApp } from "./test/render.tsx";
-import { BRAND, theme } from "./theme.ts";
+import appCss from "./app.css?raw";
+import { StateChip } from "./components/bits.tsx";
+import { BRAND, theme, TONE_COLOR, toneOf, type Tone } from "./theme.ts";
 
 /** WCAG contrast ratio of two #rrggbb colors. */
 function contrast(a: string, b: string): number {
@@ -49,9 +51,36 @@ test("a primary button reads on both themes, also when hovered", () => {
   expect(seen).toEqual({ light: `${BRAND.white} on ${BRAND.deepSpaceBlue}`, dark: `${BRAND.deepSpaceBlue} on ${BRAND.skyBlue}` });
 });
 
-test("state chips keep their text readable", () => {
-  expect(contrast(BRAND.deepSpaceBlue, BRAND.skyBlue)).toBeGreaterThanOrEqual(4.5);
-  expect(contrast(BRAND.ink, BRAND.blueGreen)).toBeGreaterThanOrEqual(4.5);
-  expect(contrast(BRAND.deepSpaceBlue, BRAND.amberFlame)).toBeGreaterThanOrEqual(4.5);
-  expect(contrast(BRAND.deepSpaceBlue, BRAND.tigerOrange)).toBeGreaterThanOrEqual(4.5);
+/** The declarations of the rule in app.css with exactly this selector. */
+function rule(selector: string): Record<string, string> {
+  const at = appCss.indexOf(`\n${selector} {`);
+  if (at < 0) throw new Error(`app.css has no rule ${selector}`);
+  const body = appCss.slice(appCss.indexOf("{", at) + 1, appCss.indexOf("}", at));
+  return Object.fromEntries([...body.matchAll(/([\w-]+):\s*([^;]+);/g)].map((m) => [m[1]!, m[2]!.trim()]));
+}
+
+test("every state chip is styled, with text that reads on its background, on both themes", () => {
+  // What the stylesheet assigns: each tone's background, and its text color or the chips' common one.
+  const neutral = { light: rule(":root"), dark: rule(':root[data-mantine-color-scheme="dark"]') };
+  const tones: Tone[] = ["active", "good", "neutral", "warning", "bad"];
+  for (const tone of tones) {
+    for (const scheme of ["light", "dark"] as const) {
+      const styles = { ...rule(".chip"), ...rule(`.chip[data-tone="${tone}"]`) };
+      const value = (v: string) => /^var\((--[\w-]+)\)$/.exec(v)?.[1];
+      const resolve = (v: string) => (value(v) ? neutral[scheme][value(v)!]! : v);
+      const [text, background] = [resolve(styles.color!), resolve(styles.background!)];
+      expect(contrast(text, background), `${tone}, ${scheme}: ${text} on ${background}`).toBeGreaterThanOrEqual(4.5);
+      // Bars and message edges use the same color for the tone as the chip does.
+      expect(styles.background).toBe(TONE_COLOR[tone]);
+    }
+  }
+
+  // And each state gets its tone's chip.
+  const states = ["running", "succeeded", "pending", "held", "lost", "failed", "cancelled", "ready", "unprobed", "draining", "unreachable", "error", "open", "done", "declined", "enabled", "disabled", "over", "under"];
+  renderApp(<>{states.map((state) => <StateChip key={state} state={state} />)}</>);
+  for (const state of states) {
+    const chip = screen.getByText(state).closest(".chip") as HTMLElement;
+    expect(chip.dataset.tone, state).toBe(toneOf(state));
+  }
+  expect(new Set(states.map(toneOf))).toEqual(new Set(tones));
 });

@@ -131,18 +131,28 @@ interface NumberFieldProps {
 /**
  * A number that lives on the server. It shows the server's value, following
  * refetches, except while the user is editing it; leaving the field (or
- * Enter) commits the edit if it differs from the server's value.
+ * Enter) commits the edit if it differs from the server's value. An edit
+ * that is not a number is dropped, with a message.
  */
 export function NumberField({ value, onCommit, onClear, label, placeholder, width = 90 }: NumberFieldProps) {
   const [draft, setDraft] = useState<string | null>(null);
-  const commit = () => {
+  const [rejected, setRejected] = useState(false);
+  const shown = value === null ? "" : String(value);
+  const commit = (input: HTMLInputElement) => {
+    // Text that is no number, such as "-" or "1e", reaches us as an empty
+    // value. It is not a wish to clear the field: the server's value stays.
+    if (input.validity.badInput || (draft !== null && draft.trim() !== "" && !Number.isFinite(Number(draft)))) {
+      setRejected(true);
+      setDraft(null);
+      input.value = shown; // the browser still shows the rejected text
+      return;
+    }
     if (draft === null) return;
     const text = draft.trim();
     if (text === "") {
       if (onClear && value !== null) onClear();
-    } else {
-      const edited = Number(text);
-      if (Number.isFinite(edited) && edited !== value) onCommit(edited);
+    } else if (Number(text) !== value) {
+      onCommit(Number(text));
     }
     setDraft(null);
   };
@@ -153,9 +163,10 @@ export function NumberField({ value, onCommit, onClear, label, placeholder, widt
       w={width}
       aria-label={label}
       placeholder={placeholder}
-      value={draft ?? (value === null ? "" : String(value))}
-      onChange={(e) => setDraft(e.currentTarget.value)}
-      onBlur={commit}
+      value={draft ?? shown}
+      error={rejected && "Not a number; unchanged"}
+      onChange={(e) => (setDraft(e.currentTarget.value), setRejected(false))}
+      onBlur={(e) => commit(e.currentTarget)}
       onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
     />
   );

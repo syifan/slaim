@@ -25,7 +25,8 @@ export function Jobs({ me }: { me: User }) {
   const setFilter = (key: "state" | "user", value: string) =>
     setParams((old) => {
       const next = new URLSearchParams(old);
-      if (value && value !== "all") next.set(key, value);
+      // "all" means no filter for the state only: a user may be called "all".
+      if (value && !(key === "state" && value === "all")) next.set(key, value);
       else next.delete(key);
       return next;
     }, { replace: true });

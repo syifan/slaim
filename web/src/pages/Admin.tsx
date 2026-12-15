@@ -71,7 +71,8 @@ function Users() {
   const put = useAction({
     run: ({ user, ...change }: { user: string; isAdmin?: boolean; quotaCores?: number | null; done: string }) => api<User>("PUT", `${USERS}/${user}`, { isAdmin: change.isAdmin, quotaCores: change.quotaCores }),
     success: (_, { done }) => done,
-    invalidates: [USERS],
+    // A change of one's own role also changes what the site shows, which follows /api/me.
+    invalidates: [USERS, "/api/me"],
   });
   const remove = useAction({ run: (user: User) => api("DELETE", `${USERS}/${user.login}`), success: (_, user) => `${user.login} removed`, invalidates: [USERS] });
 

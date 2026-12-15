@@ -7,7 +7,8 @@ export default defineConfig({
       { test: { name: "server", include: ["test/*.test.ts"] } },
       {
         plugins: [react()],
-        test: { name: "web", include: ["web/src/**/*.test.{ts,tsx}"], environment: "jsdom", setupFiles: ["web/src/test/setup.ts"] },
+        // `css`: the theme test reads the stylesheet to check the colors it assigns.
+        test: { name: "web", include: ["web/src/**/*.test.{ts,tsx}"], environment: "jsdom", setupFiles: ["web/src/test/setup.ts"], css: true },
       },
     ],
   },

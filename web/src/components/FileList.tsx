@@ -1,17 +1,23 @@
 import { Button } from "@mantine/core";
 import { IconDownload } from "@tabler/icons-react";
+import { useContext } from "react";
 import { downloadFile, encodePath } from "../api/client.ts";
-import { notifyError } from "../api/hooks.ts";
+import { LoginLifetimeContext, notifyError } from "../api/hooks.ts";
 import type { FileEntry } from "../api/types.ts";
 import { bytes } from "../format.ts";
 import { DataTable } from "./DataTable.tsx";
 
 /** A download that needs the login token, so it cannot be a plain link. */
-export const DownloadButton = ({ path, filename, children }: { path: string; filename: string; children: string }) => (
-  <Button variant="default" size="sm" leftSection={<IconDownload size={14} />} onClick={() => downloadFile(path, filename).catch(notifyError)}>
-    {children}
-  </Button>
-);
+export function DownloadButton({ path, filename, children }: { path: string; filename: string; children: string }) {
+  const lifetime = useContext(LoginLifetimeContext);
+  // A failure that arrives after the login has changed is not the new user's to see.
+  const save = () => downloadFile(path, filename).catch((error: unknown) => lifetime.ended || notifyError(error));
+  return (
+    <Button variant="default" size="sm" leftSection={<IconDownload size={14} />} onClick={save}>
+      {children}
+    </Button>
+  );
+}
 
 /** Files the API serves under `base`, each with a download button. */
 export const FileList = ({ files, error, base, empty }: { files: FileEntry[] | undefined; error: Error | null; base: string; empty: string }) => (

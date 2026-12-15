@@ -6,8 +6,16 @@
  */
 import { notifications } from "@mantine/notifications";
 import { QueryClient, useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { createContext, useContext } from "react";
 import { DANGER } from "../theme.ts";
 import { api, ApiError, getText } from "./client.ts";
+
+/**
+ * The login an action was started under (see App.tsx). Once it has `ended`,
+ * the action's answer is nobody's business any more: it is not reported,
+ * and nothing follows from it.
+ */
+export const LoginLifetimeContext = createContext<{ ended: boolean }>({ ended: false });
 
 /** How often views refetch, in milliseconds. */
 export const POLL = { live: 5_000, slow: 30_000, never: false } as const;
@@ -74,10 +82,14 @@ interface ActionOptions<TArgs, TResult> {
 /** A change on the server: runs it, reports the outcome as a notification and refetches what it changed. */
 export function useAction<TArgs = void, TResult = unknown>({ run, success, invalidates, onError }: ActionOptions<TArgs, TResult>) {
   const queryClient = useQueryClient();
+  const lifetime = useContext(LoginLifetimeContext);
   return useMutation<TResult, Error, TArgs>({
     mutationFn: run,
-    onSuccess: (result, args) => notifySuccess(typeof success === "function" ? success(result, args) : success),
+    onSuccess: (result, args) => {
+      if (!lifetime.ended) notifySuccess(typeof success === "function" ? success(result, args) : success);
+    },
     onError: (error, args) => {
+      if (lifetime.ended) return;
       // A 401 has already returned the user to the login screen.
       if (error instanceof ApiError && error.status === 401) return;
       if (!onError?.(error, args)) notifyError(error);

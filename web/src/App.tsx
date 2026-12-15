@@ -1,10 +1,11 @@
 import { Box, Button, Center, Loader, Stack } from "@mantine/core";
 import { modals } from "@mantine/modals";
+import { notifications } from "@mantine/notifications";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Route, Switch } from "wouter";
 import { setToken, useToken } from "./api/client.ts";
-import { createQueryClient, POLL, useApiQuery } from "./api/hooks.ts";
+import { createQueryClient, LoginLifetimeContext, POLL, useApiQuery } from "./api/hooks.ts";
 import type { Info, User } from "./api/types.ts";
 import { Notice } from "./components/bits.tsx";
 import { Account } from "./pages/Account.tsx";
@@ -68,23 +69,30 @@ function Session({ token }: { token: string | null }) {
  * Everything that was loaded or typed under one token lives and dies with
  * it. A change of token (login, logout, a 401, another tab logging in as
  * somebody else) starts over with an empty cache and fresh page state, so
- * nothing of one identity is ever shown under another; an answer that
- * arrives late for the old token lands in the discarded cache.
+ * nothing of one identity is ever shown under another. An answer that
+ * arrives late for the old token lands in the discarded cache, and an
+ * action still under way then ends silently (see `useAction`).
  */
 function LoginLifetime({ token }: { token: string | null }) {
   const [queryClient] = useState(createQueryClient);
-  useEffect(
-    () => () => {
-      // Confirm dialogs are drawn outside this tree; one left open would act for the old token.
+  const [lifetime] = useState(() => ({ ended: false }));
+  useEffect(() => {
+    lifetime.ended = false;
+    return () => {
+      lifetime.ended = true;
+      // Confirm dialogs and notifications are drawn outside this tree: a
+      // dialog left open would act for the old token with the new one.
       modals.closeAll();
+      notifications.clean();
       queryClient.clear();
-    },
-    [queryClient],
-  );
+    };
+  }, [queryClient, lifetime]);
   return (
-    <QueryClientProvider client={queryClient}>
-      <Session token={token} />
-    </QueryClientProvider>
+    <LoginLifetimeContext value={lifetime}>
+      <QueryClientProvider client={queryClient}>
+        <Session token={token} />
+      </QueryClientProvider>
+    </LoginLifetimeContext>
   );
 }
 

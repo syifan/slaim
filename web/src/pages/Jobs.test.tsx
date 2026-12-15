@@ -49,6 +49,14 @@ test("a state from the address filters the list", async () => {
   expect(screen.queryByRole("link", { name: "#1 fir sweep" })).toBeNull();
 });
 
+test("a user called \"all\" can be filtered for", async () => {
+  const fetch = serve();
+  renderApp(<Jobs me={me} />, "/jobs");
+  await screen.findByRole("link", { name: "#1 fir sweep" });
+  await userEvent.type(screen.getByLabelText("User"), "all{Enter}");
+  await waitFor(() => expect(fetch.mock.calls.map((call) => call[0])).toContain("/api/jobs?user=all&limit=500"));
+});
+
 test("a failed load is reported", async () => {
   vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs?limit=500": { status: 403, body: { error: "the head says no" } } }));
   renderApp(<Jobs me={me} />, "/jobs");
