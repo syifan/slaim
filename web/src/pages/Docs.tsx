@@ -20,7 +20,7 @@ export function Docs() {
         Instructions for your agent: how to submit jobs, upload inputs and fetch outputs. Give your agent this text, or the address{" "}
         <Anchor href="/llms.txt" inherit>/llms.txt</Anchor>, and an API token from your account page.
       </Text>
-      <QueryError error={text.error} />
+      <QueryError error={text.error} updatedAt={text.dataUpdatedAt} />
       {text.isPending ? <Loader size="sm" /> : text.data && <Paper withBorder p="md"><pre className="mono">{text.data}</pre></Paper>}
     </Page>
   );

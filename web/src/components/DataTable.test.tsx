@@ -64,3 +64,18 @@ test("rows can be opened by click, in both layouts", async () => {
   await userEvent.click(screen.getByText("beta"));
   expect(onRowClick).toHaveBeenLastCalledWith(rows[1]);
 });
+
+test("a failed refresh keeps the rows and says how old they are", () => {
+  const at = new Date(2026, 0, 2, 3, 4, 5).getTime();
+  const stale = renderApp(table({ error: new Error("the head is down"), updatedAt: at }));
+  expect(screen.getByText("alpha")).toBeTruthy();
+  const warning = screen.getByText("Could not refresh").closest("[role=status]")!;
+  expect(warning.textContent).toContain(new Date(at).toLocaleTimeString());
+  expect(warning.textContent).toContain("the head is down");
+  stale.unmount();
+
+  // Also when the old data is an empty list.
+  renderApp(table({ rows: [], error: new Error("the head is down"), updatedAt: at }));
+  expect(screen.getByText("Nothing here.")).toBeTruthy();
+  expect(screen.getByText("Could not refresh")).toBeTruthy();
+});

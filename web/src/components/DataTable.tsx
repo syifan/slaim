@@ -21,6 +21,8 @@ interface Props<T> {
   rowKey: (row: T) => Key;
   empty: string;
   error?: Error | null;
+  /** When `rows` were loaded; with an `error`, they are then shown as old data. */
+  updatedAt?: number;
   onRowClick?: (row: T) => void;
 }
 
@@ -38,12 +40,14 @@ const isBlank = (node: ReactNode) => node === null || node === undefined || node
  * A table on wide screens and a list of cards on narrow ones, from the same
  * column definitions.
  */
-export function DataTable<T>({ rows, columns, rowKey, empty, error, onRowClick }: Props<T>) {
+export function DataTable<T>({ rows, columns, rowKey, empty, error = null, updatedAt, onRowClick }: Props<T>) {
   const narrow = useIsNarrow();
   if (!rows) {
     return error ? <QueryError error={error} /> : <Loader size="sm" aria-label="Loading" />;
   }
-  if (rows.length === 0) return <Text c="dimmed" size="sm">{empty}</Text>;
+  // A refresh that failed: the rows are still shown, with a warning.
+  const stale = <QueryError error={error} updatedAt={updatedAt} />;
+  if (rows.length === 0) return <Stack gap="xs">{stale}<Text c="dimmed" size="sm">{empty}</Text></Stack>;
 
   // A row with an action is also reachable by keyboard.
   const rowProps = (row: T) =>
@@ -57,6 +61,7 @@ export function DataTable<T>({ rows, columns, rowKey, empty, error, onRowClick }
   if (narrow) {
     return (
       <Stack gap="xs" data-testid="card-list">
+        {stale}
         {rows.map((row) => (
           <Paper key={rowKey(row)} withBorder p="sm" {...rowProps(row)}>
             <Stack gap={6}>
@@ -80,23 +85,26 @@ export function DataTable<T>({ rows, columns, rowKey, empty, error, onRowClick }
   }
 
   return (
-    <Table.ScrollContainer minWidth={0}>
-      <Table verticalSpacing="xs" highlightOnHover={!!onRowClick}>
-        <Table.Thead>
-          <Table.Tr>
-            {columns.map((column, i) => <Table.Th key={i} style={{ whiteSpace: "nowrap" }}>{column.header}</Table.Th>)}
-          </Table.Tr>
-        </Table.Thead>
-        <Table.Tbody>
-          {rows.map((row) => (
-            <Table.Tr key={rowKey(row)} {...rowProps(row)}>
-              {columns.map((column, i) => (
-                <Table.Td key={i} style={column.nowrap ? { whiteSpace: "nowrap" } : column.title ? TITLE_CELL : undefined}>{column.cell(row)}</Table.Td>
-              ))}
+    <Stack gap="xs">
+      {stale}
+      <Table.ScrollContainer minWidth={0}>
+        <Table verticalSpacing="xs" highlightOnHover={!!onRowClick}>
+          <Table.Thead>
+            <Table.Tr>
+              {columns.map((column, i) => <Table.Th key={i} style={{ whiteSpace: "nowrap" }}>{column.header}</Table.Th>)}
             </Table.Tr>
-          ))}
-        </Table.Tbody>
-      </Table>
-    </Table.ScrollContainer>
+          </Table.Thead>
+          <Table.Tbody>
+            {rows.map((row) => (
+              <Table.Tr key={rowKey(row)} {...rowProps(row)}>
+                {columns.map((column, i) => (
+                  <Table.Td key={i} style={column.nowrap ? { whiteSpace: "nowrap" } : column.title ? TITLE_CELL : undefined}>{column.cell(row)}</Table.Td>
+                ))}
+              </Table.Tr>
+            ))}
+          </Table.Tbody>
+        </Table>
+      </Table.ScrollContainer>
+    </Stack>
   );
 }

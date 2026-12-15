@@ -48,7 +48,7 @@ function Tasks({ job, onOpen }: { job: Job; onOpen: (task: Task) => void }) {
       </Group>
       <DataTable
         rows={tasks.data}
-        error={tasks.error}
+        error={tasks.error} updatedAt={tasks.dataUpdatedAt}
         rowKey={(t) => t.id}
         empty="No tasks match."
         onRowClick={onOpen}
@@ -57,7 +57,8 @@ function Tasks({ job, onOpen }: { job: Job; onOpen: (task: Task) => void }) {
           { header: "State", cell: (t) => <StateChip state={t.state} /> },
           { header: "Command", cell: (t) => <span className="mono clamp" title={t.command}>{t.command}</span> },
           { header: "Machine", cell: (t) => t.machine },
-          { header: "Attempt", cell: (t) => t.attempt || null },
+          // Attempts count from 0. A task that was never placed has made none.
+          { header: "Attempt", cell: (t) => (t.attempt === 0 && t.placedAt === null ? null : t.attempt) },
           { header: "Exit code", cell: (t) => t.exitCode },
           { header: "Peak memory", nowrap: true, cell: (t) => t.peakMemoryMb != null && size(t.peakMemoryMb) },
           { header: "Started", nowrap: true, cell: (t) => when(t.startedAt) },
@@ -88,7 +89,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
     return (
       <Stack>
         {back}
-        {job.error ? <QueryError error={job.error} /> : <Text c="dimmed" size="sm">Loading…</Text>}
+        {job.error ? <QueryError error={job.error} updatedAt={job.dataUpdatedAt} /> : <Text c="dimmed" size="sm">Loading…</Text>}
       </Stack>
     );
   }
@@ -101,6 +102,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
   return (
     <Stack gap="md">
       {back}
+      <QueryError error={job.error} updatedAt={job.dataUpdatedAt} />
       <Page
         title={`Job #${j.id}${j.name ? ` ${j.name}` : ""}`}
         actions={
@@ -145,7 +147,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
         </Card>
 
         <Section title="Inputs" hint="Files uploaded for the job's tasks.">
-          <FileList files={inputs.data} error={inputs.error} base={`${path}/inputs`} empty="No input files." />
+          <FileList files={inputs.data} error={inputs.error} updatedAt={inputs.dataUpdatedAt} base={`${path}/inputs`} empty="No input files." />
         </Section>
 
         <Tasks job={j} onOpen={(task) => setOpenTask(task.id)} />

@@ -55,7 +55,7 @@ export function Jobs({ me }: { me: User }) {
       </Group>
       <DataTable
         rows={rows}
-        error={jobs.error}
+        error={jobs.error} updatedAt={jobs.dataUpdatedAt}
         rowKey={(j) => j.id}
         empty="No jobs match."
         columns={[

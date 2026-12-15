@@ -182,7 +182,7 @@ export function Machines({ me }: { me: User }) {
 
   return (
     <Page title="Machines">
-      <DataTable rows={machines.data} error={machines.error} rowKey={(m) => m.name} empty="No machines yet." columns={columns} />
+      <DataTable rows={machines.data} error={machines.error} updatedAt={machines.dataUpdatedAt} rowKey={(m) => m.name} empty="No machines yet." columns={columns} />
       <Text size="sm" c="dimmed">
         Machines with a higher preference are used first. A machine in the error state could not start a task; it is probed again every few minutes
         {me.isAdmin ? ", or at once with Probe. To remove a machine: drain it, wait for its tasks to finish, then remove it." : "."}

@@ -22,7 +22,7 @@ function Policies() {
     <Section title="Policies" hint="Scheduling policy in plain language. The policy agent applies it by setting priorities, reservations, quotas and slow-start parameters.">
       <DataTable
         rows={policies.data}
-        error={policies.error}
+        error={policies.error} updatedAt={policies.dataUpdatedAt}
         rowKey={(p) => p.id}
         empty="No policies."
         columns={[
@@ -80,7 +80,7 @@ function Users() {
     <Section title="Users" hint="GitHub users who may log in. A core quota limits how many cores a user's running tasks hold.">
       <DataTable
         rows={users.data}
-        error={users.error}
+        error={users.error} updatedAt={users.dataUpdatedAt}
         rowKey={(u) => u.login}
         empty="No users."
         columns={[
@@ -151,7 +151,7 @@ function Params() {
   });
   return (
     <Section title="Scheduler parameters" hint="The policy agent may tune these too. An edit is saved when you leave the field.">
-      <QueryError error={params.error} />
+      <QueryError error={params.error} updatedAt={params.dataUpdatedAt} />
       {params.data &&
         (Object.keys(PARAM_LABELS) as (keyof SchedulerParams)[]).map((key) => (
           <Group key={key} gap="sm" wrap="nowrap" align="center">

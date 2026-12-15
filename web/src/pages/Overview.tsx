@@ -75,12 +75,14 @@ export function Overview() {
   const owner = new Map(jobs.data?.map((j) => [j.id, j.user]));
   const taskLink = (t: Task) => <Link href={`/jobs/${t.jobId}?task=${t.id}`}>Task #{t.id} of job #{t.jobId}</Link>;
   const command = (t: Task) => <span className="mono clamp" title={t.command}>{t.command}</span>;
+  // Whichever part could not be loaded or refreshed; one message stands for all of them.
+  const broken = [machines, jobs, runningTasks, failed, reservations, memory].find((query) => query.error);
   const show = (n: number | undefined) => (n === undefined ? "…" : String(n));
   const mismatches = memory.data?.filter((g) => g.mismatch);
 
   return (
     <Page title="Overview">
-      <QueryError error={machines.error ?? jobs.error} />
+      <QueryError error={broken?.error ?? null} updatedAt={broken?.dataUpdatedAt} />
       <SimpleGrid cols={{ base: 2, md: 4 }} spacing="sm">
         <Stat
           label="Machines ready"

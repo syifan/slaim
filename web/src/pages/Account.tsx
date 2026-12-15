@@ -53,7 +53,7 @@ export function Account({ me, onLogout }: { me: User; onLogout: () => void }) {
         )}
         <DataTable
           rows={tokens.data}
-          error={tokens.error}
+          error={tokens.error} updatedAt={tokens.dataUpdatedAt}
           rowKey={(t) => t.id}
           empty="No tokens."
           columns={[

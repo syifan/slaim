@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { setToken } from "../api/client.ts";
@@ -61,4 +61,23 @@ test("a failed load is reported", async () => {
   vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs?limit=500": { status: 403, body: { error: "the head says no" } } }));
   renderApp(<Jobs me={me} />, "/jobs");
   expect((await screen.findByRole("alert")).textContent).toContain("the head says no");
+});
+
+test("a refresh that fails keeps the list with a warning, which the next good one removes", async () => {
+  let down = false;
+  vi.stubGlobal("fetch", async () => (down ? new Response(JSON.stringify({ error: "the head says no" }), { status: 403 }) : new Response(JSON.stringify([mine]))));
+  const { queryClient } = renderApp(<Jobs me={me} />, "/jobs");
+  await screen.findByRole("link", { name: "#1 fir sweep" });
+  expect(screen.queryByText("Could not refresh")).toBeNull();
+
+  down = true;
+  await act(() => queryClient.refetchQueries());
+  expect(await screen.findByText("Could not refresh")).toBeTruthy();
+  expect(screen.getByText(/the head says no/)).toBeTruthy();
+  expect(screen.getByRole("link", { name: "#1 fir sweep" })).toBeTruthy();
+
+  down = false;
+  await act(() => queryClient.refetchQueries());
+  await waitFor(() => expect(screen.queryByText("Could not refresh")).toBeNull());
+  expect(screen.getByRole("link", { name: "#1 fir sweep" })).toBeTruthy();
 });

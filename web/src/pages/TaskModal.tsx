@@ -29,7 +29,7 @@ function Preview({ task, file, live }: { task: Task; file: FileEntry; live: bool
   return (
     <div>
       <Title order={5} mb={4}>{file.path}</Title>
-      <QueryError error={preview.error} />
+      <QueryError error={preview.error} updatedAt={preview.dataUpdatedAt} />
       {preview.data && (
         <>
           <ScrollArea.Autosize mah={320} type="auto">
@@ -86,11 +86,11 @@ function Details({ task }: { task: Task }) {
               <Title order={5}>Output files</Title>
               {!!files.data?.length && <DownloadButton path={`/api/tasks/${task.id}/archive`} filename={`task-${task.id}.tar.gz`}>All (.tar.gz)</DownloadButton>}
             </Group>
-            <FileList files={files.data} error={files.error} base={`/api/tasks/${task.id}/files`} empty="The task has written no files." />
+            <FileList files={files.data} error={files.error} updatedAt={files.dataUpdatedAt} base={`/api/tasks/${task.id}/files`} empty="The task has written no files." />
           </div>
         </>
       ) : (
-        <Text size="sm" c="dimmed">The task has not run yet, so it has no output.</Text>
+        <Text size="sm" c="dimmed">No output for the current attempt yet: it has not been placed on a machine.</Text>
       )}
     </Stack>
   );
@@ -102,7 +102,7 @@ export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => 
   const task = useApiQuery<Task>(`/api/tasks/${taskId}`);
   return (
     <Modal opened onClose={onClose} title={`Task #${taskId}`} size="xl" fullScreen={narrow}>
-      <QueryError error={task.error} />
+      <QueryError error={task.error} updatedAt={task.dataUpdatedAt} />
       {task.data ? <Details task={task.data} /> : !task.error && <Text size="sm" c="dimmed">Loading…</Text>}
     </Modal>
   );

@@ -20,10 +20,11 @@ export function DownloadButton({ path, filename, children }: { path: string; fil
 }
 
 /** Files the API serves under `base`, each with a download button. */
-export const FileList = ({ files, error, base, empty }: { files: FileEntry[] | undefined; error: Error | null; base: string; empty: string }) => (
+export const FileList = ({ files, error, updatedAt, base, empty }: { files: FileEntry[] | undefined; error: Error | null; updatedAt?: number; base: string; empty: string }) => (
   <DataTable
     rows={files}
     error={error}
+    updatedAt={updatedAt}
     rowKey={(f) => f.path}
     empty={empty}
     columns={[

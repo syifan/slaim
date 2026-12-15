@@ -49,7 +49,19 @@ export const Notice = ({ tone = "active", title, onClose, children }: { tone?: T
   </Paper>
 );
 
-export const QueryError = ({ error }: { error: Error | null }) => (error ? <Notice tone="bad" title="Could not load">{error.message}</Notice> : null);
+/**
+ * Reports a failed load. With `updatedAt`, the time of the data still on
+ * screen, it is a failed refresh: the data stays, marked as old.
+ */
+export function QueryError({ error, updatedAt }: { error: Error | null; updatedAt?: number }) {
+  if (!error) return null;
+  if (!updatedAt) return <Notice tone="bad" title="Could not load">{error.message}</Notice>;
+  return (
+    <Notice tone="warning" title="Could not refresh">
+      Showing data from {new Date(updatedAt).toLocaleTimeString()}. {error.message}
+    </Notice>
+  );
+}
 
 interface UsageProps {
   label: string;

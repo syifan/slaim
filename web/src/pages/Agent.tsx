@@ -88,7 +88,7 @@ export function Agent({ agentEnabled }: { agentEnabled: boolean }) {
       <Section title="Requests">
         <DataTable
           rows={requests.data}
-          error={requests.error}
+          error={requests.error} updatedAt={requests.dataUpdatedAt}
           rowKey={(r) => r.id}
           empty="No requests yet."
           columns={[
@@ -102,7 +102,7 @@ export function Agent({ agentEnabled }: { agentEnabled: boolean }) {
       </Section>
 
       <Section title="Runs" hint="What the agent did, and why.">
-        <QueryError error={runs.error} />
+        <QueryError error={runs.error} updatedAt={runs.dataUpdatedAt} />
         {runs.data?.length === 0 && <Text size="sm" c="dimmed">The agent has not run yet.</Text>}
         {runs.data?.map((run) => <Run key={run.id} run={run} />)}
       </Section>
