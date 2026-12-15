@@ -1,0 +1,858 @@
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { DEFAULT_PARAMS, type SchedulerParams } from "./scheduler.ts";
+
+/**
+ * SQLite schema and data access. Column names are camelCase so rows map
+ * straight onto the TypeScript types below; times are epoch milliseconds.
+ */
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS users (
+  login TEXT PRIMARY KEY COLLATE NOCASE,   -- GitHub logins are case-insensitive
+  isAdmin INTEGER NOT NULL DEFAULT 0,
+  quotaCores REAL,
+  createdAt INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user TEXT NOT NULL REFERENCES users(login) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,              -- 'api' (made by the user) | 'session' (website login)
+  hash TEXT NOT NULL UNIQUE,
+  createdAt INTEGER NOT NULL,
+  lastUsedAt INTEGER
+);
+CREATE TABLE IF NOT EXISTS machines (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,     -- never reused: tells a registration from a later one of the same name
+  name TEXT NOT NULL UNIQUE,
+  host TEXT NOT NULL,
+  port INTEGER,
+  sshUser TEXT NOT NULL,
+  labels TEXT NOT NULL DEFAULT '[]',
+  capCores REAL, capMemoryMb REAL, capGpus INTEGER,
+  preference INTEGER NOT NULL DEFAULT 0,    -- higher is used first
+  status TEXT NOT NULL DEFAULT 'unprobed',  -- 'unprobed' | 'ready' | 'unreachable' | 'error'
+  draining INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  os TEXT, arch TEXT, cores INTEGER, memoryMb REAL, gpus INTEGER,
+  load1 REAL, freeMemoryMb REAL, freeDiskMb REAL, measuredAt INTEGER,
+  createdAt INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  intent TEXT NOT NULL DEFAULT '',
+  priority INTEGER NOT NULL DEFAULT 0,
+  cores REAL NOT NULL, memoryMb REAL NOT NULL, gpus INTEGER NOT NULL, diskMb REAL NOT NULL,
+  os TEXT, arch TEXT, labels TEXT NOT NULL DEFAULT '[]',
+  token TEXT NOT NULL,             -- handed to the job's tasks; grants read access to its inputs only
+  held INTEGER NOT NULL DEFAULT 0,
+  cancelled INTEGER NOT NULL DEFAULT 0,
+  longWaitNotifiedAt INTEGER,
+  createdAt INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  jobId INTEGER NOT NULL REFERENCES jobs(id),
+  idx INTEGER NOT NULL,
+  command TEXT NOT NULL,
+  env TEXT NOT NULL DEFAULT '{}',
+  fingerprint TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending',
+  machine TEXT,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  exitCode INTEGER,
+  peakMemoryMb REAL,
+  placedAt INTEGER,                -- the scheduler chose a machine
+  startedAt INTEGER,               -- the worker confirmed the start
+  finishedAt INTEGER
+);
+CREATE INDEX IF NOT EXISTS tasks_job ON tasks(jobId);
+CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
+CREATE INDEX IF NOT EXISTS tasks_fingerprint ON tasks(fingerprint, finishedAt);
+CREATE TABLE IF NOT EXISTS pending_kills (
+  machine TEXT NOT NULL,
+  runDir TEXT NOT NULL,
+  PRIMARY KEY (machine, runDir)
+);
+CREATE TABLE IF NOT EXISTS requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user TEXT NOT NULL,
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',   -- 'open' | 'done' | 'declined'
+  resolution TEXT,
+  runId INTEGER,
+  createdAt INTEGER NOT NULL,
+  resolvedAt INTEGER
+);
+CREATE TABLE IF NOT EXISTS policies (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  text TEXT NOT NULL,
+  author TEXT NOT NULL,
+  createdAt INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reservations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  machine TEXT NOT NULL,
+  user TEXT NOT NULL,
+  startsAt INTEGER NOT NULL,
+  endsAt INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active', -- 'active' | 'cancelled' | 'expired'
+  createdAt INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS params (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  startedAt INTEGER NOT NULL,
+  finishedAt INTEGER,
+  events TEXT NOT NULL,
+  summary TEXT,
+  error TEXT
+);
+CREATE TABLE IF NOT EXISTS agent_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  runId INTEGER NOT NULL REFERENCES agent_runs(id),
+  at INTEGER NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  reason TEXT NOT NULL
+);
+`;
+
+export type TaskState = "pending" | "running" | "succeeded" | "failed" | "lost" | "cancelled";
+export type JobState = "held" | "pending" | "running" | "succeeded" | "failed" | "cancelled";
+
+export interface User {
+  login: string;
+  isAdmin: boolean;
+  quotaCores: number | null;
+  createdAt: number;
+}
+
+export interface Token {
+  id: number;
+  user: string;
+  name: string;
+  kind: "api" | "session";
+  createdAt: number;
+  lastUsedAt: number | null;
+}
+
+export interface Machine {
+  /** Identifies this registration; a machine removed and added again under the same name gets a new one. */
+  id: number;
+  name: string;
+  host: string;
+  port: number | null;
+  sshUser: string;
+  labels: string[];
+  capCores: number | null;
+  capMemoryMb: number | null;
+  capGpus: number | null;
+  /** Higher is used first. */
+  preference: number;
+  /** `error`: a task could not be started there; a successful probe makes it ready again. */
+  status: "unprobed" | "ready" | "unreachable" | "error";
+  draining: boolean;
+  error: string | null;
+  os: string | null;
+  arch: string | null;
+  cores: number | null;
+  memoryMb: number | null;
+  gpus: number | null;
+  load1: number | null;
+  freeMemoryMb: number | null;
+  freeDiskMb: number | null;
+  measuredAt: number | null;
+  createdAt: number;
+}
+
+export interface Job {
+  id: number;
+  user: string;
+  name: string;
+  intent: string;
+  priority: number;
+  cores: number;
+  memoryMb: number;
+  gpus: number;
+  diskMb: number;
+  os: string | null;
+  arch: string | null;
+  labels: string[];
+  token: string;
+  held: boolean;
+  cancelled: boolean;
+  longWaitNotifiedAt: number | null;
+  createdAt: number;
+}
+
+export interface JobSummary extends Omit<Job, "token"> {
+  state: JobState;
+  taskCounts: Partial<Record<TaskState, number>>;
+}
+
+export interface Task {
+  id: number;
+  jobId: number;
+  idx: number;
+  command: string;
+  env: Record<string, string>;
+  fingerprint: string;
+  state: TaskState;
+  machine: string | null;
+  attempt: number;
+  exitCode: number | null;
+  peakMemoryMb: number | null;
+  placedAt: number | null;
+  startedAt: number | null;
+  finishedAt: number | null;
+}
+
+export interface Request {
+  id: number;
+  user: string;
+  text: string;
+  status: "open" | "done" | "declined";
+  resolution: string | null;
+  runId: number | null;
+  createdAt: number;
+  resolvedAt: number | null;
+}
+
+export interface Policy {
+  id: number;
+  text: string;
+  author: string;
+  createdAt: number;
+}
+
+export interface ReservationRow {
+  id: number;
+  machine: string;
+  user: string;
+  startsAt: number;
+  endsAt: number;
+  reason: string;
+  status: "active" | "cancelled" | "expired";
+  createdAt: number;
+}
+
+export interface AgentRun {
+  id: number;
+  startedAt: number;
+  finishedAt: number | null;
+  events: unknown[];
+  summary: string | null;
+  error: string | null;
+}
+
+export interface AgentLogEntry {
+  id: number;
+  runId: number;
+  at: number;
+  action: string;
+  detail: unknown;
+  reason: string;
+}
+
+export interface NewJob {
+  user: string;
+  name: string;
+  intent: string;
+  priority: number;
+  cores: number;
+  memoryMb: number;
+  gpus: number;
+  diskMb: number;
+  os: string | null;
+  arch: string | null;
+  labels: string[];
+  token: string;
+  held: boolean;
+  tasks: { command: string; env: Record<string, string>; fingerprint: string }[];
+}
+
+/** Memory declared by a job against what its tasks actually used. */
+export interface MemoryGroup {
+  jobId: number;
+  user: string;
+  fingerprint: string;
+  declaredMb: number;
+  observedPeakMb: number;
+  /** Tasks with a measured peak. */
+  tasks: number;
+  /** Tasks of the group that are waiting or running. */
+  liveTasks: number;
+}
+
+type Row = Record<string, unknown>;
+
+/** What slaim may use of a machine: its probed size, limited by the admin's caps. */
+export function capacity(m: Machine): { cores: number; memoryMb: number; gpus: number } {
+  const limited = (probed: number | null, cap: number | null) => Math.min(probed ?? 0, cap ?? Infinity);
+  return {
+    cores: limited(m.cores, m.capCores),
+    memoryMb: limited(m.memoryMb, m.capMemoryMb),
+    gpus: limited(m.gpus, m.capGpus),
+  };
+}
+
+/** Where a task attempt lives on its worker, under the work directory. */
+export const runDir = (t: { id: number; attempt: number }) => `${t.id}-${t.attempt}`;
+
+const WAITING = "('pending', 'lost')";
+
+/**
+ * Logins are case-insensitive, and the spelling stored with a job or a
+ * reservation can differ from the user's current one: compare users by this.
+ */
+export const userKey = (login: string) => login.toLowerCase();
+
+export class Store {
+  private db: DatabaseSync;
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+    this.db.exec(SCHEMA);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private all<T>(sql: string, ...args: SQLInputValue[]): T[] {
+    return this.db.prepare(sql).all(...args) as T[];
+  }
+
+  private get<T>(sql: string, ...args: SQLInputValue[]): T | undefined {
+    return this.db.prepare(sql).get(...args) as T | undefined;
+  }
+
+  private run(sql: string, ...args: SQLInputValue[]): { changes: number; id: number } {
+    const r = this.db.prepare(sql).run(...args);
+    return { changes: Number(r.changes), id: Number(r.lastInsertRowid) };
+  }
+
+  private inTransaction = false;
+
+  /** Runs `fn` atomically. Inside another transaction it simply joins it. */
+  transaction<T>(fn: () => T): T {
+    if (this.inTransaction) return fn();
+    this.db.exec("BEGIN IMMEDIATE");
+    this.inTransaction = true;
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    } finally {
+      this.inTransaction = false;
+    }
+  }
+
+  // ---- users and tokens
+
+  private toUser = (r: Row): User => ({ ...(r as unknown as User), isAdmin: !!r.isAdmin });
+
+  getUser(login: string): User | undefined {
+    const r = this.get<Row>("SELECT * FROM users WHERE login = ?", login);
+    return r && this.toUser(r);
+  }
+
+  listUsers(): User[] {
+    return this.all<Row>("SELECT * FROM users ORDER BY login").map(this.toUser);
+  }
+
+  /** Adds the user, or updates the admin flag of an existing one (whose spelling of the login is kept). */
+  upsertUser(login: string, isAdmin: boolean): void {
+    this.run(
+      "INSERT INTO users (login, isAdmin, createdAt) VALUES (?, ?, ?) ON CONFLICT(login) DO UPDATE SET isAdmin = excluded.isAdmin",
+      login,
+      isAdmin ? 1 : 0,
+      Date.now(),
+    );
+  }
+
+  deleteUser(login: string): void {
+    this.run("DELETE FROM users WHERE login = ?", login);
+  }
+
+  setUserQuota(login: string, quotaCores: number | null): void {
+    this.run("UPDATE users SET quotaCores = ? WHERE login = ?", quotaCores, login);
+  }
+
+  countAdmins(): number {
+    return this.get<{ n: number }>("SELECT count(*) AS n FROM users WHERE isAdmin = 1")!.n;
+  }
+
+  addToken(user: string, name: string, kind: Token["kind"], hash: string): number {
+    return this.run(
+      "INSERT INTO tokens (user, name, kind, hash, createdAt) VALUES (?, ?, ?, ?, ?)",
+      user, name, kind, hash, Date.now(),
+    ).id;
+  }
+
+  /** The owner of the token with this hash; also records the use. */
+  useToken(hash: string): User | undefined {
+    const t = this.get<{ id: number; user: string }>("SELECT id, user FROM tokens WHERE hash = ?", hash);
+    if (!t) return undefined;
+    this.run("UPDATE tokens SET lastUsedAt = ? WHERE id = ?", Date.now(), t.id);
+    return this.getUser(t.user);
+  }
+
+  listTokens(user: string): Token[] {
+    return this.all<Token>(
+      "SELECT id, user, name, kind, createdAt, lastUsedAt FROM tokens WHERE user = ? ORDER BY id",
+      user,
+    );
+  }
+
+  deleteToken(user: string, id: number): boolean {
+    return this.run("DELETE FROM tokens WHERE user = ? AND id = ?", user, id).changes > 0;
+  }
+
+  // ---- machines
+
+  private toMachine = (r: Row): Machine => ({
+    ...(r as unknown as Machine),
+    labels: JSON.parse(r.labels as string),
+    draining: !!r.draining,
+  });
+
+  listMachines(): Machine[] {
+    return this.all<Row>("SELECT * FROM machines ORDER BY name").map(this.toMachine);
+  }
+
+  getMachine(name: string): Machine | undefined {
+    const r = this.get<Row>("SELECT * FROM machines WHERE name = ?", name);
+    return r && this.toMachine(r);
+  }
+
+  addMachine(m: Pick<Machine, "name" | "host" | "port" | "sshUser" | "labels" | "preference" | "capCores" | "capMemoryMb" | "capGpus">): void {
+    this.run(
+      "INSERT INTO machines (name, host, port, sshUser, labels, preference, capCores, capMemoryMb, capGpus, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      m.name, m.host, m.port, m.sshUser, JSON.stringify(m.labels), m.preference, m.capCores, m.capMemoryMb, m.capGpus, Date.now(),
+    );
+  }
+
+  /** True while this registration of the machine exists, i.e. it was not removed (and perhaps added anew) since it was read. */
+  isRegistered(machine: Pick<Machine, "id" | "name">): boolean {
+    return this.getMachine(machine.name)?.id === machine.id;
+  }
+
+  /**
+   * The machine stopped answering: it is unreachable and all tasks running
+   * there are lost, in one step. Safe to repeat.
+   */
+  loseMachine(name: string, error: string): void {
+    this.transaction(() => {
+      this.updateMachine(name, { status: "unreachable", error });
+      // The tasks may still be running there; their attempts are killed when the machine comes back.
+      for (const t of this.runningTasks(name)) this.loseTask(t, { kill: true });
+    });
+  }
+
+  /** Updates the given columns of a machine. */
+  updateMachine(name: string, fields: Partial<Omit<Machine, "id" | "name" | "labels" | "draining">> & { draining?: boolean }): void {
+    const entries = Object.entries(fields).filter(([, v]) => v !== undefined);
+    if (entries.length === 0) return;
+    const values = entries.map(([, v]) => (typeof v === "boolean" ? Number(v) : v)) as SQLInputValue[];
+    this.run(`UPDATE machines SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE name = ?`, ...values, name);
+  }
+
+  /** Removes a machine, and with it the kills still pending there. */
+  deleteMachine(name: string): void {
+    this.run("DELETE FROM machines WHERE name = ?", name);
+    this.run("DELETE FROM pending_kills WHERE machine = ?", name);
+  }
+
+  // ---- jobs and tasks
+
+  private toJob = (r: Row): Job => ({
+    ...(r as unknown as Job),
+    labels: JSON.parse(r.labels as string),
+    held: !!r.held,
+    cancelled: !!r.cancelled,
+  });
+
+  private toTask = (r: Row): Task => ({ ...(r as unknown as Task), env: JSON.parse(r.env as string) });
+
+  createJob(j: NewJob): number {
+    return this.transaction(() => {
+      const jobId = this.run(
+        `INSERT INTO jobs (user, name, intent, priority, cores, memoryMb, gpus, diskMb, os, arch, labels, token, held, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        j.user, j.name, j.intent, j.priority, j.cores, j.memoryMb, j.gpus, j.diskMb, j.os, j.arch,
+        JSON.stringify(j.labels), j.token, j.held ? 1 : 0, Date.now(),
+      ).id;
+      const insert = this.db.prepare("INSERT INTO tasks (jobId, idx, command, env, fingerprint) VALUES (?, ?, ?, ?, ?)");
+      j.tasks.forEach((t, idx) => insert.run(jobId, idx, t.command, JSON.stringify(t.env), t.fingerprint));
+      return jobId;
+    });
+  }
+
+  getJob(id: number): Job | undefined {
+    const r = this.get<Row>("SELECT * FROM jobs WHERE id = ?", id);
+    return r && this.toJob(r);
+  }
+
+  private summarize(job: Job): JobSummary {
+    const taskCounts: JobSummary["taskCounts"] = {};
+    for (const r of this.all<{ state: TaskState; n: number }>(
+      "SELECT state, count(*) AS n FROM tasks WHERE jobId = ? GROUP BY state",
+      job.id,
+    )) {
+      taskCounts[r.state] = r.n;
+    }
+    const waiting = (taskCounts.pending ?? 0) + (taskCounts.lost ?? 0);
+    let state: JobState;
+    if (job.cancelled) state = "cancelled";
+    else if (taskCounts.running) state = "running";
+    else if (waiting) state = job.held ? "held" : "pending";
+    else state = taskCounts.failed ? "failed" : "succeeded";
+    const { token: _token, ...rest } = job;
+    return { ...rest, state, taskCounts };
+  }
+
+  getJobSummary(id: number): JobSummary | undefined {
+    const job = this.getJob(id);
+    return job && this.summarize(job);
+  }
+
+  /** Newest first. `active` keeps only jobs that still have unfinished tasks. */
+  listJobs(filter: { user?: string; active?: boolean; limit: number }): JobSummary[] {
+    const where = ["1 = 1"];
+    const args: SQLInputValue[] = [];
+    if (filter.user) {
+      where.push("user = ? COLLATE NOCASE");
+      args.push(filter.user);
+    }
+    if (filter.active) {
+      where.push("cancelled = 0 AND EXISTS (SELECT 1 FROM tasks WHERE jobId = jobs.id AND state IN ('pending', 'lost', 'running'))");
+    }
+    return this.all<Row>(`SELECT * FROM jobs WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`, ...args, filter.limit)
+      .map(this.toJob)
+      .map((j) => this.summarize(j));
+  }
+
+  setJobPriority(id: number, priority: number): boolean {
+    return this.run("UPDATE jobs SET priority = ? WHERE id = ?", priority, id).changes > 0;
+  }
+
+  releaseJob(id: number): void {
+    this.run("UPDATE jobs SET held = 0 WHERE id = ?", id);
+  }
+
+  /**
+   * Cancels a job: waiting tasks become cancelled; running ones too, and each
+   * gets a pending kill for the monitor to carry out on its worker.
+   */
+  cancelJob(id: number): void {
+    this.transaction(() => {
+      const now = Date.now();
+      this.run("UPDATE jobs SET cancelled = 1 WHERE id = ?", id);
+      for (const t of this.listTasks({ jobId: id, state: "running", limit: -1 })) this.addKill(t.machine!, runDir(t));
+      this.run(
+        `UPDATE tasks SET state = 'cancelled', finishedAt = ? WHERE jobId = ? AND state IN ('pending', 'lost', 'running')`,
+        now, id,
+      );
+    });
+  }
+
+  getTask(id: number): Task | undefined {
+    const r = this.get<Row>("SELECT * FROM tasks WHERE id = ?", id);
+    return r && this.toTask(r);
+  }
+
+  listTasks(filter: { jobId?: number; state?: TaskState; limit: number; offset?: number }): Task[] {
+    const where = ["1 = 1"];
+    const args: SQLInputValue[] = [];
+    if (filter.jobId !== undefined) {
+      where.push("jobId = ?");
+      args.push(filter.jobId);
+    }
+    if (filter.state) {
+      where.push("state = ?");
+      args.push(filter.state);
+    }
+    // Within a job, in submission order; across jobs, newest first.
+    const order = filter.jobId !== undefined ? "idx" : "id DESC";
+    return this.all<Row>(
+      `SELECT * FROM tasks WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ? OFFSET ?`,
+      ...args, filter.limit, filter.offset ?? 0,
+    ).map(this.toTask);
+  }
+
+  /** Running tasks, optionally of one machine, each with its job's declaration. */
+  runningTasks(machine?: string): (Task & { job: Job })[] {
+    return this.joinJobs("t.state = 'running'" + (machine === undefined ? "" : " AND t.machine = ?"), machine);
+  }
+
+  /** Tasks waiting for a machine, of jobs that are neither held nor cancelled. */
+  waitingTasks(): (Task & { job: Job })[] {
+    return this.joinJobs(`t.state IN ${WAITING} AND j.held = 0 AND j.cancelled = 0`);
+  }
+
+  private joinJobs(where: string, ...args: (SQLInputValue | undefined)[]): (Task & { job: Job })[] {
+    const jobs = new Map<number, Job>();
+    return this.all<Row>(
+      `SELECT t.* FROM tasks t JOIN jobs j ON j.id = t.jobId WHERE ${where} ORDER BY t.id`,
+      ...args.filter((a) => a !== undefined),
+    ).map((r) => {
+      const task = this.toTask(r);
+      if (!jobs.has(task.jobId)) jobs.set(task.jobId, this.getJob(task.jobId)!);
+      return { ...task, job: jobs.get(task.jobId)! };
+    });
+  }
+
+  /** The scheduler chose `machine` for a waiting task. False if the task is no longer waiting. */
+  placeTask(id: number, machine: string): boolean {
+    return (
+      this.run(
+        `UPDATE tasks SET state = 'running', machine = ?, placedAt = ?, startedAt = NULL, peakMemoryMb = NULL WHERE id = ? AND state IN ${WAITING}`,
+        machine, Date.now(), id,
+      ).changes > 0
+    );
+  }
+
+  /** The worker confirmed that the task's process exists. */
+  confirmTaskStart(id: number): void {
+    this.run("UPDATE tasks SET startedAt = ? WHERE id = ? AND state = 'running' AND startedAt IS NULL", Date.now(), id);
+  }
+
+  recordTaskPeak(id: number, peakMemoryMb: number): void {
+    this.run("UPDATE tasks SET peakMemoryMb = max(coalesce(peakMemoryMb, 0), ?) WHERE id = ?", peakMemoryMb, id);
+  }
+
+  finishTask(id: number, exitCode: number): void {
+    this.run(
+      "UPDATE tasks SET state = ?, exitCode = ?, finishedAt = ? WHERE id = ? AND state = 'running'",
+      exitCode === 0 ? "succeeded" : "failed", exitCode, Date.now(), id,
+    );
+  }
+
+  /**
+   * The process or worker of a running task attempt is gone: the task is
+   * lost and waits for a new attempt. With `kill`, whatever is left of this
+   * attempt is killed once its worker is reachable again. Returns false,
+   * changing nothing, if the task is no longer running this attempt, e.g.
+   * because it was cancelled or already requeued.
+   */
+  loseTask(attempt: { id: number; attempt: number }, opts: { kill: boolean }): boolean {
+    return this.transaction(() => {
+      const t = this.getTask(attempt.id);
+      if (!t || t.state !== "running" || t.attempt !== attempt.attempt) return false;
+      if (opts.kill) this.addKill(t.machine!, runDir(t));
+      this.run(
+        "UPDATE tasks SET state = 'lost', machine = NULL, attempt = attempt + 1, placedAt = NULL, startedAt = NULL WHERE id = ?",
+        t.id,
+      );
+      return true;
+    });
+  }
+
+  /** Asks for a task attempt to be killed at the next poll of its worker. Ignored for a removed machine. */
+  addKill(machine: string, dir: string): void {
+    this.run(
+      "INSERT OR IGNORE INTO pending_kills (machine, runDir) SELECT name, ? FROM machines WHERE name = ?",
+      dir, machine,
+    );
+  }
+
+  pendingKills(machine: string): string[] {
+    return this.all<{ runDir: string }>("SELECT runDir FROM pending_kills WHERE machine = ?", machine).map((r) => r.runDir);
+  }
+
+  clearKills(machine: string, runDirs: string[]): void {
+    for (const d of runDirs) this.run("DELETE FROM pending_kills WHERE machine = ? AND runDir = ?", machine, d);
+  }
+
+  countFailedTasks(jobId: number): number {
+    return this.get<{ n: number }>("SELECT count(*) AS n FROM tasks WHERE jobId = ? AND state = 'failed'", jobId)!.n;
+  }
+
+  /**
+   * Jobs with waiting tasks where nothing has been placed for `waitMs`, and
+   * which were not reported within that time. Marks them as reported.
+   */
+  takeLongWaitingJobs(waitMs: number): number[] {
+    const cutoff = Date.now() - waitMs;
+    const ids = this.all<{ id: number }>(
+      `SELECT j.id FROM jobs j
+       WHERE j.held = 0 AND j.cancelled = 0 AND j.createdAt < ?1
+         AND coalesce(j.longWaitNotifiedAt, 0) < ?1
+         AND EXISTS (SELECT 1 FROM tasks WHERE jobId = j.id AND state IN ${WAITING})
+         AND coalesce((SELECT max(placedAt) FROM tasks WHERE jobId = j.id), 0) < ?1`,
+      cutoff,
+    ).map((r) => r.id);
+    for (const id of ids) this.run("UPDATE jobs SET longWaitNotifiedAt = ? WHERE id = ?", Date.now(), id);
+    return ids;
+  }
+
+  // ---- memory history
+
+  /**
+   * Peak memory of finished tasks whose command group is still waiting or
+   * running: per (job, fingerprint), and per fingerprint over its most recent
+   * `recent` finished tasks in any job.
+   */
+  memoryHistory(recent = 20): { sameJob: Map<string, number>; anyJob: Map<string, number> } {
+    const live = "SELECT DISTINCT fingerprint FROM tasks WHERE state IN ('pending', 'lost', 'running')";
+    const done = "state IN ('succeeded', 'failed') AND peakMemoryMb IS NOT NULL";
+    const sameJob = new Map<string, number>();
+    for (const r of this.all<{ jobId: number; fingerprint: string; peak: number }>(
+      `SELECT jobId, fingerprint, max(peakMemoryMb) AS peak FROM tasks
+       WHERE ${done} AND fingerprint IN (${live}) GROUP BY jobId, fingerprint`,
+    )) {
+      sameJob.set(`${r.jobId}|${r.fingerprint}`, r.peak);
+    }
+    const anyJob = new Map<string, number>();
+    for (const r of this.all<{ fingerprint: string; peak: number }>(
+      `SELECT fingerprint, max(peakMemoryMb) AS peak FROM (
+         SELECT fingerprint, peakMemoryMb, row_number() OVER (PARTITION BY fingerprint ORDER BY finishedAt DESC) AS rn
+         FROM tasks WHERE ${done} AND fingerprint IN (${live})
+       ) WHERE rn <= ? GROUP BY fingerprint`,
+      recent,
+    )) {
+      anyJob.set(r.fingerprint, r.peak);
+    }
+    return { sameJob, anyJob };
+  }
+
+  /** Declared against observed memory per command group of the most recent jobs. */
+  memoryGroups(limit: number): MemoryGroup[] {
+    return this.all<MemoryGroup>(
+      `SELECT t.jobId, j.user, t.fingerprint, j.memoryMb AS declaredMb, max(t.peakMemoryMb) AS observedPeakMb, count(*) AS tasks,
+         (SELECT count(*) FROM tasks l WHERE l.jobId = t.jobId AND l.fingerprint = t.fingerprint
+            AND l.state IN ('pending', 'lost', 'running')) AS liveTasks
+       FROM tasks t JOIN jobs j ON j.id = t.jobId
+       WHERE t.peakMemoryMb IS NOT NULL AND t.state IN ('succeeded', 'failed', 'running')
+       GROUP BY t.jobId, t.fingerprint ORDER BY t.jobId DESC LIMIT ?`,
+      limit,
+    );
+  }
+
+  // ---- requests, policies, reservations, params
+
+  addRequest(user: string, text: string): number {
+    return this.run("INSERT INTO requests (user, text, createdAt) VALUES (?, ?, ?)", user, text, Date.now()).id;
+  }
+
+  getRequest(id: number): Request | undefined {
+    return this.get<Request>("SELECT * FROM requests WHERE id = ?", id);
+  }
+
+  listRequests(filter: { user?: string; status?: Request["status"]; limit: number }): Request[] {
+    return this.all<Request>(
+      "SELECT * FROM requests WHERE (?1 IS NULL OR user = ?1 COLLATE NOCASE) AND (?2 IS NULL OR status = ?2) ORDER BY id DESC LIMIT ?3",
+      filter.user ?? null, filter.status ?? null, filter.limit,
+    );
+  }
+
+  resolveRequest(id: number, status: "done" | "declined", resolution: string, runId: number): boolean {
+    return (
+      this.run(
+        "UPDATE requests SET status = ?, resolution = ?, runId = ?, resolvedAt = ? WHERE id = ? AND status = 'open'",
+        status, resolution, runId, Date.now(), id,
+      ).changes > 0
+    );
+  }
+
+  listPolicies(): Policy[] {
+    return this.all<Policy>("SELECT * FROM policies ORDER BY id");
+  }
+
+  addPolicy(text: string, author: string): number {
+    return this.run("INSERT INTO policies (text, author, createdAt) VALUES (?, ?, ?)", text, author, Date.now()).id;
+  }
+
+  deletePolicy(id: number): boolean {
+    return this.run("DELETE FROM policies WHERE id = ?", id).changes > 0;
+  }
+
+  addReservation(r: Pick<ReservationRow, "machine" | "user" | "startsAt" | "endsAt" | "reason">): number {
+    return this.run(
+      "INSERT INTO reservations (machine, user, startsAt, endsAt, reason, createdAt) VALUES (?, ?, ?, ?, ?, ?)",
+      r.machine, r.user, r.startsAt, r.endsAt, r.reason, Date.now(),
+    ).id;
+  }
+
+  /** Reservations that are still in force or yet to start. */
+  activeReservations(): ReservationRow[] {
+    return this.all<ReservationRow>("SELECT * FROM reservations WHERE status = 'active' ORDER BY startsAt");
+  }
+
+  cancelReservation(id: number): boolean {
+    return this.run("UPDATE reservations SET status = 'cancelled' WHERE id = ? AND status = 'active'", id).changes > 0;
+  }
+
+  /** Marks reservations whose window has closed as expired and returns them. */
+  expireReservations(now: number): ReservationRow[] {
+    const expired = this.all<ReservationRow>("SELECT * FROM reservations WHERE status = 'active' AND endsAt <= ?", now);
+    for (const r of expired) this.run("UPDATE reservations SET status = 'expired' WHERE id = ?", r.id);
+    return expired;
+  }
+
+  getParams(): SchedulerParams {
+    const row = this.get<{ value: string }>("SELECT value FROM params WHERE key = 'scheduler'");
+    return { ...DEFAULT_PARAMS, ...(row ? JSON.parse(row.value) : {}) };
+  }
+
+  setParams(changes: Partial<SchedulerParams>): SchedulerParams {
+    const params = { ...this.getParams(), ...changes };
+    this.run(
+      "INSERT INTO params (key, value) VALUES ('scheduler', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      JSON.stringify(params),
+    );
+    return params;
+  }
+
+  // ---- policy agent runs and log
+
+  startAgentRun(events: unknown[]): number {
+    return this.run("INSERT INTO agent_runs (startedAt, events) VALUES (?, ?)", Date.now(), JSON.stringify(events)).id;
+  }
+
+  finishAgentRun(id: number, result: { summary?: string; error?: string }): void {
+    this.run(
+      "UPDATE agent_runs SET finishedAt = ?, summary = ?, error = ? WHERE id = ?",
+      Date.now(), result.summary ?? null, result.error ?? null, id,
+    );
+  }
+
+  getAgentRun(id: number): AgentRun | undefined {
+    const r = this.get<Row>("SELECT * FROM agent_runs WHERE id = ?", id);
+    return r && { ...(r as unknown as AgentRun), events: JSON.parse(r.events as string) };
+  }
+
+  listAgentRuns(limit: number): (AgentRun & { changes: AgentLogEntry[] })[] {
+    return this.all<Row>("SELECT * FROM agent_runs ORDER BY id DESC LIMIT ?", limit).map((r) => ({
+      ...(r as unknown as AgentRun),
+      events: JSON.parse(r.events as string),
+      changes: this.agentLog(r.id as number),
+    }));
+  }
+
+  logAgentAction(runId: number, action: string, detail: unknown, reason: string): void {
+    this.run(
+      "INSERT INTO agent_log (runId, at, action, detail, reason) VALUES (?, ?, ?, ?, ?)",
+      runId, Date.now(), action, JSON.stringify(detail), reason,
+    );
+  }
+
+  /** What the agent changed in one run, oldest first. */
+  agentLog(runId: number): AgentLogEntry[] {
+    return this.all<Row>("SELECT * FROM agent_log WHERE runId = ? ORDER BY id", runId).map((r) => ({
+      ...(r as unknown as AgentLogEntry),
+      detail: JSON.parse(r.detail as string),
+    }));
+  }
+}

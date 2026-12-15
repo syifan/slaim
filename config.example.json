@@ -1,0 +1,13 @@
+{
+  "listen": { "host": "127.0.0.1", "port": 8420 },
+  "publicUrl": "https://head.example.ts.net",
+  "dataDir": "/var/lib/slaim",
+  "retentionDays": 365,
+  "auth": {
+    "admins": ["your-github-username"],
+    "devMode": false
+  },
+  "ssh": { "user": "slaim", "workDir": "slaim" },
+  "monitor": { "pollIntervalSeconds": 10, "unreachableAfterPolls": 3, "longWaitMinutes": 60 },
+  "agent": { "model": "gpt-6.2-sol" }
+}

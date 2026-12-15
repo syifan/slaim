@@ -1,0 +1,79 @@
+import type { Readable } from "node:stream";
+
+/** How to reach a worker over SSH. */
+export interface Target {
+  host: string;
+  port: number | null;
+  user: string;
+}
+
+export interface ProbeResult {
+  os: string; // "linux" | "macos"
+  arch: string; // "x86_64" | "arm64" | whatever `uname -m` says
+  cores: number;
+  memoryMb: number;
+  freeDiskMb: number;
+  /** Load and free memory at the time of the probe. */
+  load1: number;
+  freeMemoryMb: number;
+  gpus: number;
+  /** Tools slaim needs on the worker that were not found. */
+  missingTools: string[];
+}
+
+export interface TaskSpec {
+  /** Directory of this task attempt, relative to the worker's task root. */
+  runDir: string;
+  command: string;
+  env: Record<string, string>;
+}
+
+export type TaskStatus = (
+  | { state: "running" }
+  | { state: "exited"; exitCode: number }
+  /** No live process and no exit code: never started, or died with its worker. */
+  | { state: "gone" }
+) & { peakMemoryMb: number | null };
+
+export interface PollResult {
+  tasks: Map<string, TaskStatus>;
+  load1: number;
+  freeMemoryMb: number;
+  freeDiskMb: number;
+}
+
+export interface OutputFile {
+  path: string;
+  size: number;
+}
+
+/**
+ * Everything the head does on workers. Every method rejects if the worker
+ * cannot be reached.
+ */
+export interface Executor {
+  probe(target: Target): Promise<ProbeResult>;
+  /**
+   * Starts a task detached from the connection. The start may have to wait
+   * for its turn; `stillWanted` is asked right before the command is sent,
+   * and if it says no, nothing is sent and the result is false.
+   */
+  startTask(target: Target, spec: TaskSpec, stillWanted?: () => boolean): Promise<boolean>;
+  /**
+   * One round trip per worker: kills the task attempts in `kill`, then
+   * reports the status and peak memory of those in `watch`, and the worker's
+   * load, free memory and free disk.
+   */
+  poll(target: Target, watch: string[], kill: string[]): Promise<PollResult>;
+  /** Files in a task's directory, or null if the directory does not exist. */
+  listFiles(target: Target, runDir: string): Promise<OutputFile[] | null>;
+  /**
+   * Streams one file of a task's directory, or null if there is no such file.
+   * The stream ends without an error only if the whole file was delivered.
+   */
+  readFile(target: Target, runDir: string, path: string): Promise<Readable | null>;
+  /** Streams a task's directory as a gzipped tar archive, or null if the directory does not exist. */
+  archive(target: Target, runDir: string): Promise<Readable | null>;
+  /** Releases connections. */
+  close(): Promise<void>;
+}

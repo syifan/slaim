@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd template for the slaim head on macOS.
+
+  Replace /opt/slaim, /usr/local/bin/node and the config path with yours, then:
+
+    sudo cp deploy/com.slaim.head.plist /Library/LaunchDaemons/
+    sudo launchctl bootstrap system /Library/LaunchDaemons/com.slaim.head.plist
+
+  UserName is the account the head runs as; its ~/.ssh/config is honoured.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.slaim.head</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>/opt/slaim/dist/main.js</string>
+    <string>/opt/slaim/slaim.config.json</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/opt/slaim</string>
+  <key>UserName</key>
+  <string>REPLACE_WITH_USER</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OPENAI_API_KEY</key>
+    <string>REPLACE_OR_REMOVE</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/var/log/slaim.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/slaim.log</string>
+</dict>
+</plist>

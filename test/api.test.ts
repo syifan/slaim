@@ -1,0 +1,213 @@
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { job, testCluster } from "./helpers.ts";
+
+describe("job submission", () => {
+  it("accepts a job as JSON with explicit tasks", async () => {
+    const c = testCluster();
+    const res = await c.api("alice", "POST", "/api/jobs", {
+      name: "sweep",
+      intent: "urgent",
+      priority: 5,
+      resources: { cores: 2, memoryMb: 4000, gpus: 1, diskMb: 100 },
+      constraints: { os: "linux", arch: "arm64", labels: ["gpu"] },
+      tasks: [{ command: "./a --x 1", env: { K: "v" } }, { command: "./a --x 2" }],
+    });
+    expect(res.status).toBe(201);
+    expect(res.body).toMatchObject({
+      id: 1, user: "alice", name: "sweep", intent: "urgent", priority: 5,
+      cores: 2, memoryMb: 4000, gpus: 1, diskMb: 100, os: "linux", arch: "arm64", labels: ["gpu"],
+      state: "pending", taskCounts: { pending: 2 },
+    });
+    const tasks = (await c.api("alice", "GET", "/api/jobs/1/tasks")).body;
+    expect(tasks.map((t: any) => [t.idx, t.command, t.env, t.fingerprint])).toEqual([
+      [0, "./a --x 1", { K: "v" }, "./a --x _"],
+      [1, "./a --x 2", {}, "./a --x _"],
+    ]);
+  });
+
+  it("accepts a job as JSON Lines", async () => {
+    const c = testCluster();
+    const lines = [
+      JSON.stringify({ name: "jsonl", resources: { cores: 1, memoryMb: 100 } }),
+      JSON.stringify({ command: "echo 1" }),
+      "",
+      JSON.stringify({ command: "echo 2", env: { A: "b" } }),
+    ].join("\n");
+    const res = await c.api("alice", "POST", "/api/jobs", lines, { "content-type": "application/x-ndjson" });
+    expect(res.status).toBe(201);
+    expect(res.body).toMatchObject({ name: "jsonl", taskCounts: { pending: 2 } });
+  });
+
+  it("rejects malformed jobs", async () => {
+    const c = testCluster();
+    const bad = async (body: unknown, headers?: Record<string, string>) => (await c.api("alice", "POST", "/api/jobs", body, headers)).status;
+    expect(await bad({ resources: { cores: 1, memoryMb: 1 }, tasks: [] })).toBe(400);
+    expect(await bad({ tasks: [{ command: "x" }] })).toBe(400);
+    expect(await bad(job(1, { resources: { cores: 0, memoryMb: 1 } }))).toBe(400);
+    expect(await bad(job(1, { tasks: [{ command: "x", env: { "BAD NAME": "1" } }] }))).toBe(400);
+    expect(await bad(job(1, { template: "x {i}" }))).toBe(400); // no templating, no unknown fields
+    expect(await bad("{not json")).toBe(400);
+    expect(await bad("{not json", { "content-type": "application/jsonl" })).toBe(400);
+    expect((await c.api("alice", "GET", "/api/jobs")).body).toEqual([]);
+  });
+
+  it("lists and filters jobs and tasks", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.api("bob", "POST", "/api/jobs", job(3));
+    await c.slaim.dispatcher.settled();
+    c.executor.finish("1-0", 0);
+    await c.tick();
+    const ids = async (query: string) => (await c.api("alice", "GET", `/api/jobs${query}`)).body.map((j: any) => j.id);
+    expect(await ids("")).toEqual([2, 1]);
+    expect(await ids("?user=alice")).toEqual([1]);
+    expect(await ids("?active=true")).toEqual([2]);
+    expect((await c.api("alice", "GET", "/api/jobs/2/tasks?state=running")).body).toHaveLength(3);
+    expect((await c.api("alice", "GET", "/api/jobs/2/tasks?limit=1&offset=2")).body.map((t: any) => t.idx)).toEqual([2]);
+    expect((await c.api("alice", "GET", "/api/tasks?state=running")).body).toHaveLength(3);
+    // Logins are case-insensitive in filters too.
+    expect(await ids("?user=ALICE")).toEqual([1]);
+    await c.api("bob", "POST", "/api/requests", { text: "anything" });
+    expect((await c.api("alice", "GET", "/api/requests?user=Bob")).body).toHaveLength(1);
+    expect((await c.api("alice", "GET", "/api/requests?user=alice")).body).toHaveLength(0);
+    expect((await c.api("alice", "GET", "/api/jobs/99")).status).toBe(404);
+    expect((await c.api("alice", "GET", "/api/tasks/99")).status).toBe(404);
+    expect((await c.api("alice", "GET", "/api/nothing")).status).toBe(404);
+  });
+});
+
+describe("files", () => {
+  it("stores uploaded inputs and serves them to users and to the job's tasks", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    const { body: j } = await c.api("alice", "POST", "/api/jobs", job(1, { hold: true }));
+    const put = await c.api("alice", "PUT", `/api/jobs/${j.id}/inputs/bin/sim-linux-x86_64`, "BINARY\n");
+    expect(put).toMatchObject({ status: 201, body: { size: 7 } });
+    await c.api("alice", "PUT", `/api/jobs/${j.id}/inputs/config.json`, "{}");
+    expect((await c.api("alice", "GET", `/api/jobs/${j.id}/inputs`)).body).toEqual([
+      { path: "bin/sim-linux-x86_64", size: 7 },
+      { path: "config.json", size: 2 },
+    ]);
+    expect((await c.api("bob", "PUT", `/api/jobs/${j.id}/inputs/x`, "no")).status).toBe(403);
+    expect((await c.api("alice", "PUT", `/api/jobs/${j.id}/inputs/a/%2e%2e/%2e%2e/escape`, "no")).status).toBe(404); // dot segments never reach the route
+    expect((await c.api("alice", "PUT", `/api/jobs/${j.id}/inputs/a/..%2f..%2fescape`, "no")).status).toBe(400);
+
+    // A task pulls with the job token from its environment.
+    await c.api("alice", "POST", `/api/jobs/${j.id}/start`);
+    await c.slaim.dispatcher.settled();
+    const jobToken = c.executor.task("1-0")!.spec.env.SLAIM_JOB_TOKEN!;
+    const pull = (path: string, token: string | null, jobId = j.id) =>
+      c.api(null, "GET", `/api/jobs/${jobId}/inputs/${path}`, undefined, token ? { authorization: `Bearer ${token}` } : {});
+    expect(await pull("bin/sim-linux-x86_64", jobToken)).toEqual({ status: 200, body: "BINARY\n" });
+    expect((await pull("config.json", null)).status).toBe(401);
+    expect((await pull("config.json", "slaim_job_wrong")).status).toBe(401);
+    expect((await pull("missing", jobToken)).status).toBe(404);
+    expect((await c.api("bob", "GET", `/api/jobs/${j.id}/inputs/config.json`)).status).toBe(200); // any user may read
+
+    // The job token opens nothing else.
+    const { body: other } = await c.api("bob", "POST", "/api/jobs", job(1, { hold: true }));
+    await c.api("bob", "PUT", `/api/jobs/${other.id}/inputs/secret`, "s");
+    expect((await pull("secret", jobToken, other.id)).status).toBe(401);
+    expect((await c.api(null, "GET", `/api/jobs/${j.id}`, undefined, { authorization: `Bearer ${jobToken}` })).status).toBe(401);
+    expect((await c.api(null, "GET", `/api/jobs/${j.id}/inputs`, undefined, { authorization: `Bearer ${jobToken}` })).status).toBe(401);
+  });
+
+  it("lists a file named *.part, and leaves nothing behind when an upload breaks off", async () => {
+    const c = testCluster();
+    const { body: j } = await c.api("alice", "POST", "/api/jobs", job(1, { hold: true }));
+    await c.api("alice", "PUT", `/api/jobs/${j.id}/inputs/data.part`, "a real file");
+    expect((await c.api("alice", "GET", `/api/jobs/${j.id}/inputs`)).body).toEqual([{ path: "data.part", size: 11 }]);
+
+    const { token } = (await c.api(null, "POST", "/api/auth/dev-login", { login: "alice" })).body;
+    const broken = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("half of the fi"));
+        controller.error(new Error("connection reset"));
+      },
+    });
+    const res = await c.slaim.app.request(`/api/jobs/${j.id}/inputs/big.bin`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${token}` },
+      body: broken,
+      duplex: "half",
+    } as RequestInit);
+    expect(res.status).toBe(400);
+    expect((await c.api("alice", "GET", `/api/jobs/${j.id}/inputs`)).body).toEqual([{ path: "data.part", size: 11 }]);
+    expect((await c.api("alice", "GET", `/api/jobs/${j.id}/inputs/big.bin`)).status).toBe(404);
+    expect(readdirSync(join(c.config.dataDir, "uploads"))).toEqual([]); // no staged file left
+    // An upload that replaces a file is complete or not there at all.
+    await c.api("alice", "PUT", `/api/jobs/${j.id}/inputs/data.part`, "replaced");
+    expect((await c.api("alice", "GET", `/api/jobs/${j.id}/inputs/data.part`)).body).toBe("replaced");
+  });
+
+  it("streams a task's output files from its worker", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.slaim.dispatcher.settled();
+    c.executor.finish("1-0", 0, 10, { stdout: "hello\n", "out/result.csv": "a,b\n1,2\n" });
+    await c.tick();
+
+    expect((await c.api("alice", "GET", "/api/tasks/1/files")).body).toEqual([
+      { path: "stdout", size: 6 },
+      { path: "out/result.csv", size: 8 },
+    ]);
+    expect(await c.api("alice", "GET", "/api/tasks/1/files/out/result.csv")).toEqual({ status: 200, body: "a,b\n1,2\n" });
+    expect((await c.api("alice", "GET", "/api/tasks/1/files/nope")).status).toBe(404);
+    expect((await c.api("alice", "GET", "/api/tasks/1/files/../../etc/passwd")).status).not.toBe(200);
+    expect((await c.api("alice", "GET", "/api/tasks/1/archive")).body).toBe("archive of 1-0 on m1");
+
+    c.executor.workers.get("m1")!.reachable = false;
+    expect((await c.api("alice", "GET", "/api/tasks/1/files/stdout")).status).toBe(502);
+    expect((await c.api("alice", "GET", "/api/tasks/1/archive")).status).toBe(502);
+
+    // The directory is gone from the worker: the archive is a 404 like the files, not an empty download.
+    c.executor.workers.get("m1")!.reachable = true;
+    c.executor.workers.get("m1")!.tasks.clear();
+    expect((await c.api("alice", "GET", "/api/tasks/1/files")).status).toBe(404);
+    expect((await c.api("alice", "GET", "/api/tasks/1/archive")).status).toBe(404);
+  });
+});
+
+describe("admin and public pages", () => {
+  it("shows the head's key and a join command to admins, and serves the join script", async () => {
+    const c = testCluster();
+    expect((await c.api("alice", "GET", "/api/admin/join")).status).toBe(403);
+    expect((await c.api("admin", "GET", "/api/admin/join")).body).toEqual({
+      publicKey: "ssh-ed25519 AAAATEST slaim-head",
+      sshUser: "slaim",
+      command: "curl -fsSL http://head.test/join.sh | sudo sh",
+    });
+    const script = (await c.api(null, "GET", "/join.sh")).body;
+    expect(script).toContain("account='slaim'");
+    expect(script).toContain("key='ssh-ed25519 AAAATEST slaim-head'");
+    expect(script).toContain("Remote Login");
+  });
+
+  it("serves the instructions for agents as plain text", async () => {
+    const c = testCluster();
+    const res = await c.slaim.app.request("/llms.txt");
+    expect(res.headers.get("content-type")).toContain("text/plain");
+    const text = await res.text();
+    for (const needle of ["http://head.test/api/jobs", "SLAIM_JOB_TOKEN", "/api/requests", "/files/stdout", "/api/tokens"]) {
+      expect(text).toContain(needle);
+    }
+  });
+
+  it("lets admins manage policies and scheduler parameters", async () => {
+    const c = testCluster();
+    expect((await c.api("alice", "POST", "/api/admin/policies", { text: "x" })).status).toBe(403);
+    const { body: p } = await c.api("admin", "POST", "/api/admin/policies", { text: "use the x86 machines first" });
+    expect((await c.api("admin", "GET", "/api/admin/policies")).body).toMatchObject([{ id: p.id, text: "use the x86 machines first", author: "admin" }]);
+    expect((await c.api("admin", "DELETE", `/api/admin/policies/${p.id}`)).status).toBe(200);
+    expect((await c.api("admin", "GET", "/api/admin/policies")).body).toEqual([]);
+
+    expect((await c.api("admin", "PUT", "/api/admin/params", { slowStartTasks: 5 })).body).toMatchObject({ slowStartTasks: 5, memoryMargin: 1.2 });
+    expect((await c.api("alice", "GET", "/api/params")).body.slowStartTasks).toBe(5);
+    expect((await c.api("admin", "PUT", "/api/admin/params", { memoryMargin: 0.5 })).status).toBe(400);
+    expect((await c.api("admin", "POST", "/api/admin/machines", { name: "bad name!" })).status).toBe(400);
+  });
+});
