@@ -307,6 +307,12 @@ export const runDir = (t: { id: number; attempt: number }) => `${t.id}-${t.attem
 
 const WAITING = "('pending', 'lost')";
 
+/**
+ * Logins are case-insensitive, and the spelling stored with a job or a
+ * reservation can differ from the user's current one: compare users by this.
+ */
+export const userKey = (login: string) => login.toLowerCase();
+
 export class Store {
   private db: DatabaseSync;
 

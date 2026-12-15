@@ -25,6 +25,12 @@ export interface SshOptions {
 const MAX_SESSIONS = { control: 4, stream: 3 };
 type SessionKind = keyof typeof MAX_SESSIONS;
 
+interface ScriptResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
 /**
  * Runs sh scripts on workers through the system `ssh` binary, so the head's
  * ~/.ssh/config and Tailscale host names work. Connections are multiplexed
@@ -90,10 +96,17 @@ export class SshExecutor implements Executor {
     return child;
   }
 
-  /** Runs a script to completion; resolves with its exit status and stdout. */
-  private async run(target: Target, script: string): Promise<{ code: number; stdout: string; stderr: string }> {
+  /**
+   * Runs a script to completion; resolves with its exit status and output.
+   * `stillWanted` is asked once a session is free: if it says no, nothing
+   * runs and the result is null.
+   */
+  private async run(target: Target, script: string): Promise<ScriptResult>;
+  private async run(target: Target, script: string, stillWanted: () => boolean): Promise<ScriptResult | null>;
+  private async run(target: Target, script: string, stillWanted = () => true): Promise<ScriptResult | null> {
     const release = await this.acquire(target, "control");
     try {
+      if (!stillWanted()) return null;
       return await new Promise((resolve, reject) => {
         const child = this.spawnShell(target, script);
         let stdout = "";
@@ -113,10 +126,13 @@ export class SshExecutor implements Executor {
     }
   }
 
-  private async runOk(target: Target, script: string): Promise<string> {
-    const r = await this.run(target, script);
+  private ok(target: Target, r: ScriptResult): string {
     if (r.code !== 0) throw new Error(`command on ${target.host} failed (exit ${r.code}): ${r.stderr.trim()}`);
     return r.stdout;
+  }
+
+  private async runOk(target: Target, script: string): Promise<string> {
+    return this.ok(target, await this.run(target, script));
   }
 
   /**
@@ -154,8 +170,11 @@ export class SshExecutor implements Executor {
     return scripts.parseProbe(await this.runOk(target, scripts.probeScript(this.options.workDir)));
   }
 
-  async startTask(target: Target, spec: TaskSpec): Promise<void> {
-    await this.runOk(target, scripts.startScript(this.options.workDir, spec));
+  async startTask(target: Target, spec: TaskSpec, stillWanted = () => true): Promise<boolean> {
+    const r = await this.run(target, scripts.startScript(this.options.workDir, spec), stillWanted);
+    if (r === null) return false;
+    this.ok(target, r);
+    return true;
   }
 
   async poll(target: Target, watch: string[], kill: string[]): Promise<PollResult> {

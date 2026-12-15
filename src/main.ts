@@ -42,7 +42,10 @@ slaim.start();
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
-    // Tasks on the workers keep running; the next start picks them up.
+    // Tasks on the workers keep running; the next start picks them up. No
+    // task is placed from here on: it could not fetch its inputs from a
+    // head that no longer answers.
+    slaim.dispatcher.pause();
     server.close(() => void slaim.stop().finally(() => process.exit(0)));
   });
 }

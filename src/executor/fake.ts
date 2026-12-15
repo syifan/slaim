@@ -64,8 +64,10 @@ export class FakeExecutor implements Executor {
     return { ...w.probe, load1: w.load1, freeMemoryMb: w.freeMemoryMb };
   }
 
-  async startTask(target: Target, spec: TaskSpec): Promise<void> {
+  async startTask(target: Target, spec: TaskSpec, stillWanted = () => true): Promise<boolean> {
+    if (!stillWanted()) return false;
     this.worker(target).tasks.set(spec.runDir, { spec, status: { state: "running", peakMemoryMb: null }, files: new Map() });
+    return true;
   }
 
   async poll(target: Target, watch: string[], kill: string[]): Promise<PollResult> {

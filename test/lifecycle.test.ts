@@ -201,7 +201,7 @@ describe("races", () => {
     const realStart = c.executor.startTask.bind(c.executor);
     let failLateStart!: (e: Error) => void;
     c.executor.startTask = (target, spec) =>
-      target.host === "m1" ? new Promise<void>((_, reject) => (failLateStart = reject)) : realStart(target, spec);
+      target.host === "m1" ? new Promise<boolean>((_, reject) => (failLateStart = reject)) : realStart(target, spec);
 
     await c.api("alice", "POST", "/api/jobs", job(1)); // the start on m1 hangs
     expect(c.slaim.dispatcher.isStarting("1-0")).toBe(true);
@@ -252,6 +252,45 @@ describe("races", () => {
     expect(m1.killed).toEqual(["1-0"]);
     expect(m1.tasks.get("1-0")!.status.state).toBe("gone");
     expect(c.slaim.store.pendingKills("m1")).toEqual([]);
+  });
+
+  it("sends no start for a task that was cancelled while the start waited for a connection", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    const realStart = c.executor.startTask.bind(c.executor);
+    let connect!: () => void;
+    c.executor.startTask = async (...args) => {
+      await new Promise<void>((r) => (connect = r)); // all sessions to the worker are busy
+      return realStart(...args);
+    };
+    const { body: j } = await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.api("alice", "POST", `/api/jobs/${j.id}/cancel`);
+    connect();
+    await c.tick();
+    // Nothing ran, and that is nobody's fault.
+    expect(c.executor.task("1-0")).toBeUndefined();
+    expect(c.slaim.store.getMachine("m1")!.status).toBe("ready");
+    expect(c.slaim.store.getTask(1)!).toMatchObject({ state: "cancelled", startedAt: null });
+  });
+
+  it("dates a measurement by when it was asked for, so a start answered meanwhile still counts", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    const realPoll = c.executor.poll.bind(c.executor);
+    let answer!: () => void;
+    c.executor.poll = async (...args) => {
+      const result = await realPoll(...args);
+      await new Promise<void>((r) => (answer = r));
+      return result;
+    };
+    const ticked = c.slaim.monitor.requestTick(); // the worker is measured, the answer is on its way
+    await new Promise((r) => setTimeout(r, 5));
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.slaim.dispatcher.settled(); // the task started after the measurement was taken
+    answer();
+    await ticked;
+    const task = c.slaim.store.getTask(1)!;
+    expect(c.slaim.store.getMachine("m1")!.measuredAt).toBeLessThan(task.startedAt!);
   });
 
   it("tracks every outstanding start, also of an earlier attempt of the same task", async () => {
@@ -451,6 +490,22 @@ describe("memory learning end to end", () => {
     // ...and once no task of the group is left to run, there is nothing scheduled.
     await c.api("alice", "POST", `/api/jobs/${j.id}/cancel`);
     expect((await c.api("alice", "GET", "/api/memory")).body[0]).toMatchObject({ liveTasks: 0, scheduledMb: null, mismatch: "over" });
+  });
+
+  it("does not call a command over-declared when its tasks were too short to be measured", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.slaim.dispatcher.settled();
+    c.executor.finish("1-0", 0, 0);
+    await c.tick();
+    expect((await c.api("alice", "GET", "/api/memory")).body).toMatchObject([{ observedPeakMb: 0, mismatch: null }]);
+    // A peak that was measured and is small is flagged.
+    await c.api("alice", "POST", "/api/jobs", job(1, { tasks: [{ command: "./small" }] }));
+    await c.slaim.dispatcher.settled();
+    c.executor.finish("2-0", 0, 100);
+    await c.tick();
+    expect((await c.api("alice", "GET", "/api/memory")).body.map((g: any) => g.mismatch).sort()).toEqual([null, "under"]);
   });
 
   it("knows a command from an earlier job", async () => {

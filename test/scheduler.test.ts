@@ -43,7 +43,6 @@ const running = (machineName: string, over: Partial<RunningTask> & { cores?: num
   fingerprint: "./sim",
   declared: { cores: over.cores ?? 1, memoryMb: over.memoryMb ?? 1000, gpus: 0, diskMb: 0 },
   machine: machineName,
-  placedAt: 0,
   startedAt: 0,
   peakMemoryMb: null,
   ...over,
@@ -191,7 +190,7 @@ describe("constraints, draining, reservations, quotas", () => {
 
 describe("measured load and memory", () => {
   it("skips a machine that is busy outside slaim", () => {
-    const busy = machine("m1", { load1: 7.5, measuredAt: 999_000 });
+    const busy = machine("m1", { load1: 7.6, measuredAt: 999_000 });
     const idle = machine("m2", { load1: 0.2, measuredAt: 999_000 });
     const placements = schedule(input({ machines: [busy, idle], pending: [pending(), pending()] }));
     expect(on(placements, "m1")).toBe(0);
@@ -203,14 +202,26 @@ describe("measured load and memory", () => {
     expect(schedule(input({ machines: [full], pending: [pending()] }))).toHaveLength(0);
   });
 
-  it("counts tasks placed since the measurement against the measured headroom", () => {
+  it("counts tasks started since the measurement against the measured headroom", () => {
     const m = machine("m1", { freeMemoryMb: 2500, load1: 0, measuredAt: 999_000 });
-    // One task was placed after the measurement; it will use 1000 MB that the measurement does not show.
-    const fresh = running("m1", { placedAt: 999_500 });
-    expect(schedule(input({ machines: [m], running: [fresh], pending: [pending(), pending()] }))).toHaveLength(1);
-    // A task from before the measurement is already part of it.
-    const old = running("m1", { placedAt: 100 });
-    expect(schedule(input({ machines: [m], running: [old], pending: [pending(), pending(), pending()] }))).toHaveLength(2);
+    const twoFit = (task: RunningTask) =>
+      schedule(input({ machines: [m], running: [task], pending: [pending(), pending(), pending()] })).length === 2;
+    // A task that ran before the measurement was asked for is part of it.
+    expect(twoFit(running("m1", { startedAt: 100 }))).toBe(true);
+    // One whose start was confirmed later will use 1000 MB that the measurement does not show...
+    expect(twoFit(running("m1", { startedAt: 999_500 }))).toBe(false);
+    // ...and so will one whose start is still unconfirmed, however long ago it was placed.
+    expect(twoFit(running("m1", { startedAt: null }))).toBe(false);
+  });
+
+  it("tolerates a little background load, so a task asking for all cores can start", () => {
+    const m = machine("m1", { load1: 0.4, measuredAt: 999_000 });
+    const whole = () => [pending({ cores: 8 })];
+    expect(schedule(input({ machines: [m], pending: whole() }))).toHaveLength(1);
+    expect(schedule(input({ machines: [{ ...m, load1: 0.6 }], pending: whole() }))).toHaveLength(0);
+    // The tolerance is a parameter.
+    const strict = { ...DEFAULT_PARAMS, loadToleranceCores: 0 };
+    expect(schedule(input({ machines: [m], pending: whole(), params: strict }))).toHaveLength(0);
   });
 });
 
@@ -281,8 +292,8 @@ describe("memory learning", () => {
     expect(schedule(input({ history: unknown, running: [old, { ...young, id: 9002 }], pending: tasks() }))).toHaveLength(2);
     // Maturity counts from the confirmed start: a task placed long ago whose start is
     // unconfirmed, or was confirmed only just now, is not informative yet.
-    const unconfirmed = { ...old, id: 9003, placedAt: 0, startedAt: null };
-    const lateStart = { ...old, id: 9004, placedAt: 0, startedAt: 1_000_000 - 5_000 };
+    const unconfirmed = { ...old, id: 9003, startedAt: null };
+    const lateStart = { ...old, id: 9004, startedAt: 1_000_000 - 5_000 };
     expect(schedule(input({ history: unknown, running: [unconfirmed, lateStart], pending: tasks() }))).toHaveLength(0);
   });
 });

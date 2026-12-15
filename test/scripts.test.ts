@@ -54,6 +54,14 @@ describe("worker scripts on this machine", () => {
     expect(probe.missingTools).toEqual([]);
   });
 
+  it("sends no start that is no longer wanted when its turn comes", async () => {
+    const executor = new LocalExecutor();
+    expect(await executor.startTask(here, { runDir: "30-0", command: "true", env: {} }, () => false)).toBe(false);
+    expect(await executor.listFiles(here, "30-0")).toBeNull();
+    expect(await executor.startTask(here, { runDir: "30-1", command: "true", env: {} }, () => true)).toBe(true);
+    expect(await executor.listFiles(here, "30-1")).not.toBeNull();
+  });
+
   it("runs a task, captures its output and exit code, and serves its files", async () => {
     const executor = new LocalExecutor();
     await executor.startTask(here, {

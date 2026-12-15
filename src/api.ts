@@ -10,7 +10,7 @@ import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import { newSecret, type Auth } from "./auth.ts";
 import type { Config } from "./config.ts";
-import { capacity, runDir, type Machine, type Store, type Task, type User } from "./db.ts";
+import { capacity, runDir, userKey, type Machine, type Store, type Task, type User } from "./db.ts";
 import { schedulerInput, targetOf, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
@@ -79,6 +79,7 @@ const paramsSchema = z.strictObject({
   slowStartProbeSeconds: z.number().min(0).optional(),
   memoryMargin: z.number().min(1).max(10).optional(),
   maxLoadFactor: z.number().positive().optional(),
+  loadToleranceCores: z.number().min(0).optional(),
 });
 
 function parse<T>(schema: z.ZodType<T>, data: unknown): T {
@@ -204,7 +205,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const job = store.getJob(id(c));
     if (!job) throw new HTTPException(404, { message: "no such job" });
     const user = c.get("user");
-    if (job.user !== user.login && !user.isAdmin) throw new HTTPException(403, { message: "not your job" });
+    if (userKey(job.user) !== userKey(user.login) && !user.isAdmin) throw new HTTPException(403, { message: "not your job" });
     return job;
   };
 
@@ -377,7 +378,8 @@ export function createApi(ctx: ApiContext): Hono<Env> {
         return {
           ...g,
           scheduledMb: g.liveTasks > 0 ? scheduledMemoryMb(g.declaredMb, observed(g), input.params.memoryMargin) : null,
-          mismatch: ratio > 1.2 ? "over" : ratio < 0.25 ? "under" : null,
+          // A peak of 0 means the tasks were too short to be sampled, not that they used nothing.
+          mismatch: ratio > 1.2 ? "over" : ratio < 0.25 && g.observedPeakMb > 0 ? "under" : null,
         };
       }),
     );
@@ -428,14 +430,15 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const login = c.req.param("login");
     if (!/^[A-Za-z0-9-]+$/.test(login)) throw new HTTPException(400, { message: "not a GitHub username" });
     const body = parse(
-      z.strictObject({ isAdmin: z.boolean().default(false), quotaCores: z.number().positive().nullable().optional() }),
+      z.strictObject({ isAdmin: z.boolean().optional(), quotaCores: z.number().positive().nullable().optional() }),
       await json(c),
     );
     const existing = store.getUser(login);
-    if (existing?.isAdmin && !body.isAdmin && store.countAdmins() === 1) {
+    if (existing?.isAdmin && body.isAdmin === false && store.countAdmins() === 1) {
       throw new HTTPException(409, { message: "the last admin cannot be demoted" });
     }
-    store.upsertUser(existing?.login ?? login, body.isAdmin);
+    // Without a role, an existing user keeps theirs: adding a user again changes nothing.
+    store.upsertUser(existing?.login ?? login, body.isAdmin ?? existing?.isAdmin ?? false);
     if (body.quotaCores !== undefined) store.setUserQuota(existing?.login ?? login, body.quotaCores);
     dispatcher.schedule();
     return c.json(store.getUser(login));

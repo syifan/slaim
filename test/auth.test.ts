@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { hashToken } from "../src/auth.ts";
 import { BUILTIN_GITHUB_CLIENT_ID } from "../src/config.ts";
-import { testCluster } from "./helpers.ts";
+import { job, testCluster } from "./helpers.ts";
 
 /** A stand-in for GitHub: answers the device-flow endpoints from a script and records the calls. */
 function fakeGitHub(tokenAnswers: Record<string, unknown>[], login = "alice") {
@@ -155,6 +155,36 @@ describe("users and admins", () => {
     expect(c.slaim.store.getUser("alice-dev")).toMatchObject({ login: "Alice-Dev", isAdmin: false, quotaCores: 8 });
     expect((await c.api("admin", "DELETE", "/api/admin/users/ALICE-DEV")).status).toBe(200);
     expect(c.slaim.store.listUsers()).toHaveLength(3);
+  });
+
+  it("adding a user who exists changes nothing; roles change only when a role is given", async () => {
+    const c = testCluster();
+    await c.api("admin", "PUT", "/api/admin/users/alice", { isAdmin: true });
+    // "Add user" names no role.
+    expect((await c.api("admin", "PUT", "/api/admin/users/ALICE", {})).body).toMatchObject({ login: "alice", isAdmin: true });
+    expect((await c.api("alice", "PUT", "/api/admin/users/Admin", {})).body).toMatchObject({ login: "admin", isAdmin: true });
+    expect(c.slaim.store.countAdmins()).toBe(2);
+    expect((await c.api("admin", "PUT", "/api/admin/users/carol", {})).body).toMatchObject({ login: "carol", isAdmin: false });
+    expect((await c.api("admin", "PUT", "/api/admin/users/Alice", { isAdmin: false })).body).toMatchObject({ login: "alice", isAdmin: false });
+  });
+
+  it("knows a user's jobs, reservations and quota whatever the spelling of the login", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    const { body: j } = await c.api("alice", "POST", "/api/jobs", job(2, { hold: true }));
+    await c.api("admin", "DELETE", "/api/admin/users/alice");
+    await c.api("admin", "PUT", "/api/admin/users/Alice", { quotaCores: 1 });
+    c.slaim.store.addReservation({ machine: "m1", user: "ALICE", startsAt: 0, endsAt: Date.now() + 60_000, reason: "test" });
+
+    // The job submitted as "alice" is still hers: she may release it,
+    const login = (await c.api(null, "POST", "/api/auth/dev-login", { login: "Alice" })).body;
+    expect(login.login).toBe("Alice");
+    const asAlice = { authorization: `Bearer ${login.token}` };
+    expect((await c.api(null, "POST", `/api/jobs/${j.id}/start`, undefined, asAlice)).status).toBe(200);
+    await c.slaim.dispatcher.settled();
+    // it runs on the machine reserved for her, and her quota of one core holds.
+    expect((await c.api("admin", "GET", `/api/jobs/${j.id}/tasks`)).body.map((t: any) => t.state)).toEqual(["running", "pending"]);
+    expect((await c.api(null, "POST", `/api/jobs/${j.id}/cancel`, undefined, asAlice)).status).toBe(200);
   });
 
   it("keeps at least one admin", async () => {

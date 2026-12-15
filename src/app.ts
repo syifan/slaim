@@ -73,9 +73,9 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     },
     /** Call after the HTTP server has closed, so that no request starts new work. */
     async stop() {
+      dispatcher.pause();
       await monitor.stop();
-      // An agent run ends with a scheduling pass, which may start tasks:
-      // wait for the agent first, then for the starts.
+      // The agent may still change things; the starts under way are waited for.
       await policy.idle();
       await dispatcher.settled();
       await deps.executor.close();

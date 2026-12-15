@@ -115,6 +115,7 @@ export class Monitor {
   async probe(machine: Machine): Promise<Machine | null> {
     let found;
     let failure: string | null = null;
+    const issuedAt = Date.now();
     try {
       found = await this.executor.probe(targetOf(machine));
       if (found.missingTools.length > 0) failure = `missing tools on the machine: ${found.missingTools.join(", ")}`;
@@ -136,7 +137,7 @@ export class Monitor {
         load1: found.load1,
         freeMemoryMb: found.freeMemoryMb,
         freeDiskMb: found.freeDiskMb,
-        measuredAt: Date.now(),
+        measuredAt: issuedAt,
       });
       this.failedPolls.delete(machine.id);
     }
@@ -150,6 +151,8 @@ export class Monitor {
     const started = (dir: string) => !this.dispatcher.isStarting(dir);
     const watched = this.store.runningTasks(machine.name).filter((t) => started(runDir(t)));
     const kills = this.store.pendingKills(machine.name).filter(started);
+    // Starts answered while the poll is under way may not be in its measurement.
+    const issuedAt = Date.now();
     let result;
     try {
       result = await this.executor.poll(targetOf(machine), watched.map(runDir), kills);
@@ -173,7 +176,7 @@ export class Monitor {
       load1: result.load1,
       freeMemoryMb: result.freeMemoryMb,
       freeDiskMb: result.freeDiskMb,
-      measuredAt: Date.now(),
+      measuredAt: issuedAt,
     });
     for (const before of watched) {
       const status = result.tasks.get(runDir(before));

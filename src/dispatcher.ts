@@ -1,4 +1,4 @@
-import { capacity, runDir, type Job, type Machine, type Store, type Task } from "./db.ts";
+import { capacity, runDir, userKey, type Job, type Machine, type Store, type Task } from "./db.ts";
 import type { Executor, Target } from "./executor/types.ts";
 import { schedule, type MachineState, type Resources, type SchedulerInput } from "./scheduler.ts";
 
@@ -32,7 +32,7 @@ export function schedulerInput(store: Store, now: number): SchedulerInput {
   const base = (t: Task & { job: Job }) => ({
     id: t.id,
     jobId: t.jobId,
-    user: t.job.user,
+    user: userKey(t.job.user),
     fingerprint: t.fingerprint,
     declared: declared(t.job),
   });
@@ -42,7 +42,6 @@ export function schedulerInput(store: Store, now: number): SchedulerInput {
     running: store.runningTasks().map((t) => ({
       ...base(t),
       machine: t.machine!,
-      placedAt: t.placedAt!,
       startedAt: t.startedAt,
       peakMemoryMb: t.peakMemoryMb,
     })),
@@ -51,8 +50,8 @@ export function schedulerInput(store: Store, now: number): SchedulerInput {
       priority: t.job.priority,
       constraints: { os: t.job.os, arch: t.job.arch, labels: t.job.labels },
     })),
-    reservations: store.activeReservations(),
-    quotaCores: new Map(store.listUsers().flatMap((u) => (u.quotaCores === null ? [] : [[u.login, u.quotaCores]]))),
+    reservations: store.activeReservations().map((r) => ({ ...r, user: userKey(r.user) })),
+    quotaCores: new Map(store.listUsers().flatMap((u) => (u.quotaCores === null ? [] : [[userKey(u.login), u.quotaCores]]))),
     history: store.memoryHistory(),
     params: store.getParams(),
   };
@@ -69,6 +68,7 @@ export class Dispatcher {
    * is still under way; each attempt has its own entry.
    */
   private starting = new Map<string, { machine: string; done: Promise<void> }>();
+  private paused = false;
 
   private store: Store;
   private executor: Executor;
@@ -86,6 +86,7 @@ export class Dispatcher {
    * the tasks start in the background.
    */
   schedule(): void {
+    if (this.paused) return;
     const machines = new Map(this.store.listMachines().map((m) => [m.name, m]));
     for (const p of schedule(schedulerInput(this.store, Date.now()))) {
       if (!this.store.placeTask(p.taskId, p.machine)) continue;
@@ -94,6 +95,14 @@ export class Dispatcher {
       const done = this.start(task, machines.get(p.machine)!).finally(() => this.starting.delete(dir));
       this.starting.set(dir, { machine: p.machine, done });
     }
+  }
+
+  /**
+   * Stops placing tasks, for good: the head is shutting down. Starts already
+   * under way go on; waiting tasks stay queued for the next run of the head.
+   */
+  pause(): void {
+    this.paused = true;
   }
 
   /**
@@ -118,21 +127,32 @@ export class Dispatcher {
   private async start(task: Task, machine: Machine): Promise<void> {
     const job = this.store.getJob(task.jobId)!;
     const dir = runDir(task);
+    const stillWanted = () => {
+      const current = this.store.getTask(task.id);
+      return current?.state === "running" && current.attempt === task.attempt;
+    };
     try {
-      await this.executor.startTask(targetOf(machine), {
-        runDir: dir,
-        command: task.command,
-        env: {
-          ...task.env,
-          SLAIM_URL: this.publicUrl,
-          SLAIM_JOB_ID: String(job.id),
-          SLAIM_TASK_ID: String(task.id),
-          SLAIM_TASK_INDEX: String(task.idx),
-          SLAIM_JOB_TOKEN: job.token,
-          SLAIM_OS: machine.os ?? "",
-          SLAIM_ARCH: machine.arch ?? "",
+      // A start can wait for a connection to its worker. If the task was
+      // cancelled or requeued by the time its turn comes, nothing is sent.
+      const sent = await this.executor.startTask(
+        targetOf(machine),
+        {
+          runDir: dir,
+          command: task.command,
+          env: {
+            ...task.env,
+            SLAIM_URL: this.publicUrl,
+            SLAIM_JOB_ID: String(job.id),
+            SLAIM_TASK_ID: String(task.id),
+            SLAIM_TASK_INDEX: String(task.idx),
+            SLAIM_JOB_TOKEN: job.token,
+            SLAIM_OS: machine.os ?? "",
+            SLAIM_ARCH: machine.arch ?? "",
+          },
         },
-      });
+        stillWanted,
+      );
+      if (!sent) return;
     } catch (e) {
       const message = `starting task ${task.id} failed: ${(e as Error).message}`;
       console.error(`${machine.name}: ${message}`);
@@ -149,8 +169,7 @@ export class Dispatcher {
       }
       return;
     }
-    const current = this.store.getTask(task.id)!;
-    if (current.state === "running" && current.attempt === task.attempt) this.store.confirmTaskStart(task.id);
+    if (stillWanted()) this.store.confirmTaskStart(task.id);
     else if (this.store.isRegistered(machine)) this.store.addKill(machine.name, dir); // cancelled or requeued while it was starting
   }
 }

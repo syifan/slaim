@@ -1,6 +1,6 @@
 import { tool } from "ai";
 import { z } from "zod";
-import { capacity, type Store } from "../db.ts";
+import { capacity, userKey, type Store } from "../db.ts";
 
 const reason = z.string().min(1).describe("Why you make this change. Shown to users and admins.");
 const fail = (error: string) => ({ ok: false as const, error });
@@ -135,7 +135,7 @@ export function agentTools(store: Store, runId: number) {
           if (endsAt <= startsAt || endsAt <= Date.now()) return "the window must end after it starts and in the future";
           const clash = store
             .activeReservations()
-            .find((r) => r.machine === machine && r.user !== owner.login && r.startsAt < endsAt && startsAt < r.endsAt);
+            .find((r) => r.machine === machine && userKey(r.user) !== userKey(owner.login) && r.startsAt < endsAt && startsAt < r.endsAt);
           if (clash) return `overlaps reservation ${clash.id} of ${clash.user}`;
           const reservationId = store.addReservation({ machine, user: owner.login, startsAt, endsAt, reason });
           return { reservationId, machine, user: owner.login, startsAt, endsAt };
@@ -173,12 +173,13 @@ export function agentTools(store: Store, runId: number) {
     }),
     set_scheduler_params: tool({
       description:
-        "Tune memory learning. slowStartTasks: tasks of a command with unknown memory use that may run at once. slowStartProbeSeconds: how long such a task must run before its memory use counts as known. memoryMargin: scheduled memory is max(declared, observed peak × margin). maxLoadFactor: a machine counts as full when its measured load exceeds cores × this factor.",
+        "Tune memory learning. slowStartTasks: tasks of a command with unknown memory use that may run at once. slowStartProbeSeconds: how long such a task must run before its memory use counts as known. memoryMargin: scheduled memory is max(declared, observed peak × margin). maxLoadFactor and loadToleranceCores: a machine counts as full when its measured load exceeds cores × maxLoadFactor + loadToleranceCores.",
       inputSchema: z.object({
         slowStartTasks: z.number().int().min(1).optional(),
         slowStartProbeSeconds: z.number().min(0).optional(),
         memoryMargin: z.number().min(1).max(10).optional(),
         maxLoadFactor: z.number().positive().optional(),
+        loadToleranceCores: z.number().min(0).optional(),
         reason,
       }),
       execute: async ({ reason, ...changes }) =>

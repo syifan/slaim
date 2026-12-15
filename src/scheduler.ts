@@ -11,8 +11,13 @@ export interface SchedulerParams {
   slowStartProbeSeconds: number;
   /** Scheduled memory is max(declared, observed peak × this margin). */
   memoryMargin: number;
-  /** A worker is full once measured load would exceed cores × this factor. */
+  /** A worker is full once measured load would exceed cores × this factor (plus the tolerance). */
   maxLoadFactor: number;
+  /**
+   * Measured load a worker may carry beyond that limit: background load that
+   * is always there must not keep a task asking for all cores waiting forever.
+   */
+  loadToleranceCores: number;
 }
 
 export const DEFAULT_PARAMS: SchedulerParams = {
@@ -20,6 +25,7 @@ export const DEFAULT_PARAMS: SchedulerParams = {
   slowStartProbeSeconds: 120,
   memoryMargin: 1.2,
   maxLoadFactor: 1,
+  loadToleranceCores: 0.5,
 };
 
 export interface Resources {
@@ -37,7 +43,7 @@ export interface Constraints {
 
 export interface MachineState {
   name: string;
-  /** Ready and not draining. */
+  /** Ready, not draining and measured. */
   schedulable: boolean;
   os: string;
   arch: string;
@@ -51,12 +57,14 @@ export interface MachineState {
   /** Latest measurements, null if never measured. */
   load1: number | null;
   freeMemoryMb: number | null;
+  /** When that measurement was asked for; a task started later is not in it. */
   measuredAt: number | null;
 }
 
 interface TaskBase {
   id: number;
   jobId: number;
+  /** Compared exactly: the caller gives one user the same string everywhere. */
   user: string;
   fingerprint: string;
   declared: Resources;
@@ -64,7 +72,6 @@ interface TaskBase {
 
 export interface RunningTask extends TaskBase {
   machine: string;
-  placedAt: number;
   /** When the worker confirmed that the task's process exists; null until then. */
   startedAt: number | null;
   /** Peak memory measured so far. */
@@ -202,33 +209,34 @@ export function schedule(input: SchedulerInput): Placement[] {
   const usage = bookedUsage(input, observed);
 
   // Ledger, plus the headroom the worker actually has according to the last
-  // measurement. Tasks placed after that measurement are not in it yet, so
-  // they are subtracted from the headroom here.
+  // measurement. A task whose process is not known to have existed when the
+  // measurement was asked for is not in it yet, so it is subtracted from the
+  // headroom here.
   const free = new Map<string, Resources>();
   const headroom = new Map<string, { cores: number; memoryMb: number }>();
   for (const m of input.machines) {
     free.set(m.name, { ...m.capacity });
     headroom.set(m.name, {
-      cores: m.load1 === null ? Infinity : m.cores * params.maxLoadFactor - m.load1,
+      cores: m.load1 === null ? Infinity : m.cores * params.maxLoadFactor + params.loadToleranceCores - m.load1,
       memoryMb: m.freeMemoryMb ?? Infinity,
     });
   }
   const userCores = new Map<string, number>();
   // Slow start counts the running tasks of a fingerprint across all jobs.
   const fingerprintRunning = new Map<string, number>();
-  const book = (t: TaskBase, machine: MachineState | undefined, used: Resources, placedAt: number) => {
+  const book = (t: TaskBase, machine: MachineState | undefined, used: Resources, startedAt: number | null) => {
     userCores.set(t.user, (userCores.get(t.user) ?? 0) + used.cores);
     fingerprintRunning.set(t.fingerprint, (fingerprintRunning.get(t.fingerprint) ?? 0) + 1);
     if (!machine) return;
     subtract(free.get(machine.name)!, used);
-    if (machine.measuredAt === null || placedAt >= machine.measuredAt) {
+    if (machine.measuredAt === null || startedAt === null || startedAt >= machine.measuredAt) {
       const h = headroom.get(machine.name)!;
       h.cores -= used.cores;
       h.memoryMb -= used.memoryMb;
     }
   };
   const byName = new Map(input.machines.map((m) => [m.name, m]));
-  for (const t of input.running) book(t, byName.get(t.machine), usage(t, t.peakMemoryMb), t.placedAt);
+  for (const t of input.running) book(t, byName.get(t.machine), usage(t, t.peakMemoryMb), t.startedAt);
 
   const holders = new Map<string, Set<string>>();
   for (const r of input.reservations) {
@@ -253,7 +261,7 @@ export function schedule(input: SchedulerInput): Placement[] {
       return fits(need, free.get(m.name)!) && need.cores <= h.cores && need.memoryMb <= h.memoryMb;
     });
     if (!machine) continue;
-    book(t, machine, need, now);
+    book(t, machine, need, null);
     placements.push({ taskId: t.id, machine: machine.name });
   }
   return placements;

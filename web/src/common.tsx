@@ -4,7 +4,7 @@ export const Tag = ({ value }: { value: string | null | undefined }) => (value ?
 
 export const when = (ms: number | null | undefined) => (ms ? new Date(ms).toLocaleString() : "");
 
-export const gb = (mb: number | null | undefined) => (mb == null ? "?" : `${(mb / 1024).toFixed(1)} GB`);
+export const gb = (mb: number | null | undefined) => (mb == null ? "?" : mb < 1024 ? `${Math.round(mb)} MB` : `${(mb / 1024).toFixed(1)} GB`);
 
 export function Bar({ used, total }: { used: number; total: number | null }) {
   const fraction = total ? Math.min(used / total, 1) : 0;

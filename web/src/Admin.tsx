@@ -34,7 +34,8 @@ function Users() {
   const users = useApi<any[]>("/api/admin/users", 30_000);
   const [login, setLogin] = useState("");
   const [act, error] = useAction(() => (setLogin(""), users.reload()));
-  const put = (name: string, isAdmin: boolean) => act(() => api("PUT", `/api/admin/users/${name}`, { isAdmin }));
+  // Without a role, an existing user keeps theirs.
+  const put = (name: string, isAdmin?: boolean) => act(() => api("PUT", `/api/admin/users/${name}`, { isAdmin }));
   return (
     <>
       <h2>Users</h2>
@@ -54,7 +55,7 @@ function Users() {
           ),
         }}
       />
-      <form className="row" onSubmit={(e) => (e.preventDefault(), put(login, false))}>
+      <form className="row" onSubmit={(e) => (e.preventDefault(), put(login.trim()))}>
         <input value={login} onChange={(e) => setLogin(e.target.value)} placeholder="GitHub username" />
         <button disabled={!login.trim()}>Add user</button>
       </form>
@@ -147,7 +148,8 @@ function Params() {
     slowStartTasks: "Slow start: tasks of a new command that run before its memory use is known",
     slowStartProbeSeconds: "Slow start: seconds a task must run before its memory use counts as known",
     memoryMargin: "Memory margin: scheduled memory = max(declared, observed peak × margin)",
-    maxLoadFactor: "A machine is full when its measured load exceeds cores × this factor",
+    maxLoadFactor: "A machine is full when its measured load exceeds cores × this factor, plus the tolerance",
+    loadToleranceCores: "Load tolerance: measured load, in cores, a machine may carry beyond that limit",
   };
   return (
     <>

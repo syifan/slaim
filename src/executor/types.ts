@@ -53,8 +53,12 @@ export interface OutputFile {
  */
 export interface Executor {
   probe(target: Target): Promise<ProbeResult>;
-  /** Starts a task detached from the connection. */
-  startTask(target: Target, spec: TaskSpec): Promise<void>;
+  /**
+   * Starts a task detached from the connection. The start may have to wait
+   * for its turn; `stillWanted` is asked right before the command is sent,
+   * and if it says no, nothing is sent and the result is false.
+   */
+  startTask(target: Target, spec: TaskSpec, stillWanted?: () => boolean): Promise<boolean>;
   /**
    * One round trip per worker: kills the task attempts in `kill`, then
    * reports the status and peak memory of those in `watch`, and the worker's
