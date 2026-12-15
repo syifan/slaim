@@ -1,9 +1,10 @@
 import { Box, Button, Center, Loader, Stack } from "@mantine/core";
-import { useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { modals } from "@mantine/modals";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { Route, Switch } from "wouter";
 import { setToken, useToken } from "./api/client.ts";
-import { POLL, useApiQuery } from "./api/hooks.ts";
+import { createQueryClient, POLL, useApiQuery } from "./api/hooks.ts";
 import type { Info, User } from "./api/types.ts";
 import { Notice } from "./components/bits.tsx";
 import { Account } from "./pages/Account.tsx";
@@ -16,8 +17,6 @@ import { Login } from "./pages/Login.tsx";
 import { Machines } from "./pages/Machines.tsx";
 import { Overview } from "./pages/Overview.tsx";
 import { Shell } from "./Shell.tsx";
-
-const INFO = "/api/info";
 
 const Message = ({ title, children }: { title: string; children?: React.ReactNode }) => (
   <Center mih="60vh">
@@ -44,16 +43,10 @@ function Pages({ me, info }: { me: User; info: Info }) {
   );
 }
 
-export function App() {
-  const token = useToken();
-  const queryClient = useQueryClient();
-  const info = useApiQuery<Info>(INFO, { poll: POLL.never });
+/** The app for one token, or for none: the login screen. */
+function Session({ token }: { token: string | null }) {
+  const info = useApiQuery<Info>("/api/info", { poll: POLL.never });
   const me = useApiQuery<User>("/api/me", { poll: POLL.never, enabled: !!token });
-
-  // Nothing one user loaded is shown to the next one.
-  useEffect(() => {
-    if (!token) queryClient.removeQueries({ predicate: ({ queryKey }) => queryKey[0] !== INFO });
-  }, [token, queryClient]);
 
   const failed = info.error ?? (token ? me.error : null);
   if (failed && !(info.data && (!token || me.data))) {
@@ -69,4 +62,33 @@ export function App() {
   if (!info.data || (token && !me.data)) return <Center mih="100vh"><Loader aria-label="Loading" /></Center>;
   if (!token || !me.data) return <Login info={info.data} />;
   return <Pages me={me.data} info={info.data} />;
+}
+
+/**
+ * Everything that was loaded or typed under one token lives and dies with
+ * it. A change of token (login, logout, a 401, another tab logging in as
+ * somebody else) starts over with an empty cache and fresh page state, so
+ * nothing of one identity is ever shown under another; an answer that
+ * arrives late for the old token lands in the discarded cache.
+ */
+function LoginLifetime({ token }: { token: string | null }) {
+  const [queryClient] = useState(createQueryClient);
+  useEffect(
+    () => () => {
+      // Confirm dialogs are drawn outside this tree; one left open would act for the old token.
+      modals.closeAll();
+      queryClient.clear();
+    },
+    [queryClient],
+  );
+  return (
+    <QueryClientProvider client={queryClient}>
+      <Session token={token} />
+    </QueryClientProvider>
+  );
+}
+
+export function App() {
+  const token = useToken();
+  return <LoginLifetime key={token ?? ""} token={token} />;
 }

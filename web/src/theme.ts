@@ -3,7 +3,7 @@
  * Mantine theme. The five brand colors, the site ink and white are the whole
  * system: every other value here is a tint, shade or mix of those.
  */
-import { createTheme, type CSSVariablesResolver, type MantineColorsTuple } from "@mantine/core";
+import { createTheme, virtualColor, type CSSVariablesResolver, type MantineColorsTuple } from "@mantine/core";
 
 export const BRAND = {
   deepSpaceBlue: "#023047",
@@ -25,8 +25,16 @@ const dark: MantineColorsTuple = ["#e2e2e4", "#c1c0c4", "#9f9fa4", "#74737b", "#
 export const theme = createTheme({
   // The ambers are accents with one usable value each, so they are not
   // registered as Mantine colors: use DANGER and the tones below.
-  colors: { brand, gray, dark },
-  primaryColor: "brand",
+  colors: {
+    brand,
+    gray,
+    dark,
+    // The primary color is `brand` at a different shade per theme (below).
+    // Declaring it as a virtual color makes Mantine choose the text on it
+    // per theme too; for a plain color it decides once, from the light shade.
+    primary: virtualColor({ name: "primary", light: "brand", dark: "brand" }),
+  },
+  primaryColor: "primary",
   // Buttons are Deep Space Blue on light and Sky Blue on dark.
   primaryShade: { light: 9, dark: 3 },
   black: BRAND.deepSpaceBlue,

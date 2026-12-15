@@ -1,5 +1,5 @@
 /**
- * Data fetching on TanStack Query. A query's key is `[path]`, the API path
+ * Data fetching on TanStack Query. A query's key starts with the API path
  * it reads, so a mutation names what it changed by path prefix:
  * `invalidates: ["/api/jobs"]` refetches the job list, every job and their
  * task lists.
@@ -27,12 +27,19 @@ interface QueryOptions {
   /** Refetch interval; defaults to the live rate. */
   poll?: number | false;
   enabled?: boolean;
+  /**
+   * More of the query's identity than its path: the answer is cached per
+   * distinct `scope`, and a change of it fetches afresh. For a path whose
+   * content belongs to something the path does not name, e.g. the attempt
+   * of a task.
+   */
+  scope?: readonly (string | number | boolean)[];
 }
 
 /** `GET path` as JSON, kept fresh by polling. */
-export function useApiQuery<T>(path: string, { poll = POLL.live, enabled = true }: QueryOptions = {}): UseQueryResult<T, Error> {
+export function useApiQuery<T>(path: string, { poll = POLL.live, enabled = true, scope = [] }: QueryOptions = {}): UseQueryResult<T, Error> {
   return useQuery<T, Error>({
-    queryKey: [path],
+    queryKey: [path, ...scope],
     queryFn: ({ signal }) => api<T>("GET", path, undefined, signal),
     refetchInterval: poll,
     enabled,
@@ -47,7 +54,7 @@ export function useTextQuery(path: string): UseQueryResult<string, Error> {
 export const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 export function notifySuccess(message: string): void {
-  notifications.show({ message, color: "brand" });
+  notifications.show({ message });
 }
 
 export function notifyError(error: unknown): void {
@@ -75,8 +82,9 @@ export function useAction<TArgs = void, TResult = unknown>({ run, success, inval
       if (error instanceof ApiError && error.status === 401) return;
       if (!onError?.(error, args)) notifyError(error);
     },
+    // Not awaited: the action is over when the server has answered, whether or not the lists have been read again.
     onSettled: () =>
-      queryClient.invalidateQueries({
+      void queryClient.invalidateQueries({
         predicate: ({ queryKey }) => invalidates.some((prefix) => String(queryKey[0]).startsWith(prefix)),
       }),
   });

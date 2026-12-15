@@ -1,7 +1,6 @@
 import { localStorageColorSchemeManager, MantineProvider } from "@mantine/core";
 import { ModalsProvider } from "@mantine/modals";
 import { Notifications } from "@mantine/notifications";
-import { QueryClientProvider, type QueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { cssVariables, theme } from "./theme.ts";
 
@@ -10,13 +9,12 @@ export const COLOR_SCHEME_KEY = "slaim-color-scheme";
 
 const colorSchemeManager = localStorageColorSchemeManager({ key: COLOR_SCHEME_KEY });
 
-export const Providers = ({ queryClient, children }: { queryClient: QueryClient; children: ReactNode }) => (
-  <MantineProvider theme={theme} cssVariablesResolver={cssVariables} defaultColorScheme="auto" colorSchemeManager={colorSchemeManager}>
-    <QueryClientProvider client={queryClient}>
-      <ModalsProvider>
-        <Notifications position="top-right" />
-        {children}
-      </ModalsProvider>
-    </QueryClientProvider>
+/** Theme, confirm modals and notifications. Data fetching is set up per login, in App.tsx. */
+export const Providers = ({ children, env }: { children: ReactNode; /** "test" turns Mantine's transitions off. */ env?: "default" | "test" }) => (
+  <MantineProvider env={env} theme={theme} cssVariablesResolver={cssVariables} defaultColorScheme="auto" colorSchemeManager={colorSchemeManager}>
+    <ModalsProvider>
+      <Notifications position="top-right" />
+      {children}
+    </ModalsProvider>
   </MantineProvider>
 );

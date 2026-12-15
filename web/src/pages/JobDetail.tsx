@@ -9,7 +9,7 @@ import { Page, QueryError, Section, StateChip, TaskCounts } from "../components/
 import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { FileList } from "../components/FileList.tsx";
-import { resources, sameUser, size, when } from "../format.ts";
+import { pageWithin, resources, sameUser, size, when } from "../format.ts";
 import { DANGER } from "../theme.ts";
 import { TaskModal } from "./TaskModal.tsx";
 
@@ -25,10 +25,12 @@ const Fact = ({ label, children }: { label: string; children: React.ReactNode })
 
 function Tasks({ job, onOpen }: { job: Job; onOpen: (task: Task) => void }) {
   const [state, setState] = useState<TaskState | null>(null);
-  const [page, setPage] = useState(1);
-  const tasks = useApiQuery<Task[]>(withQuery(`/api/jobs/${job.id}/tasks`, { state: state ?? undefined, limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE || undefined }));
+  const [wantedPage, setPage] = useState(1);
   const total = state ? (job.taskCounts[state] ?? 0) : Object.values(job.taskCounts).reduce((n, c) => n + c, 0);
   const pages = Math.ceil(total / PAGE_SIZE);
+  // The list shrinks as tasks change state; the request and the pager follow the same, existing page.
+  const page = pageWithin(wantedPage, total, PAGE_SIZE);
+  const tasks = useApiQuery<Task[]>(withQuery(`/api/jobs/${job.id}/tasks`, { state: state ?? undefined, limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE || undefined }));
 
   return (
     <Section title="Tasks" hint="Select a task to see its output.">
@@ -42,7 +44,7 @@ function Tasks({ job, onOpen }: { job: Job; onOpen: (task: Task) => void }) {
           onChange={(value) => (setState(value as TaskState | null), setPage(1))}
           clearable
         />
-        {pages > 1 && <Pagination total={pages} value={Math.min(page, pages)} onChange={setPage} size="sm" />}
+        {pages > 1 && <Pagination total={pages} value={page} onChange={setPage} size="sm" />}
       </Group>
       <DataTable
         rows={tasks.data}
@@ -100,7 +102,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
     <Stack gap="md">
       {back}
       <Page
-        title={<>Job #{j.id}{j.name ? ` ${j.name}` : ""}</>}
+        title={`Job #${j.id}${j.name ? ` ${j.name}` : ""}`}
         actions={
           mayChange && (
             <Group gap="xs">

@@ -13,7 +13,8 @@ export const StateChip = ({ state }: { state: string }) => (
 export const Page = ({ title, actions, children }: { title: ReactNode; actions?: ReactNode; children: ReactNode }) => (
   <Stack gap="lg">
     <Group justify="space-between" align="center">
-      <Title order={2}>{title}</Title>
+      {/* A name without spaces, such as a long job name, breaks rather than widening the page. */}
+      <Title order={2} miw={0} style={{ overflowWrap: "anywhere" }}>{title}</Title>
       {actions}
     </Group>
     {children}

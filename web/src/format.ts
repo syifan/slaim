@@ -18,5 +18,8 @@ export const resources = (r: { cores: number; memoryMb: number; gpus: number; di
     .filter(Boolean)
     .join(", ");
 
+/** The page to show of `total` items: the wanted one, or the last one if the list has become shorter. */
+export const pageWithin = (wanted: number, total: number, pageSize: number): number => Math.min(Math.max(wanted, 1), Math.max(Math.ceil(total / pageSize), 1));
+
 /** GitHub logins are case-insensitive. */
 export const sameUser = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();

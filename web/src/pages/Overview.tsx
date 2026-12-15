@@ -7,7 +7,9 @@ import { DataTable } from "../components/DataTable.tsx";
 import { num, size, when } from "../format.ts";
 
 const FAILED_LIMIT = 50;
-const DAY = 24 * 3600 * 1000;
+const RUNNING_LIMIT = 500;
+/** Rows of a task list shown here; the rest is a click away, on the jobs. */
+const SHOWN = 10;
 
 const Stat = ({ label, value, hint }: { label: string; value: string; hint?: string }) => (
   <Card withBorder padding="md">
@@ -24,13 +26,19 @@ const Fact = ({ label, value }: { label: string; value: string }) => (
   </div>
 );
 
+/** Says which of a list's tasks are shown. The API lists tasks newest first, by when they were submitted. */
+export function shownOf(count: number, limit: number, what: string): string {
+  const all = count === limit ? `${limit} or more` : String(count);
+  return count > SHOWN ? `The ${SHOWN} most recently submitted of ${all} ${what}.` : "Most recently submitted first.";
+}
+
 export function MachineCard({ machine: m }: { machine: Machine }) {
   return (
     <Card withBorder padding="md">
       <Stack gap="sm">
         <Group justify="space-between" wrap="nowrap">
-          <div>
-            <Text fw={600}>{m.name}</Text>
+          <div style={{ minWidth: 0 }}>
+            <Text fw={600} style={{ overflowWrap: "anywhere" }}>{m.name}</Text>
             <Text size="xs" c="dimmed">{m.os ? `${m.os} ${m.arch}` : "not probed yet"}</Text>
           </div>
           <StateChip state={m.draining ? "draining" : m.status} />
@@ -57,14 +65,16 @@ export function Overview() {
   const machines = useApiQuery<Machine[]>("/api/machines");
   const jobs = useApiQuery<Job[]>("/api/jobs?active=true&limit=1000");
   const failed = useApiQuery<Task[]>(`/api/tasks?state=failed&limit=${FAILED_LIMIT}`);
+  const runningTasks = useApiQuery<Task[]>(`/api/tasks?state=running&limit=${RUNNING_LIMIT}`);
   const reservations = useApiQuery<Reservation[]>("/api/reservations");
   const memory = useApiQuery<MemoryGroup[]>("/api/memory");
 
   const count = (state: "running" | "pending" | "lost") => jobs.data?.reduce((n, j) => n + (j.taskCounts[state] ?? 0), 0);
   const running = count("running");
   const waiting = jobs.data && count("pending")! + count("lost")!;
-  const since = Date.now() - DAY;
-  const recent = failed.data?.filter((t) => (t.finishedAt ?? 0) >= since);
+  const owner = new Map(jobs.data?.map((j) => [j.id, j.user]));
+  const taskLink = (t: Task) => <Link href={`/jobs/${t.jobId}?task=${t.id}`}>Task #{t.id} of job #{t.jobId}</Link>;
+  const command = (t: Task) => <span className="mono clamp" title={t.command}>{t.command}</span>;
   const show = (n: number | undefined) => (n === undefined ? "…" : String(n));
   const mismatches = memory.data?.filter((g) => g.mismatch);
 
@@ -79,9 +89,9 @@ export function Overview() {
         <Stat label="Tasks running" value={show(running)} />
         <Stat label="Tasks pending" value={show(waiting)} hint={jobs.data ? `in ${jobs.data.length} unfinished ${jobs.data.length === 1 ? "job" : "jobs"}` : undefined} />
         <Stat
-          label="Recent failures"
-          value={recent ? `${recent.length}${recent.length === FAILED_LIMIT ? "+" : ""}` : "…"}
-          hint="tasks failed in the last 24 hours"
+          label="Failed tasks"
+          value={failed.data ? `${failed.data.length}${failed.data.length === FAILED_LIMIT ? "+" : ""}` : "…"}
+          hint="over all jobs, old and new"
         />
       </SimpleGrid>
 
@@ -107,17 +117,35 @@ export function Overview() {
         </Section>
       )}
 
-      {!!recent?.length && (
-        <Section title="Recent failures">
+      {!!runningTasks.data?.length && (
+        <Section title="Running tasks" hint={shownOf(runningTasks.data.length, RUNNING_LIMIT, "running tasks")}>
           <DataTable
-            rows={recent.slice(0, 10)}
+            rows={runningTasks.data.slice(0, SHOWN)}
             rowKey={(t) => t.id}
             empty=""
             columns={[
-              { header: "Task", title: true, nowrap: true, cell: (t) => <Link href={`/jobs/${t.jobId}?task=${t.id}`}>Task #{t.id} of job #{t.jobId}</Link> },
+              { header: "Task", title: true, nowrap: true, cell: taskLink },
+              { header: "User", cell: (t) => owner.get(t.jobId) },
+              { header: "Machine", cell: (t) => t.machine },
+              { header: "Command", cell: command },
+              { header: "Peak memory", nowrap: true, cell: (t) => t.peakMemoryMb != null && size(t.peakMemoryMb) },
+              { header: "Started", nowrap: true, cell: (t) => when(t.startedAt) },
+            ]}
+          />
+        </Section>
+      )}
+
+      {!!failed.data?.length && (
+        <Section title="Failed tasks" hint={shownOf(failed.data.length, FAILED_LIMIT, "failed tasks")}>
+          <DataTable
+            rows={failed.data.slice(0, SHOWN)}
+            rowKey={(t) => t.id}
+            empty=""
+            columns={[
+              { header: "Task", title: true, nowrap: true, cell: taskLink },
               { header: "Machine", cell: (t) => t.machine },
               { header: "Exit code", cell: (t) => t.exitCode },
-              { header: "Command", cell: (t) => <span className="mono clamp" title={t.command}>{t.command}</span> },
+              { header: "Command", cell: command },
               { header: "Finished", nowrap: true, cell: (t) => when(t.finishedAt) },
             ]}
           />

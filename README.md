@@ -76,7 +76,7 @@ config file.
 
 ### 4. Workers
 
-On the admin page, copy the join command and run it on each new machine:
+On the Machines page, copy the join command and run it on each new machine:
 
     curl -fsSL https://<head>/join.sh | sudo sh
 
@@ -104,7 +104,7 @@ A machine gets tasks only while it is `ready`, which takes a successful probe
 (the probe also measures its load and free memory). If a task cannot be
 started on a machine (for example its disk is full), the machine goes into
 the `error` state with the message shown on the website; the head probes it
-again every `monitor.reprobeMinutes`, and "Probe" on the admin page does so
+again every `monitor.reprobeMinutes`, and "Probe" on the Machines page does so
 at once. A machine that stops answering is `unreachable`; when it answers
 again it is probed before it is used.
 
