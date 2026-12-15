@@ -1,0 +1,83 @@
+/**
+ * Data fetching on TanStack Query. A query's key is `[path]`, the API path
+ * it reads, so a mutation names what it changed by path prefix:
+ * `invalidates: ["/api/jobs"]` refetches the job list, every job and their
+ * task lists.
+ */
+import { notifications } from "@mantine/notifications";
+import { QueryClient, useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { DANGER } from "../theme.ts";
+import { api, ApiError, getText } from "./client.ts";
+
+/** How often views refetch, in milliseconds. */
+export const POLL = { live: 5_000, slow: 30_000, never: false } as const;
+
+export const createQueryClient = () =>
+  new QueryClient({
+    defaultOptions: {
+      queries: {
+        staleTime: 2_000,
+        // A wrong token or a missing object will not get better by asking again.
+        retry: (failures, error) => !(error instanceof ApiError && error.status < 500) && failures < 2,
+      },
+    },
+  });
+
+interface QueryOptions {
+  /** Refetch interval; defaults to the live rate. */
+  poll?: number | false;
+  enabled?: boolean;
+}
+
+/** `GET path` as JSON, kept fresh by polling. */
+export function useApiQuery<T>(path: string, { poll = POLL.live, enabled = true }: QueryOptions = {}): UseQueryResult<T, Error> {
+  return useQuery<T, Error>({
+    queryKey: [path],
+    queryFn: ({ signal }) => api<T>("GET", path, undefined, signal),
+    refetchInterval: poll,
+    enabled,
+  });
+}
+
+/** `GET path` as text. */
+export function useTextQuery(path: string): UseQueryResult<string, Error> {
+  return useQuery<string, Error>({ queryKey: [path], queryFn: ({ signal }) => getText(path, signal), staleTime: 60_000 });
+}
+
+export const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+export function notifySuccess(message: string): void {
+  notifications.show({ message, color: "brand" });
+}
+
+export function notifyError(error: unknown): void {
+  notifications.show({ title: "That did not work", message: errorMessage(error), color: DANGER, autoClose: 8_000 });
+}
+
+interface ActionOptions<TArgs, TResult> {
+  run: (args: TArgs) => Promise<TResult>;
+  /** Shown as a notification when the action succeeds. */
+  success: string | ((result: TResult, args: TArgs) => string);
+  /** Path prefixes of the queries the action makes stale. */
+  invalidates: string[];
+  /** Handles a failure in place of the default error notification; return false to fall back to it. */
+  onError?: (error: Error, args: TArgs) => boolean;
+}
+
+/** A change on the server: runs it, reports the outcome as a notification and refetches what it changed. */
+export function useAction<TArgs = void, TResult = unknown>({ run, success, invalidates, onError }: ActionOptions<TArgs, TResult>) {
+  const queryClient = useQueryClient();
+  return useMutation<TResult, Error, TArgs>({
+    mutationFn: run,
+    onSuccess: (result, args) => notifySuccess(typeof success === "function" ? success(result, args) : success),
+    onError: (error, args) => {
+      // A 401 has already returned the user to the login screen.
+      if (error instanceof ApiError && error.status === 401) return;
+      if (!onError?.(error, args)) notifyError(error);
+    },
+    onSettled: () =>
+      queryClient.invalidateQueries({
+        predicate: ({ queryKey }) => invalidates.some((prefix) => String(queryKey[0]).startsWith(prefix)),
+      }),
+  });
+}

@@ -1,0 +1,66 @@
+/* What Mantine's theme object cannot express. Colors are the brand's; see theme.ts. */
+
+:root {
+  --slaim-neutral-bg: #e5e4e6;
+  --slaim-neutral-fg: #023047;
+}
+:root[data-mantine-color-scheme="dark"] {
+  --slaim-neutral-bg: #494852;
+  --slaim-neutral-fg: #e2e2e4;
+}
+
+h1, h2, h3, h4, h5, h6 {
+  color: var(--slaim-heading);
+}
+
+/* State chips: the background says the state; the text is always dark enough to read on it. */
+.chip {
+  color: #023047;
+  text-transform: none;
+  font-weight: 600;
+  flex-shrink: 0;
+  min-width: max-content;
+}
+.chip[data-tone="active"] { background: #8ecae6; }
+.chip[data-tone="good"] { background: #219ebc; color: #100e1b; }
+.chip[data-tone="warning"] { background: #ffb703; }
+.chip[data-tone="bad"] { background: #fb8500; }
+.chip[data-tone="neutral"] { background: var(--slaim-neutral-bg); color: var(--slaim-neutral-fg); }
+
+a {
+  color: var(--mantine-color-anchor);
+}
+
+.mono {
+  font-family: var(--mantine-font-family-monospace);
+  font-size: var(--mantine-font-size-xs);
+  overflow-wrap: anywhere;
+}
+prea {
+  color: var(--mantine-color-anchor);
+}
+
+.mono {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.clickable-row {
+  cursor: pointer;
+}
+
+.wordmark {
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--slaim-heading);
+  text-decoration: none;
+}

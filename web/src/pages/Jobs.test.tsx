@@ -1,0 +1,56 @@
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, test, vi } from "vitest";
+import { setToken } from "../api/client.ts";
+import type { Job, User } from "../api/types.ts";
+import { fakeFetch, renderApp } from "../test/render.tsx";
+import { Jobs } from "./Jobs.tsx";
+
+const me: User = { login: "me", isAdmin: false, quotaCores: null, createdAt: 0 };
+const job = (id: number, user: string, state: Job["state"], name: string): Job => ({
+  id, user, name, state, intent: "", priority: 0, cores: 2, memoryMb: 4096, gpus: 0, diskMb: 0, os: null, arch: null, labels: [],
+  held: false, cancelled: false, longWaitNotifiedAt: null, createdAt: 1_800_000_000_000, taskCounts: { [state === "held" ? "pending" : state]: 3 },
+});
+const mine = job(1, "me", "running", "fir sweep");
+const theirs = job(2, "alice", "succeeded", "training");
+
+function serve() {
+  const fetch = vi.fn(
+    fakeFetch({
+      "GET /api/jobs?limit=500": { body: [theirs, mine] },
+      "GET /api/jobs?user=me&limit=500": { body: [mine] },
+      "GET /api/jobs?active=true&limit=500": { body: [mine] },
+    }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  setToken("secret");
+  return fetch;
+}
+
+test("lists the jobs the API returns, and asks it again for the user's own", async () => {
+  const fetch = serve();
+  renderApp(<Jobs me={me} />, "/jobs");
+
+  expect(await screen.findByRole("link", { name: "#1 fir sweep" })).toHaveProperty("pathname", "/jobs/1");
+  expect(screen.getByRole("link", { name: "#2 training" })).toBeTruthy();
+  expect(screen.getAllByText("2 cores, 4.0 GB")).toHaveLength(2);
+  expect(fetch.mock.calls[0]![1]!.headers).toMatchObject({ authorization: "Bearer secret" });
+
+  await userEvent.click(screen.getByRole("switch", { name: "Mine" }));
+  await waitFor(() => expect(screen.queryByRole("link", { name: "#2 training" })).toBeNull());
+  expect(screen.getByRole("link", { name: "#1 fir sweep" })).toBeTruthy();
+  expect(fetch.mock.calls.map((call) => call[0])).toContain("/api/jobs?user=me&limit=500");
+});
+
+test("a state from the address filters the list", async () => {
+  serve();
+  renderApp(<Jobs me={me} />, "/jobs?state=succeeded");
+  expect(await screen.findByRole("link", { name: "#2 training" })).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "#1 fir sweep" })).toBeNull();
+});
+
+test("a failed load is reported", async () => {
+  vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs?limit=500": { status: 403, body: { error: "the head says no" } } }));
+  renderApp(<Jobs me={me} />, "/jobs");
+  expect((await screen.findByRole("alert")).textContent).toContain("the head says no");
+});
