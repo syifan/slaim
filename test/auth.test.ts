@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { hashToken } from "../src/auth.ts";
-import { BUILTIN_GITHUB_CLIENT_ID } from "../src/config.ts";
+import { GITHUB_CLIENT_ID } from "../src/config.ts";
 import { job, testCluster } from "./helpers.ts";
 
 /** A stand-in for GitHub: answers the device-flow endpoints from a script and records the calls. */
@@ -82,7 +82,7 @@ describe("GitHub device flow", () => {
 
     const start = await c.api(null, "POST", "/api/auth/device/start");
     expect(start.body).toEqual({ deviceCode: "dev-123", userCode: "ABCD-1234", verificationUri: "https://github.com/login/device", interval: 5, expiresIn: 900 });
-    expect(gh.calls[0]!.body).toEqual({ client_id: BUILTIN_GITHUB_CLIENT_ID });
+    expect(gh.calls[0]!.body).toEqual({ client_id: GITHUB_CLIENT_ID });
 
     const poll = () => c.api(null, "POST", "/api/auth/device/poll", { deviceCode: "dev-123" });
     expect((await poll()).body).toEqual({ status: "pending" });
@@ -91,7 +91,7 @@ describe("GitHub device flow", () => {
     // GitHub logins are case-insensitive; the stored spelling wins.
     expect(done).toMatchObject({ status: "ok", login: "alice" });
     expect(gh.calls[1]!.body).toEqual({
-      client_id: BUILTIN_GITHUB_CLIENT_ID,
+      client_id: GITHUB_CLIENT_ID,
       device_code: "dev-123",
       grant_type: "urn:ietf:params:oauth:grant-type:device_code",
     });
@@ -112,13 +112,6 @@ describe("GitHub device flow", () => {
     const poll = () => c.api(null, "POST", "/api/auth/device/poll", { deviceCode: "dev-123" });
     expect((await poll()).body).toEqual({ status: "failed", error: "expired_token" });
     expect((await poll()).body).toEqual({ status: "failed", error: "access_denied" });
-  });
-
-  it("uses a configured client ID", async () => {
-    const gh = fakeGitHub([]);
-    const c = testCluster({ fetch: gh.fetch, config: { auth: { admins: [], githubClientId: "Iv1.custom" } } });
-    await c.api(null, "POST", "/api/auth/device/start");
-    expect(gh.calls[0]!.body).toEqual({ client_id: "Iv1.custom" });
   });
 });
 
@@ -145,7 +138,7 @@ describe("users and admins", () => {
     const first = testCluster();
     first.slaim.store.upsertUser("Alice-Dev", false);
     await first.slaim.stop();
-    const c = testCluster({ dataDir: first.config.dataDir, config: { auth: { admins: ["alice-dev", "ADMIN"], devMode: true } } });
+    const c = testCluster({ dataDir: first.dataDir, config: { auth: { admins: ["alice-dev", "ADMIN"], devMode: true } } });
     const users = c.slaim.store.listUsers().map((u) => [u.login, u.isAdmin]);
     expect(users).toEqual([["admin", true], ["alice", false], ["Alice-Dev", true], ["bob", false]]);
 

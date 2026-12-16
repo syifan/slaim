@@ -2,7 +2,7 @@ import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it } from "vitest";
 import { wakesAgent, type PolicyEvent } from "../src/policy/events.ts";
 import { PolicyEngine } from "../src/policy/engine.ts";
-import { job, testCluster } from "./helpers.ts";
+import { dir, job, testCluster } from "./helpers.ts";
 
 const usage = {
   inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
@@ -52,7 +52,7 @@ describe("coalescing", () => {
     let active = 0;
     let changes = 0;
     const engine = new PolicyEngine(
-      async (events) => {
+      () => async (events) => {
         expect(++active).toBe(1);
         batches.push(events);
         if (batches.length === 1) await new Promise<void>((r) => (release = r));
@@ -147,7 +147,7 @@ describe("agent", () => {
     expect(shown(model)).toContain("urgent, paper deadline Friday");
     expect((await c.api("bob", "GET", "/api/jobs/2")).body.priority).toBe(50);
 
-    c.executor.finish("1-0", 0);
+    c.executor.finish(dir("1-0"), 0);
     await c.tick();
     // bob's job jumps ahead of alice's second task.
     expect((await c.api("bob", "GET", "/api/tasks/3")).body.state).toBe("running");
@@ -268,10 +268,10 @@ describe("agent", () => {
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/jobs", job(2));
     await c.slaim.dispatcher.settled();
-    c.executor.finish("1-0", 2);
+    c.executor.finish(dir("1-0"), 2);
     await c.tick();
     await c.slaim.policy.idle();
-    c.executor.finish("2-0", 2);
+    c.executor.finish(dir("2-0"), 2);
     await c.tick();
     await c.slaim.policy.idle();
     const runs = (await c.api("alice", "GET", "/api/agent/runs")).body;
@@ -297,7 +297,7 @@ describe("agent", () => {
     const realStart = c.executor.startTask.bind(c.executor);
     const moment = () => new Promise((r) => setTimeout(r, 30));
     c.executor.startTask = async (target, spec, stillWanted) => {
-      if (spec.runDir === "2-0") {
+      if (spec.runDir === dir("2-0", 2, "bob")) {
         const sent = await realStart(target, spec, stillWanted); // sent at once; the answer takes a moment
         await moment();
         return sent;
@@ -313,23 +313,23 @@ describe("agent", () => {
     answer();
     await stopped; // must not close the database under the agent or under the start
 
-    const again = testCluster({ dataDir: c.config.dataDir, executor: c.executor });
+    const again = testCluster({ dataDir: c.dataDir, executor: c.executor });
     // The start already sent was awaited and confirmed before the database closed.
     expect(again.slaim.store.getTask(2)!).toMatchObject({ state: "running", machine: "m1" });
     expect(again.slaim.store.getTask(2)!.startedAt).not.toBeNull();
     // The queued start was never sent (its task could not have fetched inputs): the task waits again.
     expect(again.slaim.store.getTask(3)!).toMatchObject({ state: "lost", machine: null, attempt: 1 });
-    expect(c.executor.task("3-0")).toBeUndefined();
+    expect(c.executor.task(dir("3-0", 3, "bob"))).toBeUndefined();
     expect(again.slaim.store.pendingKills("m1")).toEqual([]);
     // The agent finished its work, but the task it made room for was not started by a head on its way out...
     expect(again.slaim.store.getUser("alice")!.quotaCores).toBeNull();
     expect(again.slaim.store.getTask(1)!.state).toBe("pending");
-    expect(c.executor.task("1-0")).toBeUndefined();
+    expect(c.executor.task(dir("1-0"))).toBeUndefined();
     // ...it starts when the head runs again.
     await again.tick();
     expect(again.slaim.store.getTask(1)!).toMatchObject({ state: "running", machine: "m1" });
     expect(again.slaim.store.getTask(3)!).toMatchObject({ state: "running", machine: "m1" });
-    expect(c.executor.task("3-1")).toBeDefined();
+    expect(c.executor.task(dir("3-1", 3, "bob"))).toBeDefined();
     await again.slaim.stop();
   });
 
@@ -338,7 +338,7 @@ describe("agent", () => {
     await first.api("alice", "POST", "/api/requests", { text: "left over" });
     await first.slaim.stop();
     const model = scripted(call(["resolve_request", { requestId: 1, status: "declined", reason: "cannot do that" }]), say("Declined."));
-    const second = testCluster({ dataDir: first.config.dataDir, model });
+    const second = testCluster({ dataDir: first.dataDir, model });
     second.slaim.start();
     await second.slaim.policy.idle();
     expect((await second.api("alice", "GET", "/api/requests/1")).body).toMatchObject({ status: "declined", resolution: "cannot do that" });

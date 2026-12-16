@@ -4,6 +4,7 @@ import type { DeviceCode, LoginResult } from "../src/auth.ts";
 import type * as Db from "../src/db.ts";
 import type { OutputFile } from "../src/executor/types.ts";
 import type { SchedulerParams } from "../src/scheduler.ts";
+import type { SettingsView } from "../src/settings.ts";
 
 /**
  * The website keeps its own copy of the API's types, because the server's
@@ -22,6 +23,8 @@ test("the website's API types match the server's", () => {
   expectTypeOf<Omit<Web.AgentRun, "changes">>().toEqualTypeOf<Db.AgentRun>();
   expectTypeOf<Web.FileEntry>().toEqualTypeOf<OutputFile>();
   expectTypeOf<Web.SchedulerParams>().toEqualTypeOf<SchedulerParams>();
+  expectTypeOf<Web.Settings>().toEqualTypeOf<SettingsView>();
+  expectTypeOf<Web.AuditEntry>().toEqualTypeOf<Db.AuditEntry>();
   expectTypeOf<Web.DeviceCode>().toEqualTypeOf<DeviceCode>();
   expectTypeOf<Web.LoginResult>().toEqualTypeOf<LoginResult>();
   // The views the API builds on top of the stored rows (src/api.ts).

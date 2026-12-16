@@ -21,8 +21,8 @@ Items under **Deferred** are agreed to be left out of the first version.
   `gh auth login`): the website shows a code, the user enters it at
   github.com/login/device. Device Flow needs only a public client ID, no
   secret and no callback URL, so slaim ships a built-in client ID and a
-  deployment needs no GitHub setup; an operator may configure their own
-  client ID instead.
+  deployment needs no GitHub setup. The client ID is part of the package and
+  cannot be configured.
 - After logging in, a user creates personal API tokens; their agent uses a
   token, so every submission is attributed to a GitHub identity.
 - The first admin is named (by GitHub username) in the config file. Admins
@@ -45,6 +45,15 @@ Items under **Deferred** are agreed to be left out of the first version.
 - On every worker, all tasks run as one service account. Its name is
   configurable (default `slaim`). Users need no account and no home directory
   on workers.
+- The head keeps everything it stores in one **data directory**, which it is
+  started with (`slaim [dir]`, default: the current directory): the config
+  file, the database, its SSH key and, per user and job, the uploaded inputs
+  (`users/<user>/jobs/<job>/inputs/`).
+- **Configuration has two places.** `config.json` in the data directory holds
+  only what must be known before the server can start: the admins' GitHub
+  usernames, the listen address, the public URL and dev mode. Everything else
+  is set by admins in the website's admin console, stored in the database
+  and applied without a restart.
 - The server is **one Node.js process**: REST API, static website, scheduler
   and policy agent. It runs as a system service (systemd unit on Linux,
   launchd on macOS) and restarts automatically.
@@ -87,12 +96,13 @@ There is no shared file system and no automatic sync. slaim follows the
   exposes the worker's OS and arch (e.g. `SLAIM_OS`, `SLAIM_ARCH`) so the
   task can fetch the matching binary. Tasks may also fetch inputs elsewhere
   (git clone, any URL).
-- **Outputs** stay on the worker in the task's directory. When a user asks
+- **Outputs** stay on the worker in the task's directory,
+  `~/<work directory>/users/<user>/jobs/<job>/<task>-<attempt>/`. When a user asks
   for a task's files through the API, the head reads them from the worker
   over SSH and streams them back. The head keeps no copy. Users need no SSH
   access to the head or the workers.
-- Users are expected to fetch results soon after a job finishes. A retention
-  setting exists (default one year); deleting expired data is deferred.
+- Users are expected to fetch results soon after a job finishes. Nothing is
+  deleted automatically; retention and clean-up are deferred.
 - Tasks can, in principle, delete other jobs' directories; this is accepted.
 
 ## Scheduling
@@ -146,8 +156,14 @@ Two layers.
   does not wake it.
 - Events are coalesced: at most one agent run at a time; events arriving
   during a run are batched into the next run.
-- Model: OpenAI `gpt-6.2-sol` by default; provider and model are
-  configurable. Tests use a fake model.
+- Model: OpenAI `gpt-6.2-sol` by default; provider, model, base URL and API
+  key are set in the admin console. The key is write-only there (only its
+  last four characters are shown) and is never read from the environment.
+  Without a key the agent is off. A change of these settings, also setting
+  or removing the key, applies from the agent's next run; a run in progress
+  finishes with the settings it started with. Tests use a fake model.
+- The agent cannot change the admin console's settings other than the
+  scheduler parameters.
 
 ## Machines
 
@@ -156,9 +172,12 @@ Two layers.
 - The join command, run with sudo on a new machine, creates the service
   account and installs the head's key. On macOS it reminds the admin to turn
   on Remote Login.
-- The admin registers the host on the admin page: hostname or address, SSH
-  user, optional labels, and optionally how much of the machine slaim may use
-  (e.g. 6 of 8 cores).
+- The admin registers the host on the Machines page: hostname or address, SSH
+  user, work directory, optional labels, and optionally how much of the
+  machine slaim may use (e.g. 6 of 8 cores). SSH user and work directory
+  default to the admin console's SSH defaults.
+- A machine's SSH user and work directory can be changed only while no task
+  runs on it (drain it first); the machine is then probed again.
 - The head probes OS, arch, cores, memory, disk, GPUs and required tools, and
   marks the machine ready.
 - Removing a machine: mark it draining (no new tasks), wait for running tasks,
@@ -172,7 +191,15 @@ Two layers.
   failed tasks, and each machine's resources (cores, memory, disk, GPUs) and
   usage.
 - A **policy agent log**: what it changed and why.
-- An **admin page**: natural-language policies, users, machines.
+- An **admin console**, for admins only, with a tab per area: users;
+  scheduler parameters; the policy agent (natural-language policies, and its
+  model and API key, with a connection test); the monitor (poll interval,
+  failed polls before a worker is unreachable, long-wait and re-probe times);
+  SSH defaults (user and work directory of new machines, extra ssh
+  arguments); and an **audit log** of the changes to the scheduler parameters, the
+  agent's model settings, the monitor, the SSH defaults and a machine's SSH
+  settings (not of users and policies): who, when,
+  which setting, old and new value (secrets masked).
 
 ## Implementation
 
@@ -192,7 +219,11 @@ Two layers.
   the policy agent can raise the priority of a job that waits too long.
 - Enforcing memory limits where the OS supports it.
 - GPU index assignment.
-- Deleting data past the retention period or under disk pressure.
+- Data retention: deleting old job data, or under disk pressure.
+- A separate URL for workers, for when the website is exposed through a
+  tunnel while workers stay on the private network.
+- PostgreSQL as the database, and migrating existing deployments' data and
+  configuration.
 - Abuse prevention.
 - Chat with slaim and messages from slaim to users.
 - Using a small model, instead of rules, to decide when to wake the policy

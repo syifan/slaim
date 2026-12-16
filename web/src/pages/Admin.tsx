@@ -1,9 +1,10 @@
-import { Button, Group, Stack, Text, Textarea, TextInput } from "@mantine/core";
+import { Button, Group, NativeSelect, PasswordInput, SimpleGrid, Stack, Tabs, Text, Textarea, TextInput } from "@mantine/core";
+import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client.ts";
 import { POLL, useAction, useApiQuery } from "../api/hooks.ts";
-import type { Policy, SchedulerParams, User } from "../api/types.ts";
-import { NumberField, Page, QueryError, Section } from "../components/bits.tsx";
+import type { AuditEntry, Policy, SchedulerParams, Settings, User } from "../api/types.ts";
+import { Notice, NumberField, Page, QueryError, Section, StateChip } from "../components/bits.tsx";
 import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { when } from "../format.ts";
@@ -11,6 +12,20 @@ import { when } from "../format.ts";
 const POLICIES = "/api/admin/policies";
 const USERS = "/api/admin/users";
 const PARAMS = "/api/params";
+const SETTINGS = "/api/admin/settings";
+const AUDIT = "/api/admin/audit";
+/** A changed setting shows in the audit log; the agent's also in whether the site says the agent is on. */
+const SETTINGS_CHANGED = [SETTINGS, AUDIT, "/api/info"];
+
+const useSettings = () => useApiQuery<Settings>(SETTINGS, { poll: POLL.slow });
+
+/** Saves fields of one section of the settings; null unsets a field. */
+const useSaveSettings = (section: keyof Settings, success: string) =>
+  useAction({
+    run: (changes: Record<string, unknown>) => api<Settings>("PUT", `${SETTINGS}/${section}`, changes),
+    success,
+    invalidates: SETTINGS_CHANGED,
+  });
 
 function Policies() {
   const policies = useApiQuery<Policy[]>(POLICIES, { poll: POLL.slow });
@@ -147,7 +162,7 @@ function Params() {
   const set = useAction({
     run: (change: Partial<SchedulerParams>) => api<SchedulerParams>("PUT", "/api/admin/params", change),
     success: "Parameter saved",
-    invalidates: [PARAMS],
+    invalidates: [PARAMS, AUDIT],
   });
   return (
     <Section title="Scheduler parameters" hint="The policy agent may tune these too. An edit is saved when you leave the field.">
@@ -163,10 +178,215 @@ function Params() {
   );
 }
 
+const DEFAULT_OPENAI_MODEL = "gpt-6.2-sol";
+
+function AgentForm({ agent }: { agent: Settings["agent"] }) {
+  const [form, setForm] = useState({ provider: agent.provider, model: agent.model ?? "", baseURL: agent.baseURL ?? "", maxSteps: String(agent.maxSteps), apiKey: "" });
+  const save = useSaveSettings("agent", "Policy agent settings saved");
+  const removeKey = useSaveSettings("agent", "API key removed: the policy agent starts no more runs");
+  // Not an action with a notification: the answer stays on the page, next to the settings it is about.
+  const test = useMutation({ mutationFn: () => api<{ ok: boolean; error?: string }>("POST", `${SETTINGS}/agent/test`) });
+  const set = (change: Partial<typeof form>) => setForm((current) => ({ ...current, ...change }));
+  const submit = () =>
+    save.mutate(
+      {
+        provider: form.provider,
+        model: form.model.trim() || null,
+        baseURL: form.baseURL.trim() || null,
+        maxSteps: Number(form.maxSteps),
+        // An empty field keeps the stored key.
+        ...(form.apiKey ? { apiKey: form.apiKey } : {}),
+      },
+      // The key has been handed over: it does not stay on the page, and a later save does not send it again.
+      { onSuccess: () => set({ apiKey: "" }) },
+    );
+
+  return (
+    <form onSubmit={(e) => (e.preventDefault(), submit())}>
+      <Stack gap="sm" align="flex-start">
+        <Group gap="xs">
+          <StateChip state={agent.apiKeySet ? "enabled" : "disabled"} />
+          <Text size="sm">{agent.apiKeySet ? `The agent is on. API key: ${agent.apiKeyHint}` : "The agent is off: it has no API key. Requests stay open until it has one."}</Text>
+        </Group>
+        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm" w="100%">
+          <NativeSelect
+            label="Provider"
+            data={[{ value: "openai", label: "OpenAI" }, { value: "anthropic", label: "Anthropic" }]}
+            value={form.provider}
+            onChange={(e) => set({ provider: e.currentTarget.value as Settings["agent"]["provider"] })}
+          />
+          <TextInput
+            label="Model"
+            placeholder={form.provider === "openai" ? DEFAULT_OPENAI_MODEL : "required"}
+            value={form.model}
+            autoCapitalize="none"
+            onChange={(e) => set({ model: e.currentTarget.value })}
+          />
+          <TextInput
+            label="Base URL"
+            description="Only for another server that speaks the provider's API."
+            placeholder="the provider's own"
+            value={form.baseURL}
+            autoCapitalize="none"
+            onChange={(e) => set({ baseURL: e.currentTarget.value })}
+          />
+          <TextInput label="Maximum steps per run" description="Upper bound on model calls in one agent run." type="number" min={1} step={1} value={form.maxSteps} onChange={(e) => set({ maxSteps: e.currentTarget.value })} />
+          <PasswordInput
+            label="API key"
+            description="Write-only: it is stored on the head and never shown again."
+            placeholder={agent.apiKeySet ? "leave empty to keep the current key" : "not set"}
+            value={form.apiKey}
+            autoComplete="off"
+            onChange={(e) => set({ apiKey: e.currentTarget.value })}
+          />
+        </SimpleGrid>
+        <Group gap="xs">
+          <Button type="submit" loading={save.isPending}>Save</Button>
+          <Button variant="default" loading={test.isPending} onClick={() => test.mutate()}>Test connection</Button>
+          {agent.apiKeySet && (
+            <Button
+              variant="default"
+              onClick={() =>
+                confirmDestructive({
+                  title: "Remove the API key?",
+                  message: "The policy agent starts no more runs: requests, intents and policies get no answer until a key is set again. A run in progress finishes.",
+                  confirmLabel: "Remove key",
+                  onConfirm: () => removeKey.mutate({ apiKey: null }),
+                })
+              }
+            >
+              Remove key
+            </Button>
+          )}
+        </Group>
+        <Text size="xs" c="dimmed">Test connection makes one small call to the model with the saved settings.</Text>
+        {test.data && (test.data.ok ? <Notice tone="good" title="The model answered" /> : <Notice tone="bad" title="The test failed">{test.data.error}</Notice>)}
+        {test.error && <Notice tone="bad" title="The test failed">{test.error.message}</Notice>}
+      </Stack>
+    </form>
+  );
+}
+
+function Agent() {
+  const settings = useSettings();
+  return (
+    <Section title="Model" hint="The model behind the policy agent. A change applies from the agent's next run, also setting or removing the API key, which turns the agent on or off; a run in progress finishes with the settings it started with.">
+      <QueryError error={settings.error} updatedAt={settings.dataUpdatedAt} />
+      {/* The form starts over from what the server holds whenever that changes, e.g. after a save. */}
+      {settings.data && <AgentForm key={JSON.stringify(settings.data.agent)} agent={settings.data.agent} />}
+    </Section>
+  );
+}
+
+const MONITOR_LABELS: Record<keyof Settings["monitor"], string> = {
+  pollIntervalSeconds: "Seconds between polls of the workers (one SSH round trip per worker)",
+  unreachableAfterPolls: "Failed polls in a row before a worker counts as unreachable and its tasks are requeued",
+  reprobeMinutes: "Minutes between probes of a machine in the error state",
+  longWaitMinutes: "Minutes a job may wait without starting a task before the policy agent is told",
+};
+
+function Monitor() {
+  const settings = useSettings();
+  const save = useSaveSettings("monitor", "Setting saved");
+  return (
+    <Section title="Monitor" hint="How the head watches the workers. An edit is saved when you leave the field and applies at once.">
+      <QueryError error={settings.error} updatedAt={settings.dataUpdatedAt} />
+      {settings.data &&
+        (Object.keys(MONITOR_LABELS) as (keyof Settings["monitor"])[]).map((key) => (
+          <Group key={key} gap="sm" wrap="nowrap" align="center">
+            <NumberField label={MONITOR_LABELS[key]} value={settings.data.monitor[key]} onCommit={(value) => save.mutate({ [key]: value })} />
+            <Text size="sm">{MONITOR_LABELS[key]}</Text>
+          </Group>
+        ))}
+    </Section>
+  );
+}
+
+function SshForm({ ssh }: { ssh: Settings["ssh"] }) {
+  const [form, setForm] = useState({ user: ssh.user, workDir: ssh.workDir, extraArgs: ssh.extraArgs.join("\n") });
+  const save = useSaveSettings("ssh", "SSH defaults saved");
+  const set = (change: Partial<typeof form>) => setForm({ ...form, ...change });
+  const submit = () =>
+    save.mutate({ user: form.user.trim(), workDir: form.workDir.trim(), extraArgs: form.extraArgs.split("\n").map((a) => a.trim()).filter(Boolean) });
+  return (
+    <form onSubmit={(e) => (e.preventDefault(), submit())}>
+      <Stack gap="sm" align="flex-start">
+        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm" w="100%">
+          <TextInput label="SSH user" description="The service account the join command creates." value={form.user} autoCapitalize="none" onChange={(e) => set({ user: e.currentTarget.value })} />
+          <TextInput label="Work directory" description="Where slaim keeps its files on a worker, relative to the account's home." value={form.workDir} autoCapitalize="none" onChange={(e) => set({ workDir: e.currentTarget.value })} />
+        </SimpleGrid>
+        <Textarea
+          w="100%"
+          label="Extra ssh arguments"
+          description="One argument per line, added to every ssh call to every machine."
+          placeholder={"-o\nStrictHostKeyChecking=accept-new"}
+          autosize
+          minRows={2}
+          className="mono"
+          value={form.extraArgs}
+          autoCapitalize="none"
+          onChange={(e) => set({ extraArgs: e.currentTarget.value })}
+        />
+        <Button type="submit" loading={save.isPending}>Save</Button>
+      </Stack>
+    </form>
+  );
+}
+
+function SshDefaults() {
+  const settings = useSettings();
+  return (
+    <Section
+      title="SSH defaults"
+      hint="The SSH user and work directory are what a newly added machine gets; change an existing machine on the Machines page. Extra arguments apply to connections opened from now on."
+    >
+      <QueryError error={settings.error} updatedAt={settings.dataUpdatedAt} />
+      {settings.data && <SshForm key={JSON.stringify(settings.data.ssh)} ssh={settings.data.ssh} />}
+    </Section>
+  );
+}
+
+function AuditLog() {
+  const entries = useApiQuery<AuditEntry[]>(AUDIT, { poll: POLL.slow });
+  return (
+    <Section title="Audit log" hint="Changes admins made to the scheduler parameters, to the policy agent's model settings, to the monitor and SSH defaults, and to a machine's SSH settings, newest first. Changes of users and policies are not recorded here.">
+      <DataTable
+        rows={entries.data}
+        error={entries.error} updatedAt={entries.dataUpdatedAt}
+        rowKey={(e) => e.id}
+        empty="No changes yet."
+        columns={[
+          { header: "Setting", title: true, cell: (e) => <span className="mono">{e.key}</span> },
+          { header: "Change", cell: (e) => <span className="mono" style={{ overflowWrap: "anywhere" }}>{e.oldValue} → {e.newValue}</span> },
+          { header: "By", cell: (e) => e.user },
+          { header: "When", nowrap: true, cell: (e) => when(e.at) },
+        ]}
+      />
+    </Section>
+  );
+}
+
+const TABS = [
+  { value: "users", label: "Users", content: <Users /> },
+  { value: "scheduler", label: "Scheduler", content: <Params /> },
+  { value: "agent", label: "Policy agent", content: <><Policies /><Agent /></> },
+  { value: "monitor", label: "Monitor", content: <Monitor /> },
+  { value: "ssh", label: "SSH defaults", content: <SshDefaults /> },
+  { value: "audit", label: "Audit log", content: <AuditLog /> },
+];
+
+/** The admin console. Only the open tab is mounted, so only it asks the server. */
 export const Admin = () => (
   <Page title="Admin">
-    <Policies />
-    <Users />
-    <Params />
+    <Tabs defaultValue="users" keepMounted={false}>
+      <Tabs.List mb="md">
+        {TABS.map((t) => <Tabs.Tab key={t.value} value={t.value}>{t.label}</Tabs.Tab>)}
+      </Tabs.List>
+      {TABS.map((t) => (
+        <Tabs.Panel key={t.value} value={t.value}>
+          <Stack gap="lg">{t.content}</Stack>
+        </Tabs.Panel>
+      ))}
+    </Tabs>
   </Page>
 );

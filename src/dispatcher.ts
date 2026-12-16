@@ -2,7 +2,7 @@ import { capacity, runDir, userKey, type Job, type Machine, type Store, type Tas
 import type { Executor, Target } from "./executor/types.ts";
 import { schedule, type MachineState, type Resources, type SchedulerInput } from "./scheduler.ts";
 
-export const targetOf = (m: Machine): Target => ({ host: m.host, port: m.port, user: m.sshUser });
+export const targetOf = (m: Machine): Target => ({ host: m.host, port: m.port, user: m.sshUser, workDir: m.workDir });
 
 const declared = (job: Job): Resources => ({ cores: job.cores, memoryMb: job.memoryMb, gpus: job.gpus, diskMb: job.diskMb });
 
@@ -91,7 +91,7 @@ export class Dispatcher {
     for (const p of schedule(schedulerInput(this.store, Date.now()))) {
       if (!this.store.placeTask(p.taskId, p.machine)) continue;
       const task = this.store.getTask(p.taskId)!;
-      const dir = runDir(task);
+      const dir = runDir(this.store.getJob(task.jobId)!, task);
       const done = this.start(task, machines.get(p.machine)!).finally(() => this.starting.delete(dir));
       this.starting.set(dir, { machine: p.machine, done });
     }
@@ -127,7 +127,7 @@ export class Dispatcher {
 
   private async start(task: Task, machine: Machine): Promise<void> {
     const job = this.store.getJob(task.jobId)!;
-    const dir = runDir(task);
+    const dir = runDir(job, task);
     const current = () => {
       const now = this.store.getTask(task.id);
       return now?.state === "running" && now.attempt === task.attempt;

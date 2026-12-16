@@ -1,4 +1,5 @@
 /** What jsdom lacks and Mantine needs, and a clean slate between tests. */
+import { notifications } from "@mantine/notifications";
 import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, vi } from "vitest";
 
@@ -30,6 +31,9 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  // The notifications are kept outside React: one test's would show, or fill the queue, in the next.
+  notifications.clean();
+  notifications.cleanQueue();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });

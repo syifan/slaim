@@ -1,6 +1,7 @@
 import { generateText, isStepCount, type LanguageModel } from "ai";
 import type { Store } from "../db.ts";
 import type { PolicyEvent } from "./events.ts";
+import { modelError } from "./model.ts";
 import { agentTools, snapshot } from "./tools.ts";
 
 const INSTRUCTIONS = `
@@ -41,8 +42,21 @@ function prompt(store: Store, events: PolicyEvent[]): string {
 /**
  * One run of the policy agent over a batch of events. The run, the agent's
  * summary and every change it makes are recorded in the database.
+ *
+ * A request can be handed over more than once, e.g. again when the agent is
+ * turned on while the request is queued or an earlier run is still at work
+ * on it. It is kept once, and left out if it has been answered by the time
+ * its turn comes; nothing runs if no event is left.
  */
-export async function runAgent(store: Store, model: LanguageModel, events: PolicyEvent[], maxSteps: number): Promise<void> {
+export async function runAgent(store: Store, model: LanguageModel, events: PolicyEvent[], options: { maxSteps: number; apiKey?: string | undefined }): Promise<void> {
+  const requests = new Set<number>();
+  events = events.filter((e) => {
+    if (e.type !== "request_submitted") return true;
+    if (requests.has(e.requestId) || store.getRequest(e.requestId)?.status !== "open") return false;
+    requests.add(e.requestId);
+    return true;
+  });
+  if (events.length === 0) return;
   const runId = store.startAgentRun(events);
   try {
     const result = await generateText({
@@ -50,10 +64,11 @@ export async function runAgent(store: Store, model: LanguageModel, events: Polic
       instructions: INSTRUCTIONS,
       prompt: prompt(store, events),
       tools: agentTools(store, runId),
-      stopWhen: isStepCount(maxSteps),
+      stopWhen: isStepCount(options.maxSteps),
     });
     store.finishAgentRun(runId, { summary: result.text });
   } catch (e) {
-    store.finishAgentRun(runId, { error: (e as Error).message });
+    // The run's error is shown to every user.
+    store.finishAgentRun(runId, { error: modelError(e, options.apiKey) });
   }
 }

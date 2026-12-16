@@ -1,10 +1,12 @@
 import type { Readable } from "node:stream";
 
-/** How to reach a worker over SSH. */
+/** How to reach a worker over SSH, and where slaim keeps its files there. */
 export interface Target {
   host: string;
   port: number | null;
   user: string;
+  /** Relative to the SSH user's home. */
+  workDir: string;
 }
 
 export interface ProbeResult {
@@ -22,7 +24,7 @@ export interface ProbeResult {
 }
 
 export interface TaskSpec {
-  /** Directory of this task attempt, relative to the worker's task root. */
+  /** Directory of this task attempt, relative to the worker's work directory. */
   runDir: string;
   command: string;
   env: Record<string, string>;

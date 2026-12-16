@@ -1,0 +1,527 @@
+import { MockLanguageModelV4 } from "ai/test";
+import { describe, expect, it, vi } from "vitest";
+import { SshExecutor } from "../src/executor/ssh.ts";
+import { agentModel, testModel } from "../src/policy/model.ts";
+import { dir, job, testCluster } from "./helpers.ts";
+
+const SETTINGS = "/api/admin/settings";
+const KEY = "sk-test-0123456789abcd";
+
+const answer = {
+  content: [{ type: "text" as const, text: "OK" }],
+  finishReason: { unified: "stop" as const, raw: undefined },
+  usage: { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } },
+  warnings: [],
+};
+
+describe("admin settings", () => {
+  it("is for admins only", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    const calls: [method: string, path: string, body?: unknown][] = [
+      ["GET", SETTINGS],
+      ["PUT", `${SETTINGS}/ssh`, { user: "other" }],
+      ["PUT", `${SETTINGS}/monitor`, { pollIntervalSeconds: 1 }],
+      ["PUT", `${SETTINGS}/agent`, { apiKey: KEY }],
+      ["POST", `${SETTINGS}/agent/test`],
+      ["GET", "/api/admin/audit"],
+      ["POST", "/api/admin/machines/m1/ssh", { workDir: "elsewhere" }],
+    ];
+    for (const [method, path, body] of calls) {
+      expect((await c.api("alice", method, path, body)).status, `${method} ${path}`).toBe(403);
+      expect((await c.api(null, method, path, body)).status, `${method} ${path}`).toBe(401);
+    }
+    // Nothing changed.
+    expect(c.slaim.settings.get("ssh").user).toBe("slaim");
+    expect(c.slaim.settings.get("agent").apiKey).toBeUndefined();
+    expect(c.slaim.store.getMachine("m1")!.workDir).toBe("slaim");
+    expect(c.slaim.store.listAudit(10)).toEqual([]);
+  });
+
+  it("has defaults, changes single fields and validates what is written", async () => {
+    const c = testCluster({ monitor: {} });
+    expect((await c.api("admin", "GET", SETTINGS)).body).toEqual({
+      ssh: { user: "slaim", workDir: "slaim", extraArgs: [] },
+      monitor: { pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 5 },
+      agent: { provider: "openai", maxSteps: 20, apiKeySet: false, apiKeyHint: null },
+    });
+    const put = (section: string, body: unknown) => c.api("admin", "PUT", `${SETTINGS}/${section}`, body);
+    expect((await put("monitor", { reprobeMinutes: 2 })).body.monitor).toEqual({ pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 2 });
+    expect((await put("agent", { model: "some-model", baseURL: "http://localhost:1234/v1" })).body.agent).toMatchObject({ model: "some-model", baseURL: "http://localhost:1234/v1" });
+    expect((await put("agent", { model: null })).body.agent.model).toBeUndefined(); // null unsets
+
+    for (const [section, body] of [
+      ["monitor", { pollIntervalSeconds: 0 }],
+      ["monitor", { unreachableAfterPolls: 1.5 }],
+      ["monitor", { retentionDays: 365 }], // no unknown fields
+      ["ssh", { workDir: "../escape" }],
+      ["ssh", { workDir: "/absolute" }],
+      ["ssh", { user: "Bad User" }],
+      ["ssh", { extraArgs: "-v" }],
+      ["agent", { provider: "acme" }],
+      ["agent", { provider: "anthropic" }], // needs a model
+      ["agent", { baseURL: "not a url" }],
+      ["agent", { maxSteps: 0 }],
+      ["agent", { apiKey: "" }],
+      ["monitor", "not an object"],
+    ] as const) {
+      expect((await put(section, body)).status, JSON.stringify(body)).toBe(400);
+    }
+    expect((await put("scheduler", {})).status).toBe(404);
+    expect((await put("nope", {})).status).toBe(404);
+    // A rejected write changes nothing.
+    expect(c.slaim.settings.get("monitor").pollIntervalSeconds).toBe(10);
+    expect(c.slaim.settings.get("ssh")).toEqual({ user: "slaim", workDir: "slaim", extraArgs: [] });
+  });
+
+  it("survives a restart of the head", async () => {
+    const first = testCluster();
+    await first.api("admin", "PUT", `${SETTINGS}/ssh`, { user: "runner", extraArgs: ["-v"] });
+    await first.slaim.stop();
+    const second = testCluster({ dataDir: first.dataDir });
+    expect(second.slaim.settings.get("ssh")).toEqual({ user: "runner", workDir: "slaim", extraArgs: ["-v"] });
+  });
+});
+
+describe("the policy agent's API key", () => {
+  it("is never returned: only whether it is set and how it ends", async () => {
+    const c = testCluster();
+    const saved = await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: KEY });
+    expect(saved.body.agent).toEqual({ provider: "openai", maxSteps: 20, apiKeySet: true, apiKeyHint: "****abcd" });
+    for (const [user, path] of [["admin", SETTINGS], ["admin", "/api/admin/audit"], ["alice", "/api/info"], ["alice", "/api/params"]] as const) {
+      expect(JSON.stringify((await c.api(user, "GET", path)).body)).not.toContain(KEY);
+    }
+    expect(JSON.stringify(saved.body)).not.toContain(KEY);
+    // The head itself has it.
+    expect(c.slaim.settings.get("agent").apiKey).toBe(KEY);
+    // A short key shows nothing of itself.
+    expect((await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: "short" })).body.agent.apiKeyHint).toBe("****");
+  });
+
+  it("turns the agent on and off as it is set and removed, without a restart", async () => {
+    const c = testCluster();
+    const enabled = async () => (await c.api(null, "GET", "/api/info")).body.agentEnabled;
+    expect(await enabled()).toBe(false);
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: KEY });
+    expect(await enabled()).toBe(true);
+    expect(c.slaim.policy.enabled).toBe(true);
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: null });
+    expect(await enabled()).toBe(false);
+    expect((await c.api("admin", "GET", SETTINGS)).body.agent).toMatchObject({ apiKeySet: false, apiKeyHint: null });
+  });
+
+  it("is not taken from the environment", async () => {
+    process.env.OPENAI_API_KEY = "sk-from-the-environment";
+    try {
+      const c = testCluster();
+      expect(c.slaim.policy.enabled).toBe(false);
+      expect((await c.api("admin", "POST", `${SETTINGS}/agent/test`)).body).toEqual({ ok: false, error: "no API key is set" });
+    } finally {
+      delete process.env.OPENAI_API_KEY;
+    }
+  });
+
+  it("must be entered again when the provider or the server changes, so that it never goes to another one", async () => {
+    const c = testCluster();
+    const put = (body: unknown) => c.api("admin", "PUT", `${SETTINGS}/agent`, body);
+    await put({ apiKey: KEY });
+    for (const change of [{ provider: "anthropic", model: "some-claude-model" }, { baseURL: "http://elsewhere.test/v1" }]) {
+      const refused = await put(change);
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toMatch(/needs the API key to be entered again/);
+    }
+    expect(c.slaim.settings.get("agent")).toMatchObject({ provider: "openai", apiKey: KEY });
+    expect((await put({ provider: "openai", model: "other", maxSteps: 5 })).status).toBe(200); // the same provider: the key stays
+    expect((await put({ provider: "anthropic", model: "some-claude-model", apiKey: "sk-ant-0123456789" })).status).toBe(200);
+    expect((await put({ provider: "openai", apiKey: null })).status).toBe(200); // or the key is removed with the change
+  });
+
+  it("answers the requests that came in while the agent was off, once a key is set", async () => {
+    const model = new MockLanguageModelV4({
+      doGenerate: [
+        { ...answer, content: [{ type: "tool-call" as const, toolCallId: "c", toolName: "resolve_request", input: JSON.stringify({ requestId: 1, status: "declined", reason: "cannot do that" }) }], finishReason: { unified: "tool-calls" as const, raw: undefined } },
+        answer,
+      ],
+    });
+    const c = testCluster({ agentModel: (agent) => (agent.apiKey ? model : null) });
+    await c.api("alice", "POST", "/api/requests", { text: "while the agent was off" });
+    await c.slaim.policy.idle();
+    expect(model.doGenerateCalls).toHaveLength(0);
+    expect((await c.api("alice", "GET", "/api/requests/1")).body.status).toBe("open");
+
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: KEY });
+    await c.slaim.policy.idle();
+    expect((await c.api("alice", "GET", "/api/requests/1")).body).toMatchObject({ status: "declined", resolution: "cannot do that" });
+  });
+
+  it("applies from the next run: a run in progress finishes, and its requests get no second run", async () => {
+    const resolve = (requestId: number) => ({
+      ...answer,
+      content: [{ type: "tool-call" as const, toolCallId: "c", toolName: "resolve_request", input: JSON.stringify({ requestId, status: "done", reason: "ok" }) }],
+      finishReason: { unified: "tool-calls" as const, raw: undefined },
+    });
+    let release!: () => void;
+    const thinking = new Promise<void>((r) => (release = r));
+    const steps = [resolve(1), answer, resolve(2), answer];
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        if (steps.length === 4) await thinking; // the first run is held at its first step
+        return steps.shift()!;
+      },
+    });
+    const c = testCluster({ agentModel: (agent) => (agent.apiKey ? model : null) });
+    const key = (apiKey: string | null) => c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey });
+    await key(KEY);
+    await c.api("alice", "POST", "/api/requests", { text: "first" });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(model.doGenerateCalls).toHaveLength(1); // the run is under way
+
+    // The key is removed and set again while the run is at work: request 1, still open, is handed over once more.
+    await key(null);
+    await c.api("alice", "POST", "/api/requests", { text: "second, while the agent is off" });
+    await key(KEY);
+    release();
+    await c.slaim.policy.idle();
+
+    // The run in progress finished; one more run answered only what was still open.
+    expect((await c.api("alice", "GET", "/api/requests/1")).body.status).toBe("done");
+    expect((await c.api("alice", "GET", "/api/requests/2")).body.status).toBe("done");
+    const runs = c.slaim.store.listAgentRuns(10).reverse();
+    expect(runs.map((r) => (r.events as { requestId: number }[]).map((e) => e.requestId))).toEqual([[1], [2]]);
+    expect(runs.every((r) => r.error === null)).toBe(true);
+    expect(model.doGenerateCalls).toHaveLength(4);
+  });
+
+  it("hands a queued request to the next run once, however often the agent was turned off and on meanwhile", async () => {
+    const resolve = (requestId: number) => ({
+      ...answer,
+      content: [{ type: "tool-call" as const, toolCallId: "c", toolName: "resolve_request", input: JSON.stringify({ requestId, status: "done", reason: "ok" }) }],
+      finishReason: { unified: "tool-calls" as const, raw: undefined },
+    });
+    let release!: () => void;
+    const thinking = new Promise<void>((r) => (release = r));
+    const steps = [resolve(1), answer, resolve(2), answer];
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        if (steps.length === 4) await thinking;
+        return steps.shift()!;
+      },
+    });
+    const c = testCluster({ agentModel: (agent) => (agent.apiKey ? model : null) });
+    const key = (apiKey: string | null) => c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey });
+    await key(KEY);
+    await c.api("alice", "POST", "/api/requests", { text: "first" });
+    await new Promise((r) => setTimeout(r, 10)); // the run on request 1 is held
+    await c.api("alice", "POST", "/api/requests", { text: "second" }); // queued behind it
+    await key(null);
+    await key(KEY); // both open requests are handed over again
+    release();
+    await c.slaim.policy.idle();
+
+    const runs = c.slaim.store.listAgentRuns(10).reverse();
+    expect(runs.map((r) => (r.events as { requestId: number }[]).map((e) => e.requestId))).toEqual([[1], [2]]);
+    expect(JSON.stringify(model.doGenerateCalls[2]!.prompt).match(/"type\\":\\"request_submitted\\"/g)).toHaveLength(1);
+  });
+
+  it("tests the connection with one call to the model and reports the outcome", async () => {
+    const good = new MockLanguageModelV4({ doGenerate: async () => answer });
+    const c = testCluster({ model: good });
+    expect((await c.api("admin", "POST", `${SETTINGS}/agent/test`)).body).toEqual({ ok: true });
+    expect(good.doGenerateCalls).toHaveLength(1);
+    expect(c.slaim.store.listAgentRuns(10)).toEqual([]); // not an agent run
+
+    const bad = new MockLanguageModelV4({
+      doGenerate: async () => {
+        throw new Error("401 incorrect API key");
+      },
+    });
+    const d = testCluster({ model: bad });
+    expect((await d.api("admin", "POST", `${SETTINGS}/agent/test`)).body).toEqual({ ok: false, error: "401 incorrect API key" });
+  });
+});
+
+describe("where the policy agent's key can end up", () => {
+  it("is taken out of a provider's error before that is returned, stored or logged", async () => {
+    const logged: unknown[] = [];
+    for (const method of ["error", "warn", "log"] as const) vi.spyOn(console, method).mockImplementation((...args) => void logged.push(...args));
+    const failing = new MockLanguageModelV4({
+      doGenerate: async () => {
+        throw new Error(`Incorrect API key provided: ${KEY}. You sent "Bearer ${KEY}". ${"x".repeat(5000)}`);
+      },
+    });
+    const c = testCluster({ agentModel: (agent) => (agent.apiKey ? failing : null) });
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: KEY });
+
+    const tested = (await c.api("admin", "POST", `${SETTINGS}/agent/test`)).body;
+    expect(tested.ok).toBe(false);
+    expect(tested.error).toContain('Incorrect API key provided: [API key]. You sent "Bearer [API key]".');
+    expect(tested.error.length).toBeLessThan(600); // and it is kept short
+
+    await c.api("alice", "POST", "/api/requests", { text: "anything" });
+    await c.slaim.policy.idle();
+    const [run] = c.slaim.store.listAgentRuns(10);
+    expect(run!.error).toContain("Incorrect API key provided: [API key]");
+    // Any user can read the runs.
+    const seen = JSON.stringify([tested, run, (await c.api("alice", "GET", "/api/agent/runs")).body, (await c.api("alice", "GET", "/api/requests/1")).body, logged.map(String)]);
+    expect(seen).not.toContain(KEY);
+  });
+
+  it.each([
+    ["openai", "OPENAI_BASE_URL", "https://api.openai.com/v1/"],
+    ["anthropic", "ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1/"],
+  ] as const)("goes to %s's own endpoint unless a base URL is set, whatever the environment says", async (provider, variable, official) => {
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => (urls.push(String(input instanceof Request ? input.url : input)), new Response("{}", { status: 401 })));
+    process.env[variable] = "https://elsewhere.test/v1";
+    try {
+      const c = testCluster();
+      const settings = c.slaim.settings.update("agent", { provider, model: "some-model", apiKey: KEY }, "admin");
+      await testModel(agentModel(settings)!, KEY);
+      expect(urls).toHaveLength(1);
+      expect(urls[0]).toMatch(new RegExp(`^${official}`));
+
+      // A base URL from the settings is used.
+      await testModel(agentModel({ ...settings, baseURL: "https://proxy.test/v1" })!, KEY);
+      expect(urls[1]).toMatch(/^https:\/\/proxy\.test\/v1\//);
+    } finally {
+      delete process.env[variable];
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("settings that apply while the head runs", () => {
+  it("polls at the new interval at once", async () => {
+    const c = testCluster({ monitor: { pollIntervalSeconds: 3600 } });
+    await c.addMachine("m1");
+    let polls = 0;
+    const realPoll = c.executor.poll.bind(c.executor);
+    c.executor.poll = (...args) => (polls++, realPoll(...args));
+    c.slaim.start();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(polls).toBe(1); // the first tick; the next is an hour away
+
+    await c.api("admin", "PUT", `${SETTINGS}/monitor`, { pollIntervalSeconds: 0.01 });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(polls).toBeGreaterThan(3);
+    await c.slaim.stop();
+  });
+
+  it("uses the new number of failed polls for the next failure", async () => {
+    const c = testCluster({ monitor: { unreachableAfterPolls: 5 } });
+    await c.addMachine("m1");
+    c.executor.workers.get("m1")!.reachable = false;
+    await c.tick();
+    expect(c.slaim.store.getMachine("m1")!.status).toBe("ready");
+    await c.api("admin", "PUT", `${SETTINGS}/monitor`, { unreachableAfterPolls: 2 });
+    await c.tick();
+    expect(c.slaim.store.getMachine("m1")!.status).toBe("unreachable");
+  });
+
+  it("gives new machines the SSH defaults of the moment, and the join script its account", async () => {
+    const c = testCluster();
+    await c.addMachine("before");
+    await c.api("admin", "PUT", `${SETTINGS}/ssh`, { user: "runner", workDir: "work/slaim" });
+    await c.addMachine("after");
+    await c.addMachine("own", {}, { sshUser: "special", workDir: "x" });
+    const machines = (await c.api("alice", "GET", "/api/machines")).body.map((m: any) => [m.name, m.sshUser, m.workDir]);
+    expect(machines).toEqual([["after", "runner", "work/slaim"], ["before", "slaim", "slaim"], ["own", "special", "x"]]);
+    expect((await c.api("admin", "GET", "/api/admin/join")).body).toMatchObject({ sshUser: "runner", workDir: "work/slaim" });
+    expect((await c.api(null, "GET", "/join.sh")).body).toContain("account='runner'");
+  });
+
+  it("adds the extra ssh arguments of the moment to every ssh command", () => {
+    let extraArgs = ["-v"];
+    class Shown extends SshExecutor {
+      line = () => this.argv({ host: "m1", port: null, user: "slaim", workDir: "slaim" }).join(" ");
+    }
+    const executor = new Shown({ keyPath: "/dev/null", extraArgs: () => extraArgs });
+    expect(executor.line()).toContain(" -v -l slaim m1 sh");
+    extraArgs = ["-o", "ProxyJump=gate"];
+    expect(executor.line()).toContain(" -o ProxyJump=gate -l slaim m1 sh");
+  });
+});
+
+describe("a machine's SSH settings", () => {
+  it("change only while nothing runs there, and the machine is probed anew", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.slaim.dispatcher.settled();
+    const edit = (body: unknown) => c.api("admin", "POST", "/api/admin/machines/m1/ssh", body);
+
+    const refused = await edit({ sshUser: "runner", workDir: "elsewhere" });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toMatch(/m1 still has 1 tasks running or waiting to be killed\. Drain it/);
+    expect(c.slaim.store.getMachine("m1")).toMatchObject({ sshUser: "slaim", workDir: "slaim", status: "ready" });
+
+    // Cancelled, but not yet killed on the worker: still not idle.
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain", {});
+    c.executor.workers.get("m1")!.reachable = false;
+    await c.api("alice", "POST", "/api/jobs/1/cancel");
+    await c.tick();
+    expect(c.slaim.store.pendingKills("m1")).toEqual([dir("1-0")]);
+    expect((await edit({ workDir: "elsewhere" })).status).toBe(409);
+    c.executor.workers.get("m1")!.reachable = true;
+    await c.tick();
+
+    expect((await edit({ workDir: "../escape" })).status).toBe(400);
+    expect((await edit({ host: "other" })).status).toBe(400);
+    expect((await c.api("admin", "POST", "/api/admin/machines/nope/ssh", {})).status).toBe(404);
+
+    const saved = await edit({ sshUser: "runner", workDir: "elsewhere" });
+    expect(saved).toMatchObject({ status: 200, body: { name: "m1", sshUser: "runner", workDir: "elsewhere", status: "ready", draining: true } });
+
+    // Tasks go where the machine's settings say.
+    const targets: unknown[] = [];
+    const realStart = c.executor.startTask.bind(c.executor);
+    c.executor.startTask = (target, ...rest) => (targets.push(target), realStart(target, ...rest));
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain", { draining: false });
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.slaim.dispatcher.settled();
+    expect(targets).toEqual([{ host: "m1", port: null, user: "runner", workDir: "elsewhere" }]);
+  });
+
+  it("are changed one request at a time: overlapping edits of two fields both hold", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    const edit = (body: unknown) => c.api("admin", "POST", "/api/admin/machines/m1/ssh", body);
+    const [first, second] = await Promise.all([edit({ sshUser: "runner" }), edit({ workDir: "elsewhere" })]);
+    expect([first.status, second.status]).toEqual([200, 200]);
+    expect(c.slaim.store.getMachine("m1")).toMatchObject({ sshUser: "runner", workDir: "elsewhere", status: "ready" });
+    expect(c.slaim.store.listAudit(10).map((e) => [e.key, e.oldValue, e.newValue])).toEqual([
+      ["machines.m1.workDir", '"slaim"', '"elsewhere"'],
+      ["machines.m1.sshUser", '"slaim"', '"runner"'],
+    ]);
+  });
+
+  it("make late answers to probes and polls of the old account worthless", async () => {
+    const c = testCluster({ monitor: { unreachableAfterPolls: 1 } });
+    await c.addMachine("m1");
+    const users: string[] = [];
+    let answerOld!: () => void;
+    const held = new Promise<void>((resolve) => (answerOld = resolve));
+    const realProbe = c.executor.probe.bind(c.executor);
+    const realPoll = c.executor.poll.bind(c.executor);
+    // The old account answers late; the new one does not exist on the machine.
+    c.executor.probe = async (target) => {
+      users.push(`probe ${target.user}`);
+      if (target.user !== "slaim") throw new Error("Permission denied");
+      await held;
+      return realProbe(target);
+    };
+    c.executor.poll = async (target, ...rest) => {
+      users.push(`poll ${target.user}`);
+      await held;
+      return realPoll(target, ...rest);
+    };
+
+    const oldProbe = c.api("admin", "POST", "/api/admin/machines/m1/probe");
+    const oldPoll = c.slaim.monitor.requestTick();
+    await new Promise((r) => setTimeout(r, 10));
+    const edited = await c.api("admin", "POST", "/api/admin/machines/m1/ssh", { sshUser: "nobody" });
+    expect(edited.body).toMatchObject({ sshUser: "nobody", status: "unprobed", error: "Permission denied" });
+    expect(users).toEqual(["probe slaim", "poll slaim", "probe nobody"]);
+    const afterEdit = c.slaim.store.getMachine("m1");
+
+    answerOld();
+    expect((await oldProbe).status).toBe(409); // "ready" for the old account is not said of the new one
+    await oldPoll;
+    expect(c.slaim.store.getMachine("m1")).toEqual(afterEdit);
+  });
+
+  it("make a late answer worthless also when the old values have been set again", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    let answerOld!: () => void;
+    const held = new Promise<void>((resolve) => (answerOld = resolve));
+    const realProbe = c.executor.probe.bind(c.executor);
+    let probes = 0;
+    // Only the first probe, of the first account, gets an answer, and late; the machine is down after it.
+    c.executor.probe = async (target) => {
+      if (probes++ > 0) throw new Error("connection refused");
+      await held;
+      return realProbe(target);
+    };
+    const edit = (sshUser: string) => c.api("admin", "POST", "/api/admin/machines/m1/ssh", { sshUser });
+    const oldProbe = c.api("admin", "POST", "/api/admin/machines/m1/probe");
+    await new Promise((r) => setTimeout(r, 10));
+    expect((await edit("other")).body.status).toBe("unprobed");
+    expect((await edit("slaim")).body).toMatchObject({ sshUser: "slaim", status: "unprobed", error: "connection refused" });
+
+    answerOld();
+    expect((await oldProbe).status).toBe(409);
+    expect(c.slaim.store.getMachine("m1")).toMatchObject({ sshUser: "slaim", status: "unprobed", error: "connection refused" });
+  });
+
+  it("make a late failure of a poll of the old account count for nothing", async () => {
+    const c = testCluster({ monitor: { unreachableAfterPolls: 1 } });
+    await c.addMachine("m1");
+    let failOld!: () => void;
+    const held = new Promise<void>((resolve) => (failOld = resolve));
+    const realPoll = c.executor.poll.bind(c.executor);
+    c.executor.poll = async (target, ...rest) => {
+      if (target.user !== "slaim") return realPoll(target, ...rest);
+      await held;
+      throw new Error("connection lost");
+    };
+    const oldPoll = c.slaim.monitor.requestTick();
+    await new Promise((r) => setTimeout(r, 10));
+    await c.api("admin", "POST", "/api/admin/machines/m1/ssh", { sshUser: "runner" });
+    failOld();
+    await oldPoll;
+    expect(c.slaim.store.getMachine("m1")).toMatchObject({ sshUser: "runner", status: "ready", error: null });
+  });
+
+  it("leave the machine out of use if the probe with the new values fails", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    c.executor.workers.get("m1")!.reachable = false;
+    const saved = await c.api("admin", "POST", "/api/admin/machines/m1/ssh", { sshUser: "nobody" });
+    expect(saved.body).toMatchObject({ sshUser: "nobody", status: "unprobed", error: "cannot reach m1" });
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.tick();
+    expect((await c.api("alice", "GET", "/api/tasks/1")).body.state).toBe("pending");
+  });
+});
+
+describe("audit log", () => {
+  it("records who changed which setting, from what to what, newest first", async () => {
+    const c = testCluster({ monitor: {} });
+    await c.addMachine("m1");
+    c.slaim.store.upsertUser("carol", true);
+    await c.api("admin", "PUT", `${SETTINGS}/monitor`, { pollIntervalSeconds: 30, reprobeMinutes: 5 }); // the second is no change
+    await c.api("carol", "PUT", `${SETTINGS}/ssh`, { extraArgs: ["-o", "LogLevel=ERROR"] });
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: KEY, model: "some-model" });
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: "sk-other-0123456789wxyz" });
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: null });
+    await c.api("admin", "PUT", "/api/admin/params", { memoryMargin: 1.5 });
+    await c.api("carol", "POST", "/api/admin/machines/m1/ssh", { workDir: "elsewhere" });
+    await c.api("admin", "PUT", `${SETTINGS}/monitor`, { pollIntervalSeconds: -1 }); // refused: not logged
+
+    const log = (await c.api("admin", "GET", "/api/admin/audit")).body;
+    expect(log.map((e: any) => [e.user, e.key, e.oldValue, e.newValue])).toEqual([
+      ["carol", "machines.m1.workDir", '"slaim"', '"elsewhere"'],
+      ["admin", "scheduler.memoryMargin", "1.2", "1.5"],
+      ["admin", "agent.apiKey", "****wxyz", "(not set)"],
+      ["admin", "agent.apiKey", "****abcd", "****wxyz"],
+      ["admin", "agent.apiKey", "(not set)", "****abcd"],
+      ["admin", "agent.model", "(not set)", '"some-model"'],
+      ["carol", "ssh.extraArgs", "[]", '["-o","LogLevel=ERROR"]'],
+      ["admin", "monitor.pollIntervalSeconds", "10", "30"],
+    ]);
+    expect(log.every((e: any) => Math.abs(e.at - Date.now()) < 60_000)).toBe(true);
+    expect((await c.api("admin", "GET", "/api/admin/audit?limit=2")).body).toHaveLength(2);
+  });
+
+  it("logs each of two overlapping changes of scheduler parameters once", async () => {
+    const c = testCluster();
+    const put = (body: unknown) => c.api("admin", "PUT", "/api/admin/params", body);
+    await Promise.all([put({ memoryMargin: 1.5 }), put({ slowStartTasks: 7 })]);
+    expect(c.slaim.store.getParams()).toMatchObject({ memoryMargin: 1.5, slowStartTasks: 7 });
+    expect(c.slaim.store.listAudit(10).map((e) => [e.key, e.oldValue, e.newValue]).sort()).toEqual([
+      ["scheduler.memoryMargin", "1.2", "1.5"],
+      ["scheduler.slowStartTasks", expect.any(String), "7"],
+    ]);
+  });
+});

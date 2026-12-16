@@ -1,7 +1,7 @@
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { job, testCluster } from "./helpers.ts";
+import { dir, job, testCluster } from "./helpers.ts";
 
 describe("job submission", () => {
   it("accepts a job as JSON with explicit tasks", async () => {
@@ -59,7 +59,7 @@ describe("job submission", () => {
     await c.api("alice", "POST", "/api/jobs", job(1));
     await c.api("bob", "POST", "/api/jobs", job(3));
     await c.slaim.dispatcher.settled();
-    c.executor.finish("1-0", 0);
+    c.executor.finish(dir("1-0"), 0);
     await c.tick();
     const ids = async (query: string) => (await c.api("alice", "GET", `/api/jobs${query}`)).body.map((j: any) => j.id);
     expect(await ids("")).toEqual([2, 1]);
@@ -91,6 +91,9 @@ describe("files", () => {
       { path: "bin/sim-linux-x86_64", size: 7 },
       { path: "config.json", size: 2 },
     ]);
+    // On the head: one directory per user, in it one per job.
+    expect(readFileSync(join(c.dataDir, `users/alice/jobs/${j.id}/inputs/bin/sim-linux-x86_64`), "utf8")).toBe("BINARY\n");
+    expect((await c.api("alice", "GET", "/api/jobs/99/inputs")).status).toBe(404);
     expect((await c.api("bob", "PUT", `/api/jobs/${j.id}/inputs/x`, "no")).status).toBe(403);
     expect((await c.api("alice", "PUT", `/api/jobs/${j.id}/inputs/a/%2e%2e/%2e%2e/escape`, "no")).status).toBe(404); // dot segments never reach the route
     expect((await c.api("alice", "PUT", `/api/jobs/${j.id}/inputs/a/..%2f..%2fescape`, "no")).status).toBe(400);
@@ -98,7 +101,7 @@ describe("files", () => {
     // A task pulls with the job token from its environment.
     await c.api("alice", "POST", `/api/jobs/${j.id}/start`);
     await c.slaim.dispatcher.settled();
-    const jobToken = c.executor.task("1-0")!.spec.env.SLAIM_JOB_TOKEN!;
+    const jobToken = c.executor.task(dir("1-0"))!.spec.env.SLAIM_JOB_TOKEN!;
     const pull = (path: string, token: string | null, jobId = j.id) =>
       c.api(null, "GET", `/api/jobs/${jobId}/inputs/${path}`, undefined, token ? { authorization: `Bearer ${token}` } : {});
     expect(await pull("bin/sim-linux-x86_64", jobToken)).toEqual({ status: 200, body: "BINARY\n" });
@@ -137,7 +140,7 @@ describe("files", () => {
     expect(res.status).toBe(400);
     expect((await c.api("alice", "GET", `/api/jobs/${j.id}/inputs`)).body).toEqual([{ path: "data.part", size: 11 }]);
     expect((await c.api("alice", "GET", `/api/jobs/${j.id}/inputs/big.bin`)).status).toBe(404);
-    expect(readdirSync(join(c.config.dataDir, "uploads"))).toEqual([]); // no staged file left
+    expect(readdirSync(join(c.dataDir, "staging"))).toEqual([]); // no staged file left
     // An upload that replaces a file is complete or not there at all.
     await c.api("alice", "PUT", `/api/jobs/${j.id}/inputs/data.part`, "replaced");
     expect((await c.api("alice", "GET", `/api/jobs/${j.id}/inputs/data.part`)).body).toBe("replaced");
@@ -148,7 +151,7 @@ describe("files", () => {
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/jobs", job(1));
     await c.slaim.dispatcher.settled();
-    c.executor.finish("1-0", 0, 10, { stdout: "hello\n", "out/result.csv": "a,b\n1,2\n" });
+    c.executor.finish(dir("1-0"), 0, 10, { stdout: "hello\n", "out/result.csv": "a,b\n1,2\n" });
     await c.tick();
 
     expect((await c.api("alice", "GET", "/api/tasks/1/files")).body).toEqual([
@@ -158,7 +161,7 @@ describe("files", () => {
     expect(await c.api("alice", "GET", "/api/tasks/1/files/out/result.csv")).toEqual({ status: 200, body: "a,b\n1,2\n" });
     expect((await c.api("alice", "GET", "/api/tasks/1/files/nope")).status).toBe(404);
     expect((await c.api("alice", "GET", "/api/tasks/1/files/../../etc/passwd")).status).not.toBe(200);
-    expect((await c.api("alice", "GET", "/api/tasks/1/archive")).body).toBe("archive of 1-0 on m1");
+    expect((await c.api("alice", "GET", "/api/tasks/1/archive")).body).toBe(`archive of ${dir("1-0")} on m1`);
 
     c.executor.workers.get("m1")!.reachable = false;
     expect((await c.api("alice", "GET", "/api/tasks/1/files/stdout")).status).toBe(502);
@@ -179,6 +182,7 @@ describe("admin and public pages", () => {
     expect((await c.api("admin", "GET", "/api/admin/join")).body).toEqual({
       publicKey: "ssh-ed25519 AAAATEST slaim-head",
       sshUser: "slaim",
+      workDir: "slaim",
       command: "curl -fsSL http://head.test/join.sh | sudo sh",
     });
     const script = (await c.api(null, "GET", "/join.sh")).body;

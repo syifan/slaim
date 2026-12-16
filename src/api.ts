@@ -7,26 +7,33 @@ import { pipeline } from "node:stream/promises";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono, type Context } from "hono";
 import { HTTPException } from "hono/http-exception";
+import type { LanguageModel } from "ai";
 import { z } from "zod";
 import { newSecret, type Auth } from "./auth.ts";
-import type { Config } from "./config.ts";
-import { capacity, runDir, userKey, type Machine, type Store, type Task, type User } from "./db.ts";
+import { GITHUB_LOGIN, type Config } from "./config.ts";
+import { capacity, jobDir, runDir, userKey, type Job, type Machine, type Store, type Task, type User } from "./db.ts";
 import { schedulerInput, targetOf, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
 import { joinScript } from "./join.ts";
 import type { Monitor } from "./monitor.ts";
-import type { PolicyEngine } from "./policy/engine.ts";
+import { emitOpenRequests, type PolicyEngine } from "./policy/engine.ts";
+import { testModel } from "./policy/model.ts";
 import { fingerprint, observedPeaks, runningUsage, scheduledMemoryMb } from "./scheduler.ts";
+import { agentView, auditChanges, isSection, sshUserSchema, workDirSchema, type AgentSettings, type Settings } from "./settings.ts";
 
 export interface ApiContext {
   config: Config;
+  dataDir: string;
   store: Store;
+  settings: Settings;
   auth: Auth;
   executor: Executor;
   dispatcher: Dispatcher;
   monitor: Monitor;
   policy: PolicyEngine;
+  /** The policy agent's model for these settings, or null without an API key. */
+  agentModel: (settings: AgentSettings) => LanguageModel | null;
   headPublicKey: string;
   /** Directory of the built website; nothing is served if absent. */
   webDir?: string;
@@ -66,7 +73,8 @@ const machineSchema = z.strictObject({
   name: z.string().regex(/^[\w.-]+$/),
   host: z.string().regex(/^[\w.:-]+$/).optional(),
   port: z.number().int().positive().optional(),
-  sshUser: z.string().regex(/^[a-z_][a-z0-9_-]*$/).optional(),
+  sshUser: sshUserSchema.optional(),
+  workDir: workDirSchema.optional(),
   labels: z.array(z.string().regex(/^[\w.-]+$/)).default([]),
   preference: z.number().int().min(-100).max(100).default(0),
   capCores: z.number().positive().optional(),
@@ -130,14 +138,15 @@ const download = (stream: Readable, type = "application/octet-stream") =>
   new Response(Readable.toWeb(stream) as ReadableStream, { headers: { "content-type": type } });
 
 export function createApi(ctx: ApiContext): Hono<Env> {
-  const { config, store, auth, executor, dispatcher, monitor, policy } = ctx;
+  const { config, store, settings, auth, executor, dispatcher, monitor, policy } = ctx;
   const app = new Hono<Env>();
-  const inputDir = (jobId: number) => join(config.dataDir, "inputs", String(jobId));
-  const stagingDir = join(config.dataDir, "uploads");
+  const inputDir = (job: Job) => join(ctx.dataDir, jobDir(job), "inputs");
+  const stagingDir = join(ctx.dataDir, "staging");
   const joinCommand = `curl -fsSL ${config.publicUrl}/join.sh | sudo sh`;
 
   app.onError((e, c) => {
     if (e instanceof HTTPException) return c.json({ error: e.message }, e.status);
+    if (e instanceof z.ZodError) return c.json({ error: z.prettifyError(e) }, 400);
     console.error(e);
     return c.json({ error: (e as Error).message }, 500);
   });
@@ -145,10 +154,8 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   // ---- public
 
   app.get("/llms.txt", (c) => c.text(instructions(config.publicUrl)));
-  app.get("/join.sh", (c) => c.text(joinScript(config.ssh.user, ctx.headPublicKey)));
-  app.get("/api/info", (c) =>
-    c.json({ devMode: config.auth.devMode, agentEnabled: policy.enabled, retentionDays: config.retentionDays }),
-  );
+  app.get("/join.sh", (c) => c.text(joinScript(settings.get("ssh").user, ctx.headPublicKey)));
+  app.get("/api/info", (c) => c.json({ devMode: config.auth.devMode, agentEnabled: policy.enabled }));
 
   app.post("/api/auth/dev-login", async (c) => {
     const { login } = parse(z.object({ login: z.string() }), await json(c));
@@ -169,7 +176,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       throw new HTTPException(401, { message: "a job token or user token is required" });
     }
     if (!job) throw new HTTPException(404, { message: "no such job" });
-    const file = join(inputDir(job.id), relativePath(c, "/inputs/"));
+    const file = join(inputDir(job), relativePath(c, "/inputs/"));
     if (!(await stat(file).catch(() => null))?.isFile()) throw new HTTPException(404, { message: "no such input file" });
     return download(createReadStream(file));
   });
@@ -264,7 +271,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
 
   app.put("/api/jobs/:id/inputs/*", async (c) => {
     const job = ownJob(c);
-    const file = join(inputDir(job.id), relativePath(c, "/inputs/"));
+    const file = join(inputDir(job), relativePath(c, "/inputs/"));
     // Staged outside the inputs, so that a half-received file is never
     // listed or served, and moved into place when complete.
     const staged = join(stagingDir, randomBytes(8).toString("hex"));
@@ -281,7 +288,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     return c.json({ ok: true, size: (await stat(file)).size }, 201);
   });
   app.get("/api/jobs/:id/inputs", async (c) => {
-    const root = inputDir(id(c));
+    const job = store.getJob(id(c));
+    if (!job) throw new HTTPException(404, { message: "no such job" });
+    const root = inputDir(job);
     const entries = await readdir(root, { recursive: true, withFileTypes: true }).catch(() => []);
     const files = [];
     for (const e of entries) {
@@ -307,7 +316,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     if (!task) throw new HTTPException(404, { message: "no such task" });
     const machine = task.machine ? store.getMachine(task.machine) : undefined;
     if (!machine) throw new HTTPException(404, { message: "the task has no files: it has not run, or its machine was removed" });
-    return { target: targetOf(machine), dir: runDir(task) };
+    return { target: targetOf(machine), dir: runDir(store.getJob(task.jobId)!, task) };
   };
   const reach = async <T>(what: Promise<T>): Promise<T> =>
     what.catch((e) => {
@@ -420,15 +429,55 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   });
 
   app.put("/api/admin/params", async (c) => {
-    const params = store.setParams(parse(paramsSchema, await json(c)));
+    const changes = parse(paramsSchema, await json(c));
+    // Read, changed and logged in one step: nothing else can come in between.
+    const params = store.transaction(() => {
+      const before = store.getParams();
+      const after = store.setParams(changes);
+      auditChanges(store, c.get("user").login, "scheduler", { ...before }, { ...after });
+      return after;
+    });
     dispatcher.schedule();
     return c.json(params);
   });
 
+  // ---- admin: settings, applied without a restart, and the log of their changes
+
+  app.get("/api/admin/settings", (c) => c.json(settings.view()));
+  /** Changes the given fields of one section (`ssh`, `monitor` or `agent`); null unsets a field. */
+  app.put("/api/admin/settings/:section", async (c) => {
+    const section = c.req.param("section");
+    if (!isSection(section)) throw new HTTPException(404, { message: "no such settings section" });
+    const changes = parse(z.record(z.string(), z.unknown()), await json(c));
+    const user = c.get("user").login;
+    if (section === "agent") {
+      const before = settings.get("agent");
+      const elsewhere = ["provider", "baseURL"].some((k) => k in changes && changes[k] !== (before[k as "provider" | "baseURL"] ?? null));
+      if (before.apiKey !== undefined && elsewhere && !("apiKey" in changes)) {
+        // The stored key belongs to the old provider or server and must not be sent to another one.
+        throw new HTTPException(400, { message: "a change of the provider or base URL needs the API key to be entered again" });
+      }
+      const wasEnabled = policy.enabled;
+      settings.update("agent", changes, user);
+      if (!wasEnabled) emitOpenRequests(store, policy); // does nothing if the agent is still off
+    } else {
+      settings.update(section, changes, user);
+      if (section === "monitor") monitor.rearm();
+    }
+    return c.json(settings.view());
+  });
+  /** One minimal call to the model with the saved settings. */
+  app.post("/api/admin/settings/agent/test", async (c) => {
+    const agent = settings.get("agent");
+    const model = ctx.agentModel(agent);
+    return c.json(model ? await testModel(model, agent.apiKey) : { ok: false, error: "no API key is set" });
+  });
+  app.get("/api/admin/audit", (c) => c.json(store.listAudit(limit(c, 200))));
+
   app.get("/api/admin/users", (c) => c.json(store.listUsers()));
   app.put("/api/admin/users/:login", async (c) => {
     const login = c.req.param("login");
-    if (!/^[A-Za-z0-9-]+$/.test(login)) throw new HTTPException(400, { message: "not a GitHub username" });
+    if (!GITHUB_LOGIN.test(login)) throw new HTTPException(400, { message: "not a GitHub username" });
     const body = parse(
       z.strictObject({ isAdmin: z.boolean().optional(), quotaCores: z.number().positive().nullable().optional() }),
       await json(c),
@@ -451,7 +500,11 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     return c.json({ ok: true });
   });
 
-  app.get("/api/admin/join", (c) => c.json({ publicKey: ctx.headPublicKey, sshUser: config.ssh.user, command: joinCommand }));
+  /** What an admin needs to add a machine; `sshUser` and `workDir` are the defaults a new machine gets. */
+  app.get("/api/admin/join", (c) => {
+    const { user, workDir } = settings.get("ssh");
+    return c.json({ publicKey: ctx.headPublicKey, sshUser: user, workDir, command: joinCommand });
+  });
 
   const machine = (c: Context) => {
     const m = store.getMachine(c.req.param("name") ?? "");
@@ -460,18 +513,20 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   };
   const probe = async (m: Machine) => {
     const probed = await monitor.probe(m);
-    if (!probed) throw new HTTPException(409, { message: `machine ${m.name} was removed while it was being probed` });
+    if (!probed) throw new HTTPException(409, { message: `machine ${m.name} was removed or changed while it was being probed` });
     return probed;
   };
   /** Registers a machine and probes it; it is ready if the probe succeeds, else `error` says why not. */
   app.post("/api/admin/machines", async (c) => {
     const m = parse(machineSchema, await json(c));
     if (store.getMachine(m.name)) throw new HTTPException(409, { message: `machine ${m.name} exists` });
+    const defaults = settings.get("ssh");
     store.addMachine({
       name: m.name,
       host: m.host ?? m.name,
       port: m.port ?? null,
-      sshUser: m.sshUser ?? config.ssh.user,
+      sshUser: m.sshUser ?? defaults.user,
+      workDir: m.workDir ?? defaults.workDir,
       labels: m.labels,
       preference: m.preference,
       capCores: m.capCores ?? null,
@@ -498,6 +553,36 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.post("/api/admin/machines/:name/preference", async (c) => {
     const { preference } = parse(z.object({ preference: z.number().int().min(-100).max(100) }), await json(c));
     store.updateMachine(machine(c).name, { preference });
+    return c.json(machineView(machine(c)));
+  });
+  /**
+   * Changes the account or the work directory slaim uses on a machine. Only
+   * while nothing of slaim runs there: a running task could no longer be
+   * polled or killed. The machine must then pass a probe with the new
+   * values before it takes tasks again. Files of earlier tasks stay where
+   * they were written and are no longer served.
+   */
+  app.post("/api/admin/machines/:name/ssh", async (c) => {
+    const changes = parse(z.strictObject({ sshUser: sshUserSchema.optional(), workDir: workDirSchema.optional() }), await json(c));
+    // From here to the end of the transaction nothing waits: the machine is read, checked and changed in one step.
+    const m = machine(c);
+    const busy = store.runningTasks(m.name).length + dispatcher.startingOn(m.name) + store.pendingKills(m.name).length;
+    if (busy > 0) {
+      throw new HTTPException(409, {
+        message: `${m.name} still has ${busy} tasks running or waiting to be killed. Drain it and wait until it is idle, then change its SSH settings.`,
+      });
+    }
+    const before = { sshUser: m.sshUser, workDir: m.workDir };
+    const after = { ...before, ...changes };
+    if (after.sshUser === before.sshUser && after.workDir === before.workDir) return c.json(machineView(m));
+    store.transaction(() => {
+      store.updateMachine(m.name, { ...after, status: "unprobed", error: null });
+      auditChanges(store, c.get("user").login, `machines.${m.name}`, before, after);
+    });
+    monitor.forget(m);
+    // If the machine is changed again meanwhile, this probe's result is dropped and the later one's counts.
+    await monitor.probe(machine(c));
+    dispatcher.schedule();
     return c.json(machineView(machine(c)));
   });
   /**

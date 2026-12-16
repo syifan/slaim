@@ -1,6 +1,6 @@
 /**
  * The shapes of the REST API's JSON, as the website uses them. They mirror
- * the server's types (src/db.ts, src/auth.ts, src/api.ts); the server's files
+ * the server's types (src/db.ts, src/auth.ts, src/settings.ts, src/api.ts); the server's files
  * import Node modules, so the website cannot import them directly.
  * test/web-types.test.ts fails the type check if the two drift apart.
  */
@@ -12,7 +12,6 @@ export type MachineStatus = "unprobed" | "ready" | "unreachable" | "error";
 export interface Info {
   devMode: boolean;
   agentEnabled: boolean;
-  retentionDays: number;
 }
 
 export interface User {
@@ -58,6 +57,8 @@ export interface Machine {
   host: string;
   port: number | null;
   sshUser: string;
+  /** Where slaim keeps its files on the machine, relative to the SSH user's home. */
+  workDir: string;
   labels: string[];
   capCores: number | null;
   capMemoryMb: number | null;
@@ -202,8 +203,46 @@ export interface Policy {
   createdAt: number;
 }
 
+/** What an admin needs to add a machine; `sshUser` and `workDir` are the defaults a new machine gets. */
 export interface JoinInfo {
   publicKey: string;
   sshUser: string;
+  workDir: string;
   command: string;
+}
+
+/** The settings admins edit in the Admin console, as `GET /api/admin/settings` returns them. */
+export interface Settings {
+  ssh: {
+    /** Service account of newly added machines; also what the join script creates. */
+    user: string;
+    /** Work directory of newly added machines. */
+    workDir: string;
+    extraArgs: string[];
+  };
+  monitor: {
+    pollIntervalSeconds: number;
+    unreachableAfterPolls: number;
+    longWaitMinutes: number;
+    reprobeMinutes: number;
+  };
+  agent: {
+    provider: "openai" | "anthropic";
+    model?: string | undefined;
+    baseURL?: string | undefined;
+    maxSteps: number;
+    /** The API key is write-only: the server says only whether one is set, and how it ends. */
+    apiKeySet: boolean;
+    apiKeyHint: string | null;
+  };
+}
+
+/** One change an admin made to a setting; a secret value is masked. */
+export interface AuditEntry {
+  id: number;
+  at: number;
+  user: string;
+  key: string;
+  oldValue: string;
+  newValue: string;
 }

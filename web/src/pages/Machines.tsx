@@ -1,4 +1,4 @@
-import { Badge, Button, Group, SimpleGrid, Stack, Text, TextInput } from "@mantine/core";
+import { Badge, Button, Group, Modal, SimpleGrid, Stack, Text, TextInput } from "@mantine/core";
 import { useState } from "react";
 import { api, ApiError } from "../api/client.ts";
 import { POLL, useAction, useApiQuery } from "../api/hooks.ts";
@@ -13,7 +13,7 @@ const ADMIN = "/api/admin/machines";
 /** A machine's state shows on the overview, in the job lists and in the task lists. */
 const CHANGED = [MACHINES, "/api/jobs", "/api/tasks"];
 
-const BLANK = { name: "", host: "", sshUser: "", labels: "", capCores: "", capMemoryGb: "", capGpus: "" };
+const BLANK = { name: "", host: "", sshUser: "", workDir: "", labels: "", capCores: "", capMemoryGb: "", capGpus: "" };
 const optional = (text: string) => text.trim() || undefined;
 const optionalNumber = (text: string) => (text.trim() ? Number(text) : undefined);
 
@@ -26,6 +26,7 @@ function AddMachine() {
         name: form.name.trim(),
         host: optional(form.host),
         sshUser: optional(form.sshUser),
+        workDir: optional(form.workDir),
         labels: form.labels.split(",").map((l) => l.trim()).filter(Boolean),
         capCores: optionalNumber(form.capCores),
         capMemoryMb: form.capMemoryGb.trim() ? Number(form.capMemoryGb) * 1024 : undefined,
@@ -65,6 +66,7 @@ function AddMachine() {
             {field("name", "Name")}
             {field("host", "Address", "defaults to the name")}
             {field("sshUser", "SSH user", join.data?.sshUser)}
+            {field("workDir", "Work directory", join.data?.workDir)}
             {field("labels", "Labels", "comma separated")}
             {field("capCores", "Max cores", "all", true)}
             {field("capMemoryGb", "Max memory (GB)", "all", true)}
@@ -74,6 +76,38 @@ function AddMachine() {
         </Stack>
       </form>
     </Section>
+  );
+}
+
+/** Changes the account and the work directory slaim uses on a machine. */
+function SshSettings({ machine: m, onClose }: { machine: Machine; onClose: () => void }) {
+  const [form, setForm] = useState({ sshUser: m.sshUser, workDir: m.workDir });
+  const save = useAction({
+    run: () => api<Machine>("POST", `${ADMIN}/${m.name}/ssh`, { sshUser: form.sshUser.trim(), workDir: form.workDir.trim() }),
+    success: (saved) => (saved.status === "ready" ? `SSH settings of ${m.name} saved; the probe passed` : `SSH settings of ${m.name} saved, but the probe failed: ${saved.error ?? saved.status}`),
+    invalidates: [...CHANGED, "/api/admin/audit"],
+  });
+  return (
+    <Modal opened onClose={onClose} title={`SSH settings of ${m.name}`}>
+      <form onSubmit={(e) => (e.preventDefault(), save.mutate(undefined, { onSuccess: onClose }))}>
+        <Stack gap="sm" align="flex-start">
+          <Text size="sm">
+            Possible only while no task runs on the machine: drain it and wait until it is idle. The machine is probed with the new values. Files of earlier tasks stay under the old account
+            and directory and can no longer be fetched here.
+          </Text>
+          <TextInput w="100%" label="SSH user" value={form.sshUser} autoCapitalize="none" onChange={(e) => setForm({ ...form, sshUser: e.currentTarget.value })} />
+          <TextInput
+            w="100%"
+            label="Work directory"
+            description="Relative to the SSH user's home."
+            value={form.workDir}
+            autoCapitalize="none"
+            onChange={(e) => setForm({ ...form, workDir: e.currentTarget.value })}
+          />
+          <Button type="submit" loading={save.isPending} disabled={!form.sshUser.trim() || !form.workDir.trim()}>Save and probe</Button>
+        </Stack>
+      </form>
+    </Modal>
   );
 }
 
@@ -101,9 +135,11 @@ function MachineActions({ machine: m }: { machine: Machine }) {
     },
   });
   const busy = post.isPending || remove.isPending;
+  const [editingSsh, setEditingSsh] = useState(false);
 
   return (
     <Group gap={6} wrap="nowrap">
+      {editingSsh && <SshSettings machine={m} onClose={() => setEditingSsh(false)} />}
       <Button variant="default" size="sm" disabled={busy} onClick={() => post.mutate({ action: "probe", done: `${m.name} probed` })}>Probe</Button>
       <Button
         variant="default"
@@ -113,6 +149,7 @@ function MachineActions({ machine: m }: { machine: Machine }) {
       >
         {m.draining ? "Undrain" : "Drain"}
       </Button>
+      <Button variant="default" size="sm" disabled={busy} aria-label={`SSH settings of ${m.name}`} onClick={() => setEditingSsh(true)}>SSH</Button>
       <Button
         variant="default"
         size="sm"
@@ -150,7 +187,7 @@ export function Machines({ me }: { me: User }) {
       cell: (m) => (
         <>
           {m.name}
-          <Text size="xs" c="dimmed" fw={400}>{m.sshUser}@{m.host}{m.port ? `:${m.port}` : ""}</Text>
+          <Text size="xs" c="dimmed" fw={400}>{m.sshUser}@{m.host}{m.port ? `:${m.port}` : ""}:~/{m.workDir}</Text>
         </>
       ),
     },

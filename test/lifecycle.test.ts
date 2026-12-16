@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { FakeExecutor } from "../src/executor/fake.ts";
-import { job, tempDir, testCluster } from "./helpers.ts";
+import { dir, job, tempDir, testCluster } from "./helpers.ts";
 
 const states = async (c: ReturnType<typeof testCluster>, jobId: number) =>
   (await c.api("alice", "GET", `/api/jobs/${jobId}/tasks`)).body.map((t: any) => t.state);
@@ -16,7 +16,7 @@ describe("task life cycle", () => {
     await c.slaim.dispatcher.settled();
     expect(await states(c, submitted.id)).toEqual(["running", "running"]);
 
-    const started = c.executor.task("1-0")!;
+    const started = c.executor.task(dir("1-0"))!;
     expect(started.spec.command).toBe("./sim --seed 0");
     expect(started.spec.env).toMatchObject({
       FOO: "bar",
@@ -29,13 +29,13 @@ describe("task life cycle", () => {
     });
     expect(started.spec.env.SLAIM_JOB_TOKEN).toMatch(/^slaim_job_/);
 
-    c.executor.finish("1-0", 0, 123);
+    c.executor.finish(dir("1-0"), 0, 123);
     await c.tick();
     expect((await c.api("alice", "GET", `/api/jobs/${submitted.id}`)).body).toMatchObject({
       state: "running",
       taskCounts: { succeeded: 1, running: 1 },
     });
-    c.executor.finish("2-0", 0, 200);
+    c.executor.finish(dir("2-0"), 0, 200);
     await c.tick();
     const done = (await c.api("alice", "GET", `/api/jobs/${submitted.id}`)).body;
     expect(done).toMatchObject({ state: "succeeded", taskCounts: { succeeded: 2 } });
@@ -49,7 +49,7 @@ describe("task life cycle", () => {
     await c.addMachine("m1");
     const { body: j } = await c.api("alice", "POST", "/api/jobs", job(1));
     await c.slaim.dispatcher.settled();
-    c.executor.finish("1-0", 3);
+    c.executor.finish(dir("1-0"), 3);
     await c.tick();
     await c.tick();
     expect((await c.api("alice", "GET", "/api/tasks/1")).body).toMatchObject({ state: "failed", exitCode: 3, attempt: 0 });
@@ -65,7 +65,7 @@ describe("task life cycle", () => {
     const { body: j } = await c.api("alice", "POST", "/api/jobs", job(3));
     await c.slaim.dispatcher.settled();
     expect(await states(c, j.id)).toEqual(["running", "running", "pending"]);
-    c.executor.finish("1-0", 0);
+    c.executor.finish(dir("1-0"), 0);
     await c.tick();
     expect(await states(c, j.id)).toEqual(["succeeded", "running", "running"]);
   });
@@ -87,15 +87,15 @@ describe("task life cycle", () => {
     await c.addMachine("m2");
     await c.slaim.dispatcher.settled();
     expect((await c.api("alice", "GET", "/api/tasks/1")).body).toMatchObject({ state: "running", machine: "m2", attempt: 1 });
-    expect(c.executor.workers.get("m2")!.tasks.has("1-1")).toBe(true);
+    expect(c.executor.workers.get("m2")!.tasks.has(dir("1-1"))).toBe(true);
 
     // m1 comes back: the old attempt, possibly still running there, is killed.
     m1.reachable = true;
     await c.tick();
-    expect(m1.killed).toEqual(["1-0"]);
+    expect(m1.killed).toEqual([dir("1-0")]);
     expect((await c.api("alice", "GET", "/api/machines")).body[0].status).toBe("ready");
     await c.tick();
-    expect(m1.killed).toEqual(["1-0"]); // only once
+    expect(m1.killed).toEqual([dir("1-0")]); // only once
   });
 
   it("requeues a task whose process vanished without an exit code", async () => {
@@ -107,7 +107,7 @@ describe("task life cycle", () => {
     await c.slaim.monitor.requestTick();
     await c.slaim.dispatcher.settled();
     expect((await c.api("alice", "GET", "/api/tasks/1")).body).toMatchObject({ state: "running", attempt: 1 });
-    expect(c.executor.task("1-1")).toBeDefined();
+    expect(c.executor.task(dir("1-1"))).toBeDefined();
   });
 
   it("requeues a task whose start fails and stops using the machine until a probe succeeds", async () => {
@@ -137,7 +137,7 @@ describe("task life cycle", () => {
     for (let i = 0; i < 5; i++) await c.tick();
     expect(starts).toBe(2);
     expect((await c.api("alice", "GET", "/api/tasks/1")).body).toMatchObject({ state: "lost", attempt: 2 });
-    expect(m1.killed).toEqual(["1-0", "1-1"]); // whatever a half-done start left behind
+    expect(m1.killed).toEqual([dir("1-0"), dir("1-1")]); // whatever a half-done start left behind
 
     // The admin fixes the machine and probes it: it is used again.
     broken = false;
@@ -147,7 +147,7 @@ describe("task life cycle", () => {
   });
 
   it("probes a machine in the error state again after a while, and keeps watching its tasks meanwhile", async () => {
-    const c = testCluster({ config: { monitor: { reprobeMinutes: 0.0005 } } }); // 30 ms
+    const c = testCluster({ monitor: { reprobeMinutes: 0.0005 } }); // 30 ms
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/jobs", job(1));
     await c.slaim.dispatcher.settled();
@@ -157,7 +157,7 @@ describe("task life cycle", () => {
 
     c.executor.workers.get("m1")!.probe.missingTools = ["tar"]; // the probe will fail now
     c.slaim.store.updateMachine("m1", { status: "error", error: "starting task 9 failed: boom" });
-    c.executor.finish("1-0", 0);
+    c.executor.finish(dir("1-0"), 0);
     await c.tick(); // too soon for another probe, but the running task is still polled
     expect((await c.api("alice", "GET", "/api/tasks/1")).body.state).toBe("succeeded");
     expect((await c.api("alice", "GET", "/api/machines")).body[0]).toMatchObject({ status: "error", error: "starting task 9 failed: boom" });
@@ -175,7 +175,7 @@ describe("task life cycle", () => {
     const cancelled = await c.api("alice", "POST", `/api/jobs/${j.id}/cancel`);
     expect(cancelled.body).toMatchObject({ state: "cancelled", taskCounts: { cancelled: 2 } });
     await c.tick();
-    expect(c.executor.workers.get("m1")!.killed).toEqual(["1-0"]);
+    expect(c.executor.workers.get("m1")!.killed).toEqual([dir("1-0")]);
     expect(c.executor.workers.get("m1")!.tasks.size).toBe(1);
     // The machine is free again for others.
     await c.api("bob", "POST", "/api/jobs", job(1));
@@ -204,7 +204,7 @@ describe("races", () => {
       target.host === "m1" ? new Promise<boolean>((_, reject) => (failLateStart = reject)) : realStart(target, spec);
 
     await c.api("alice", "POST", "/api/jobs", job(1)); // the start on m1 hangs
-    expect(c.slaim.dispatcher.isStarting("1-0")).toBe(true);
+    expect(c.slaim.dispatcher.isStarting(dir("1-0"))).toBe(true);
     c.executor.workers.get("m1")!.reachable = false;
     await c.slaim.monitor.requestTick();
     await c.slaim.monitor.requestTick(); // m1 is unreachable now, the task lost
@@ -216,13 +216,13 @@ describe("races", () => {
     await c.slaim.dispatcher.settled();
     // The second attempt is untouched, m2 is not blamed, and the first attempt will be cleaned up on m1.
     expect((await c.api("alice", "GET", "/api/tasks/1")).body).toMatchObject(onM2);
-    expect(c.slaim.dispatcher.isStarting("1-0")).toBe(false);
-    expect(c.slaim.dispatcher.isStarting("1-1")).toBe(false);
+    expect(c.slaim.dispatcher.isStarting(dir("1-0"))).toBe(false);
+    expect(c.slaim.dispatcher.isStarting(dir("1-1"))).toBe(false);
     const machines = (await c.api("alice", "GET", "/api/machines")).body;
     expect(machines.map((m: any) => [m.name, m.status])).toEqual([["m1", "unreachable"], ["m2", "ready"]]);
-    expect(c.slaim.store.pendingKills("m1")).toEqual(["1-0"]);
-    expect(c.executor.task("1-1")).toBeDefined();
-    c.executor.finish("1-1", 0);
+    expect(c.slaim.store.pendingKills("m1")).toEqual([dir("1-0")]);
+    expect(c.executor.task(dir("1-1"))).toBeDefined();
+    c.executor.finish(dir("1-1"), 0);
     await c.tick();
     expect((await c.api("alice", "GET", "/api/tasks/1")).body).toMatchObject({ state: "succeeded", attempt: 1 });
   });
@@ -243,14 +243,14 @@ describe("races", () => {
     await c.slaim.monitor.requestTick();
     // The polls did not send the kill: there was nothing to kill yet. It is still pending.
     expect(m1.killed).toEqual([]);
-    expect(c.slaim.store.pendingKills("m1")).toEqual(["1-0"]);
+    expect(c.slaim.store.pendingKills("m1")).toEqual([dir("1-0")]);
 
     deliver(); // now the task really starts on the worker
     await c.slaim.dispatcher.settled();
-    expect(m1.tasks.get("1-0")!.status.state).toBe("running");
+    expect(m1.tasks.get(dir("1-0"))!.status.state).toBe("running");
     await c.tick();
-    expect(m1.killed).toEqual(["1-0"]);
-    expect(m1.tasks.get("1-0")!.status.state).toBe("gone");
+    expect(m1.killed).toEqual([dir("1-0")]);
+    expect(m1.tasks.get(dir("1-0"))!.status.state).toBe("gone");
     expect(c.slaim.store.pendingKills("m1")).toEqual([]);
   });
 
@@ -268,7 +268,7 @@ describe("races", () => {
     connect();
     await c.tick();
     // Nothing ran, and that is nobody's fault.
-    expect(c.executor.task("1-0")).toBeUndefined();
+    expect(c.executor.task(dir("1-0"))).toBeUndefined();
     expect(c.slaim.store.getMachine("m1")!.status).toBe("ready");
     expect(c.slaim.store.getTask(1)!).toMatchObject({ state: "cancelled", startedAt: null });
   });
@@ -305,25 +305,25 @@ describe("races", () => {
     await c.api("alice", "POST", "/api/jobs", job(1)); // attempt 0 starts on m1 and hangs
     c.slaim.store.loseTask({ id: 1, attempt: 0 }, { kill: true }); // requeued meanwhile
     await c.addMachine("m2", {}, { preference: 5 }); // attempt 1 starts on m2 and hangs too
-    expect(c.slaim.dispatcher.isStarting("1-0")).toBe(true);
-    expect(c.slaim.dispatcher.isStarting("1-1")).toBe(true);
+    expect(c.slaim.dispatcher.isStarting(dir("1-0"))).toBe(true);
+    expect(c.slaim.dispatcher.isStarting(dir("1-1"))).toBe(true);
     expect([c.slaim.dispatcher.startingOn("m1"), c.slaim.dispatcher.startingOn("m2")]).toEqual([1, 1]);
 
     // m1 cannot be removed while the old start may still land there.
     await c.api("admin", "POST", "/api/admin/machines/m1/drain");
-    c.slaim.store.clearKills("m1", ["1-0"]);
+    c.slaim.store.clearKills("m1", [dir("1-0")]);
     expect((await c.api("admin", "DELETE", "/api/admin/machines/m1")).status).toBe(409);
 
     // Shutdown waits for both.
     let settled = false;
     const all = c.slaim.dispatcher.settled().then(() => (settled = true));
-    finish["1-1"]!();
+    finish[dir("1-1")]!();
     await new Promise((r) => setTimeout(r, 10));
     expect(settled).toBe(false);
-    expect(c.slaim.dispatcher.isStarting("1-0")).toBe(true);
-    finish["1-0"]!();
+    expect(c.slaim.dispatcher.isStarting(dir("1-0"))).toBe(true);
+    finish[dir("1-0")]!();
     await all;
-    expect(c.slaim.store.pendingKills("m1")).toEqual(["1-0"]); // the stray first attempt is cleaned up
+    expect(c.slaim.store.pendingKills("m1")).toEqual([dir("1-0")]); // the stray first attempt is cleaned up
     expect((await c.api("alice", "GET", "/api/tasks/1")).body).toMatchObject({ state: "running", machine: "m2", attempt: 1 });
   });
 
@@ -338,9 +338,9 @@ describe("races", () => {
 
     // Losing the second task fails: nothing of the step may remain.
     const addKill = c.slaim.store.addKill.bind(c.slaim.store);
-    c.slaim.store.addKill = (machine, dir) => {
-      if (dir === "2-0") throw new Error("disk full");
-      addKill(machine, dir);
+    c.slaim.store.addKill = (machine, attempt) => {
+      if (attempt === dir("2-0")) throw new Error("disk full");
+      addKill(machine, attempt);
     };
     await c.tick().catch(() => {});
     expect(c.slaim.store.getMachine("m1")!.status).toBe("ready");
@@ -359,7 +359,7 @@ describe("races", () => {
   });
 
   it("drops late probe and poll results of a machine that was removed and registered anew", async () => {
-    const c = testCluster({ config: { monitor: { unreachableAfterPolls: 1 } } });
+    const c = testCluster({ monitor: { unreachableAfterPolls: 1 } });
     await c.addMachine("m1"); // 8 cores, host "m1"
     c.executor.addWorker("elsewhere", { cores: 4 });
     const old = c.executor.workers.get("m1")!;
@@ -414,12 +414,12 @@ describe("races", () => {
     release();
     const late = await probe;
     expect(late.status).toBe(409);
-    expect(late.body.error).toContain("removed while it was being probed");
+    expect(late.body.error).toContain("removed or changed while it was being probed");
     expect(c.slaim.store.getMachine("m1")).toMatchObject({ host: "elsewhere", cores: 4, status: "ready" });
   });
 
   it("never polls a worker twice at once, however many ticks are requested", async () => {
-    const c = testCluster({ config: { monitor: { unreachableAfterPolls: 3 } } });
+    const c = testCluster({ monitor: { unreachableAfterPolls: 3 } });
     await c.addMachine("m1");
     const { body: a } = await c.api("alice", "POST", "/api/jobs", job(1));
     const { body: b } = await c.api("bob", "POST", "/api/jobs", { ...job(1), tasks: [{ command: "./other" }] });
@@ -447,7 +447,7 @@ describe("races", () => {
     open();
     await Promise.all([first, followUp]);
     expect({ polls, most }).toEqual({ polls: 2, most: 1 });
-    expect(c.executor.workers.get("m1")!.killed.sort()).toEqual(["1-0", "2-0"]);
+    expect(c.executor.workers.get("m1")!.killed.sort()).toEqual([dir("1-0"), dir("2-0", 2, "bob")]);
 
     // Failed polls are counted once per tick, not once per request.
     c.executor.workers.get("m1")!.reachable = false;
@@ -472,7 +472,7 @@ describe("memory learning end to end", () => {
     expect(await count("running")).toBe(2);
 
     // The first task peaks at 4000 MB against 1000 declared: 4800 MB are booked per task from now on.
-    c.executor.finish("1-0", 0, 4000);
+    c.executor.finish(dir("1-0"), 0, 4000);
     await c.tick();
     expect(await count("running")).toBe(3); // 3 × 4800 ≤ 16000
     // The machine view shows both what was declared and what the scheduler books.
@@ -484,7 +484,7 @@ describe("memory learning end to end", () => {
       { jobId: j.id, user: "alice", fingerprint: "./sim --seed _", declaredMb: 1000, observedPeakMb: 4000, tasks: 1, liveTasks: 9, scheduledMb: 4800, mismatch: "over" },
     ]);
     // "Scheduled" is the scheduler's own figure: a higher peak seen later raises it for the tasks still to run...
-    c.executor.finish("2-0", 0, 6000);
+    c.executor.finish(dir("2-0"), 0, 6000);
     await c.tick();
     expect((await c.api("alice", "GET", "/api/memory")).body[0]).toMatchObject({ observedPeakMb: 6000, scheduledMb: 7200 });
     // ...and once no task of the group is left to run, there is nothing scheduled.
@@ -497,13 +497,13 @@ describe("memory learning end to end", () => {
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/jobs", job(1));
     await c.slaim.dispatcher.settled();
-    c.executor.finish("1-0", 0, 0);
+    c.executor.finish(dir("1-0"), 0, 0);
     await c.tick();
     expect((await c.api("alice", "GET", "/api/memory")).body).toMatchObject([{ observedPeakMb: 0, mismatch: null }]);
     // A peak that was measured and is small is flagged.
     await c.api("alice", "POST", "/api/jobs", job(1, { tasks: [{ command: "./small" }] }));
     await c.slaim.dispatcher.settled();
-    c.executor.finish("2-0", 0, 100);
+    c.executor.finish(dir("2-0", 2), 0, 100);
     await c.tick();
     expect((await c.api("alice", "GET", "/api/memory")).body.map((g: any) => g.mismatch).sort()).toEqual([null, "under"]);
   });
@@ -513,7 +513,7 @@ describe("memory learning end to end", () => {
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/jobs", job(1));
     await c.slaim.dispatcher.settled();
-    c.executor.finish("1-0", 0, 500);
+    c.executor.finish(dir("1-0"), 0, 500);
     await c.tick();
     const { body: second } = await c.api("bob", "POST", "/api/jobs", job(6));
     await c.slaim.dispatcher.settled();
@@ -534,9 +534,9 @@ describe("restart", () => {
     await first.slaim.stop();
 
     // While the head is down: task 1 keeps running, task 2 succeeds, task 3 fails, task 4 dies with a reboot.
-    executor.finish("2-0", 0, 50);
-    executor.finish("3-0", 1, 60);
-    executor.workers.get("m1")!.tasks.delete("4-0");
+    executor.finish(dir("2-0"), 0, 50);
+    executor.finish(dir("3-0"), 1, 60);
+    executor.workers.get("m1")!.tasks.delete(dir("4-0"));
 
     const second = testCluster({ dataDir, executor });
     expect(await states(second, 1)).toEqual(["running", "running", "running", "running"]);
@@ -549,7 +549,7 @@ describe("restart", () => {
       ["running", 1],
     ]);
     // Task 1 was not started a second time.
-    expect([...executor.workers.get("m1")!.tasks.keys()].sort()).toEqual(["1-0", "2-0", "3-0", "4-1"]);
+    expect([...executor.workers.get("m1")!.tasks.keys()].sort()).toEqual([dir("1-0"), dir("2-0"), dir("3-0"), dir("4-1")]);
     await second.slaim.stop();
   });
 });
@@ -569,7 +569,7 @@ describe("machines", () => {
     await c.tick();
     expect((await c.api("alice", "GET", "/api/tasks/2")).body.state).toBe("pending");
 
-    c.executor.finish("1-0", 0);
+    c.executor.finish(dir("1-0"), 0);
     await c.tick();
     expect((await c.api("admin", "DELETE", "/api/admin/machines/m1")).status).toBe(200);
     expect((await c.api("admin", "GET", "/api/machines")).body).toEqual([]);
@@ -595,7 +595,7 @@ describe("machines", () => {
 
     // A machine that was never measured is not used, whatever its state says.
     c.executor.addWorker("fresh");
-    c.slaim.store.addMachine({ name: "fresh", host: "fresh", port: null, sshUser: "slaim", labels: [], preference: 50, capCores: null, capMemoryMb: null, capGpus: null });
+    c.slaim.store.addMachine({ name: "fresh", host: "fresh", port: null, sshUser: "slaim", workDir: "slaim", labels: [], preference: 50, capCores: null, capMemoryMb: null, capGpus: null });
     c.slaim.store.updateMachine("fresh", { status: "ready", os: "linux", arch: "x86_64", cores: 8, memoryMb: 16000, gpus: 0, freeDiskMb: 1000 });
     await c.api("alice", "POST", "/api/jobs", job(1));
     await c.slaim.dispatcher.settled();
@@ -649,12 +649,12 @@ describe("machines", () => {
     const refused = await c.api("admin", "DELETE", "/api/admin/machines/m1");
     expect(refused.status).toBe(409);
     expect(refused.body.error).toContain("1 cancelled or requeued tasks may still be running");
-    expect(c.slaim.store.pendingKills("m1")).toEqual(["1-0"]);
+    expect(c.slaim.store.pendingKills("m1")).toEqual([dir("1-0")]);
 
     // Once the machine answers, the kill is delivered and the machine can go.
     c.executor.workers.get("m1")!.reachable = true;
     await c.tick();
-    expect(c.executor.workers.get("m1")!.killed).toEqual(["1-0"]);
+    expect(c.executor.workers.get("m1")!.killed).toEqual([dir("1-0")]);
     expect((await c.api("admin", "DELETE", "/api/admin/machines/m1")).status).toBe(200);
 
     // A machine that is gone for good is removed by force; its pending kills are dropped.
@@ -667,7 +667,7 @@ describe("machines", () => {
     expect((await c.api("admin", "DELETE", "/api/admin/machines/m2")).status).toBe(409);
     expect((await c.api("admin", "DELETE", "/api/admin/machines/m2?force=true")).status).toBe(200);
     expect(c.slaim.store.pendingKills("m2")).toEqual([]);
-    c.slaim.store.addKill("m2", "9-0"); // a late kill for the removed machine is not kept
+    c.slaim.store.addKill("m2", dir("9-0")); // a late kill for the removed machine is not kept
     expect(c.slaim.store.pendingKills("m2")).toEqual([]);
   });
 
@@ -690,7 +690,7 @@ describe("machines", () => {
   });
 
   it("emits reservation expiry and long waits to the policy engine once", async () => {
-    const c = testCluster({ config: { monitor: { longWaitMinutes: 0.0001 } } });
+    const c = testCluster({ monitor: { longWaitMinutes: 0.0001 } });
     const events: string[] = [];
     c.slaim.policy.emit = (e) => void events.push(e.type);
     c.slaim.store.addReservation({ machine: "m1", user: "alice", startsAt: 0, endsAt: Date.now() - 1, reason: "test" });

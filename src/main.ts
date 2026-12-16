@@ -1,42 +1,43 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
-import { createSlaim } from "./app.ts";
-import { loadConfig } from "./config.ts";
+import { createSlaim, type Slaim } from "./app.ts";
+import { configPath, loadConfig, type Config } from "./config.ts";
 import { SshExecutor } from "./executor/ssh.ts";
 import { ensureHeadKey } from "./keys.ts";
-import { agentModel } from "./policy/model.ts";
 
-const configPath = process.argv[2] ?? process.env.SLAIM_CONFIG ?? "slaim.config.json";
-if (!existsSync(configPath)) {
-  console.error(`Config file ${configPath} not found. Usage: slaim <config.json> (see config.example.json)`);
+// The data directory holds config.json, the database, the head's SSH key and the users' files.
+const dataDir = resolve(process.argv[2] ?? ".");
+if (!existsSync(configPath(dataDir))) {
+  console.error(`No config.json in ${dataDir}. Usage: slaim [data-directory] (default: the current directory; see config.example.json)`);
   process.exit(1);
 }
-const config = loadConfig(configPath);
-mkdirSync(config.dataDir, { recursive: true });
-const key = ensureHeadKey(config.dataDir);
+let config: Config;
+try {
+  config = loadConfig(dataDir);
+} catch (e) {
+  console.error(`${configPath(dataDir)} is not valid:\n${(e as Error).message}`);
+  process.exit(1);
+}
+const key = ensureHeadKey(dataDir);
 
-const model = agentModel(config.agent, process.env);
-if (!model) console.warn("No API key for the policy agent's model: the agent is off; requests will stay open.");
 if (config.auth.devMode) console.warn("Dev mode is on: anyone who can reach this server can log in as any user.");
 if (config.auth.admins.length === 0) console.warn("auth.admins is empty: nobody can administer this cluster.");
 
 const webDir = fileURLToPath(new URL("../web/dist", import.meta.url));
-const slaim = createSlaim(config, {
-  executor: new SshExecutor({
-    keyPath: key.keyPath,
-    workDir: config.ssh.workDir,
-    controlDir: config.ssh.controlDir,
-    extraArgs: config.ssh.extraArgs,
-  }),
-  model,
+const slaim: Slaim = createSlaim(config, {
+  dataDir,
+  // The settings live in the database, which `createSlaim` opens; no ssh command runs before that.
+  executor: new SshExecutor({ keyPath: key.keyPath, extraArgs: () => slaim.settings.get("ssh").extraArgs }),
   headPublicKey: key.publicKey,
   webDir: existsSync(webDir) ? webDir : undefined,
 });
+if (!slaim.policy.enabled) console.warn("The policy agent has no API key: it is off, and requests will stay open. Set one in the Admin console.");
 
 const server = serve({ fetch: slaim.app.fetch, hostname: config.listen.host, port: config.listen.port }, (info) => {
-  console.log(`slaim listens on http://${info.address}:${info.port} (public URL ${config.publicUrl})`);
+  console.log(`slaim listens on http://${info.address}:${info.port} (public URL ${config.publicUrl}), data in ${dataDir}`);
 });
 slaim.start();
 

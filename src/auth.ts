@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { GITHUB_CLIENT_ID } from "./config.ts";
 import type { Store, User } from "./db.ts";
 
 export const hashToken = (token: string) => createHash("sha256").update(token).digest("hex");
@@ -31,10 +32,10 @@ export type LoginResult =
  */
 export class Auth {
   private store: Store;
-  private options: { githubClientId: string; devMode: boolean };
+  private options: { devMode: boolean };
   private fetch: typeof globalThis.fetch;
 
-  constructor(store: Store, options: { githubClientId: string; devMode: boolean }, fetch: typeof globalThis.fetch = globalThis.fetch) {
+  constructor(store: Store, options: { devMode: boolean }, fetch: typeof globalThis.fetch = globalThis.fetch) {
     this.store = store;
     this.options = options;
     this.fetch = fetch;
@@ -66,7 +67,7 @@ export class Auth {
     const res = await this.fetch(url, {
       method: "POST",
       headers: { accept: "application/json", "content-type": "application/json" },
-      body: JSON.stringify({ client_id: this.options.githubClientId, ...body }),
+      body: JSON.stringify({ client_id: GITHUB_CLIENT_ID, ...body }),
     });
     if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${url}`);
     return (await res.json()) as Record<string, unknown>;
