@@ -46,13 +46,24 @@ Pick any machine that can SSH to the workers.
 
     git clone https://github.com/syifan/slaim /opt/slaim && cd /opt/slaim
     npm ci && npm run build
-    mkdir -p /var/lib/slaim                             # the data directory
-    cp config.example.json /var/lib/slaim/config.json   # and edit it
+
+Create the account the head runs as, then its data directory, which that
+account must own and only it should be able to read (it will hold the head's
+SSH key and the policy agent's API key), then the config file. The directory
+is also the account's home, where `ssh` keeps its `known_hosts`:
+
+    sudo useradd --system --home-dir /var/lib/slaim --shell /usr/sbin/nologin slaim-head
+    sudo install -d -o slaim-head -g slaim-head -m 0700 /var/lib/slaim
+    sudo install -o slaim-head -g slaim-head -m 0600 config.example.json /var/lib/slaim/config.json
+    sudo -u slaim-head "${EDITOR:-vi}" /var/lib/slaim/config.json
 
 Run it as a service, so that it restarts automatically:
 
-- Linux: [deploy/slaim.service](deploy/slaim.service) (systemd)
-- macOS: [deploy/com.slaim.head.plist](deploy/com.slaim.head.plist) (launchd)
+- Linux: [deploy/slaim.service](deploy/slaim.service) (systemd), which uses
+  the account and directory above.
+- macOS: [deploy/com.slaim.head.plist](deploy/com.slaim.head.plist)
+  (launchd). The account named as `UserName` there must own the data
+  directory in the same way (`chown`, mode 0700).
 
 The service starts slaim in its data directory. On first start the head
 creates its database and its SSH key pair there.

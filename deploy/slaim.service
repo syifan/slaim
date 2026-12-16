@@ -1,11 +1,17 @@
 # systemd unit for the slaim head.
 #
-#   sudo useradd --system --create-home --home-dir /var/lib/slaim slaim-head
+# The head runs in its data directory, /var/lib/slaim here: it holds
+# config.json, the database (with the policy agent's API key), the head's SSH
+# key and the users' files. The service account must own it, and nobody else
+# should be able to read it. First the account, then the directory, then the
+# config file (the same steps as in the README):
+#
+#   sudo useradd --system --home-dir /var/lib/slaim --shell /usr/sbin/nologin slaim-head
+#   sudo install -d -o slaim-head -g slaim-head -m 0700 /var/lib/slaim
+#   sudo install -o slaim-head -g slaim-head -m 0600 config.example.json /var/lib/slaim/config.json
 #   sudo cp deploy/slaim.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now slaim
 #
-# The head runs in its data directory, /var/lib/slaim here: it holds
-# config.json, the database, the head's SSH key and the users' files.
 # Adjust the paths below to where you put slaim and its data.
 [Unit]
 Description=slaim head (cluster job scheduler)

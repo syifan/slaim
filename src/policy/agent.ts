@@ -44,12 +44,18 @@ function prompt(store: Store, events: PolicyEvent[]): string {
  * summary and every change it makes are recorded in the database.
  *
  * A request can be handed over more than once, e.g. again when the agent is
- * turned on while an earlier run is still at work on it. One that has been
- * answered by the time its turn comes is left out, and nothing runs if no
- * event is left.
+ * turned on while the request is queued or an earlier run is still at work
+ * on it. It is kept once, and left out if it has been answered by the time
+ * its turn comes; nothing runs if no event is left.
  */
 export async function runAgent(store: Store, model: LanguageModel, events: PolicyEvent[], options: { maxSteps: number; apiKey?: string | undefined }): Promise<void> {
-  events = events.filter((e) => e.type !== "request_submitted" || store.getRequest(e.requestId)?.status === "open");
+  const requests = new Set<number>();
+  events = events.filter((e) => {
+    if (e.type !== "request_submitted") return true;
+    if (requests.has(e.requestId) || store.getRequest(e.requestId)?.status !== "open") return false;
+    requests.add(e.requestId);
+    return true;
+  });
   if (events.length === 0) return;
   const runId = store.startAgentRun(events);
   try {

@@ -192,6 +192,37 @@ describe("the policy agent's API key", () => {
     expect(model.doGenerateCalls).toHaveLength(4);
   });
 
+  it("hands a queued request to the next run once, however often the agent was turned off and on meanwhile", async () => {
+    const resolve = (requestId: number) => ({
+      ...answer,
+      content: [{ type: "tool-call" as const, toolCallId: "c", toolName: "resolve_request", input: JSON.stringify({ requestId, status: "done", reason: "ok" }) }],
+      finishReason: { unified: "tool-calls" as const, raw: undefined },
+    });
+    let release!: () => void;
+    const thinking = new Promise<void>((r) => (release = r));
+    const steps = [resolve(1), answer, resolve(2), answer];
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        if (steps.length === 4) await thinking;
+        return steps.shift()!;
+      },
+    });
+    const c = testCluster({ agentModel: (agent) => (agent.apiKey ? model : null) });
+    const key = (apiKey: string | null) => c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey });
+    await key(KEY);
+    await c.api("alice", "POST", "/api/requests", { text: "first" });
+    await new Promise((r) => setTimeout(r, 10)); // the run on request 1 is held
+    await c.api("alice", "POST", "/api/requests", { text: "second" }); // queued behind it
+    await key(null);
+    await key(KEY); // both open requests are handed over again
+    release();
+    await c.slaim.policy.idle();
+
+    const runs = c.slaim.store.listAgentRuns(10).reverse();
+    expect(runs.map((r) => (r.events as { requestId: number }[]).map((e) => e.requestId))).toEqual([[1], [2]]);
+    expect(JSON.stringify(model.doGenerateCalls[2]!.prompt).match(/"type\\":\\"request_submitted\\"/g)).toHaveLength(1);
+  });
+
   it("tests the connection with one call to the model and reports the outcome", async () => {
     const good = new MockLanguageModelV4({ doGenerate: async () => answer });
     const c = testCluster({ model: good });

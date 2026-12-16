@@ -2,4 +2,11 @@ node_modules/
 dist/
 web/dist/
 data/
+slaim.config.json
+# The head's files, when it is run with the repository as its data directory.
+/config.json
+/slaim.db*
+/id_ed25519*
+/users/
+/staging/
 *.log

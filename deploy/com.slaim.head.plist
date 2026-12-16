@@ -10,6 +10,11 @@
     sudo launchctl bootstrap system /Library/LaunchDaemons/com.slaim.head.plist
 
   UserName is the account the head runs as; its ~/.ssh/config is honoured.
+  It must own the data directory, and nobody else should be able to read it
+  (the database holds the policy agent's API key). Before the first start:
+
+    sudo install -d -o REPLACE_WITH_USER -m 0700 /opt/slaim/data
+    sudo install -o REPLACE_WITH_USER -m 0600 config.example.json /opt/slaim/data/config.json
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
