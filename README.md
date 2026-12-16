@@ -76,26 +76,27 @@ config file.
 
 ### 4. Workers
 
-On the admin page, copy the join command and run it on each new machine:
+On the Machines page, copy the join command and run it on each new machine:
 
     curl -fsSL https://<head>/join.sh | sudo sh
 
 It creates the service account (default `slaim`) and installs the head's
 public key. On macOS, also turn on Remote Login (System Settings > General >
-Sharing). Then register the machine on the admin page: name, address (if it
+Sharing). Then register the machine on the Machines page: name, address (if it
 differs from the name), labels, and optionally how much of it slaim may use.
 The head probes it and marks it ready.
 
 The head uses the system `ssh`, so host aliases from the head account's
 `~/.ssh/config` and Tailscale names work as machine addresses.
 
-To remove a machine: drain it on the admin page, wait for its tasks, remove it.
+To remove a machine: drain it on the Machines page, wait for its tasks, remove it.
 slaim refuses while it still has cancelled or requeued tasks to kill there
 (it does so when it next reaches the machine); for a machine that is gone for
-good, `DELETE /api/admin/machines/<name>?force=true` removes it anyway.
+good, the page then offers to force the removal
+(`DELETE /api/admin/machines/<name>?force=true`).
 
 Each machine has a preference (default 0); a task goes to the fitting machine
-with the highest preference, then by name. Admins set it on the admin page,
+with the highest preference, then by name. Admins set it on the Machines page,
 and the policy agent sets it for policies such as "use the x86 machines
 before the arm64 ones".
 
@@ -103,7 +104,7 @@ A machine gets tasks only while it is `ready`, which takes a successful probe
 (the probe also measures its load and free memory). If a task cannot be
 started on a machine (for example its disk is full), the machine goes into
 the `error` state with the message shown on the website; the head probes it
-again every `monitor.reprobeMinutes`, and "Probe" on the admin page does so
+again every `monitor.reprobeMinutes`, and "Probe" on the Machines page does so
 at once. A machine that stops answering is `unreachable`; when it answers
 again it is probed before it is used.
 
@@ -175,7 +176,7 @@ Source layout:
 | `src/policy/` | Event filter and coalescing, the agent and its tools. |
 | `src/api.ts`, `src/auth.ts` | REST API, GitHub device flow and tokens. |
 | `src/db.ts` | SQLite schema and data access. |
-| `web/` | The website (Vite + React). |
+| `web/` | The website (Vite + React, Mantine, TanStack Query). |
 
 ## License
 
