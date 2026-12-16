@@ -4,7 +4,9 @@
 #   sudo cp deploy/slaim.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now slaim
 #
-# Adjust the paths below to where you put slaim and its config file.
+# The head runs in its data directory, /var/lib/slaim here: it holds
+# config.json, the database, the head's SSH key and the users' files.
+# Adjust the paths below to where you put slaim and its data.
 [Unit]
 Description=slaim head (cluster job scheduler)
 After=network-online.target
@@ -12,10 +14,8 @@ Wants=network-online.target
 
 [Service]
 User=slaim-head
-WorkingDirectory=/opt/slaim
-ExecStart=/usr/bin/node /opt/slaim/dist/main.js /etc/slaim/config.json
-# The policy agent's key: a file with the line OPENAI_API_KEY=...
-EnvironmentFile=-/etc/slaim/env
+WorkingDirectory=/var/lib/slaim
+ExecStart=/usr/bin/node /opt/slaim/dist/main.js
 Restart=always
 RestartSec=5
 # Tasks run on the workers, detached; restarting the head does not touch them.

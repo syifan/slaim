@@ -1,44 +1,60 @@
 import { describe, expect, it } from "vitest";
-import { BUILTIN_GITHUB_CLIENT_ID, parseConfig } from "../src/config.ts";
+import { parseConfig } from "../src/config.ts";
 import { agentModel } from "../src/policy/model.ts";
-
-const model = (agent: Record<string, unknown>, env: Record<string, string> = {}) =>
-  agentModel(parseConfig({ agent }).agent, env) as { provider: string; modelId: string } | null;
+import { testCluster } from "./helpers.ts";
 
 describe("config", () => {
   it("has working defaults and rejects unknown keys", () => {
-    const config = parseConfig({});
-    expect(config).toMatchObject({
+    expect(parseConfig({})).toEqual({
       listen: { host: "127.0.0.1", port: 8420 },
-      retentionDays: 365,
-      auth: { admins: [], devMode: false, githubClientId: BUILTIN_GITHUB_CLIENT_ID },
-      ssh: { user: "slaim", workDir: "slaim" },
-      agent: { provider: "openai" },
+      publicUrl: "http://127.0.0.1:8420",
+      auth: { admins: [], devMode: false },
     });
-    expect(() => parseConfig({ lisen: {} })).toThrow();
-    expect(() => parseConfig({ ssh: { workDir: "../escape" } })).toThrow();
+    expect(() => parseConfig({ lisen: {} })).toThrow(/lisen/);
+    // Logins become directory names.
+    expect(() => parseConfig({ auth: { admins: ["../escape"] } })).toThrow(/not a GitHub username/);
+  });
+
+  it("refuses the keys that have left the config file, and says where they went", () => {
+    for (const key of ["ssh", "monitor", "agent"]) {
+      expect(() => parseConfig({ [key]: {} })).toThrow(new RegExp(`"${key}" is no longer supported: it is set in the Admin console now`));
+    }
+    expect(() => parseConfig({ dataDir: "/var/lib/slaim" })).toThrow(/"dataDir" is no longer supported: the data directory is the directory slaim is started with/);
+    expect(() => parseConfig({ retentionDays: 365 })).toThrow(/"retentionDays" is no longer supported/);
+    expect(() => parseConfig({ auth: { githubClientId: "Iv1.custom" } })).toThrow(/"auth.githubClientId" is no longer supported: slaim always uses its built-in/);
+    // All of them are named at once.
+    expect(() => parseConfig({ ssh: {}, agent: {} })).toThrow(/"ssh"[^]*"agent"/);
   });
 });
 
 describe("policy agent model", () => {
-  it("defaults to OpenAI gpt-6.2-sol, with the key from the config or the environment", () => {
-    expect(model({}, { OPENAI_API_KEY: "sk-test" })).toMatchObject({ modelId: "gpt-6.2-sol" });
-    expect(model({}, { OPENAI_API_KEY: "sk-test" })!.provider).toContain("openai");
+  const model = (agent: Record<string, unknown>) =>
+    agentModel(testCluster().slaim.settings.update("agent", agent, "admin")) as { provider: string; modelId: string } | null;
+
+  it("defaults to OpenAI gpt-6.2-sol", () => {
+    expect(model({ apiKey: "sk-test" })).toMatchObject({ modelId: "gpt-6.2-sol" });
+    expect(model({ apiKey: "sk-test" })!.provider).toContain("openai");
     expect(model({ apiKey: "sk-test", model: "other-model", baseURL: "http://localhost:1234/v1" })).toMatchObject({ modelId: "other-model" });
   });
 
   it("supports Anthropic as a provider", () => {
-    const m = model({ provider: "anthropic", model: "some-claude-model" }, { ANTHROPIC_API_KEY: "sk-ant-test" });
+    const m = model({ provider: "anthropic", model: "some-claude-model", apiKey: "sk-ant-test" });
     expect(m).toMatchObject({ modelId: "some-claude-model" });
     expect(m!.provider).toContain("anthropic");
-    // Each provider reads its own key.
-    expect(model({ provider: "anthropic", model: "some-claude-model" }, { OPENAI_API_KEY: "sk-test" })).toBeNull();
     // There is no default model for it.
-    expect(() => parseConfig({ agent: { provider: "anthropic" } })).toThrow(/agent\.model is required/);
+    expect(() => model({ provider: "anthropic" })).toThrow(/a model is required/);
   });
 
-  it("is off without a key, and rejects unknown providers", () => {
-    expect(model({})).toBeNull();
-    expect(() => parseConfig({ agent: { provider: "acme" } })).toThrow();
+  it("is off without a key, whatever the environment holds, and rejects unknown providers", () => {
+    process.env.OPENAI_API_KEY = "sk-from-the-environment";
+    process.env.ANTHROPIC_API_KEY = "sk-ant-from-the-environment";
+    try {
+      expect(model({})).toBeNull();
+      expect(model({ provider: "anthropic", model: "some-claude-model" })).toBeNull();
+    } finally {
+      delete process.env.OPENAI_API_KEY;
+      delete process.env.ANTHROPIC_API_KEY;
+    }
+    expect(() => model({ provider: "acme" })).toThrow();
   });
 });

@@ -17,7 +17,7 @@ import { tempDir } from "./helpers.ts";
 class LocalExecutor extends SshExecutor {
   home = tempDir();
   constructor() {
-    super({ keyPath: "/dev/null", workDir: "slaim", controlDir: tempDir() });
+    super({ keyPath: "/dev/null" });
   }
   protected override argv(): string[] {
     return ["perl", "-MPOSIX", "-e", "setsid(); exec @ARGV", "env", `HOME=${this.home}`, "sh"];
@@ -27,11 +27,14 @@ class LocalExecutor extends SshExecutor {
     return this.stream(here, script);
   }
   dir(runDir: string): string {
-    return join(this.home, "slaim/tasks", runDir);
+    return join(this.home, "slaim", runDir);
   }
 }
 
-const here: Target = { host: "localhost", port: null, user: "nobody" };
+const here: Target = { host: "localhost", port: null, user: "nobody", workDir: "slaim" };
+
+/** A run directory as the head makes them: per user, per job. */
+const nested = "users/alice/jobs/3/7-0";
 
 async function until(executor: SshExecutor, dir: string, done: (s: TaskStatus) => boolean): Promise<TaskStatus> {
   for (let i = 0; i < 100; i++) {
@@ -65,23 +68,25 @@ describe("worker scripts on this machine", () => {
   it("runs a task, captures its output and exit code, and serves its files", async () => {
     const executor = new LocalExecutor();
     await executor.startTask(here, {
-      runDir: "7-0",
+      runDir: nested,
       // Quotes, a variable from the environment, a here-document and a subdirectory.
       command: `echo "it's $GREETING" && cat > note.txt <<EOF\nline one\nEOF\nmkdir -p out && echo data > out/result.csv; echo oops >&2; exit 3`,
       env: { GREETING: `hello 'world' "quoted" $HOME`, SLAIM_TASK_ID: "7" },
     });
-    const status = await until(executor, "7-0", (s) => s.state === "exited");
+    const status = await until(executor, nested, (s) => s.state === "exited");
     expect(status).toMatchObject({ state: "exited", exitCode: 3 });
 
     const read = async (path: string) => {
-      const stream = await executor.readFile(here, "7-0", path);
+      const stream = await executor.readFile(here, nested, path);
       return stream && text(stream);
     };
     expect(await read("stdout")).toBe(`it's hello 'world' "quoted" $HOME\n`);
     expect(await read("stderr")).toBe("oops\n");
     expect(await read("out/result.csv")).toBe("data\n");
     expect(await read("missing")).toBeNull();
-    expect(await executor.listFiles(here, "7-0")).toEqual([
+    // The files are where the layout says, under the machine's work directory.
+    expect(readFileSync(join(executor.home, "slaim/users/alice/jobs/3/7-0/out/result.csv"), "utf8")).toBe("data\n");
+    expect(await executor.listFiles(here, nested)).toEqual([
       { path: "note.txt", size: 9 },
       { path: "out/result.csv", size: 5 },
       { path: "stderr", size: 5 },
@@ -92,7 +97,7 @@ describe("worker scripts on this machine", () => {
 
     const archive = join(tempDir(), "task.tgz");
     const chunks: Buffer[] = [];
-    for await (const chunk of (await executor.archive(here, "7-0"))!) chunks.push(chunk as Buffer);
+    for await (const chunk of (await executor.archive(here, nested))!) chunks.push(chunk as Buffer);
     writeFileSync(archive, Buffer.concat(chunks));
     const listing = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" });
     expect(listing).toContain("out/result.csv");
@@ -176,10 +181,10 @@ describe("worker scripts on this machine", () => {
     const killed = await until(executor, "10-0", (s) => s.state !== "running");
     expect(killed.state).toBe("gone"); // no exit code: it did not end by itself
     expect(alive()).toBe("0");
-    expect(existsSync(join(executor.home, "slaim/tasks/10-0/.slaim/exit_code"))).toBe(false);
+    expect(existsSync(join(executor.dir("10-0"), ".slaim/exit_code"))).toBe(false);
 
     expect(await until(executor, "11-0", (s) => s.state === "exited")).toMatchObject({ exitCode: 0 });
-    expect(readFileSync(join(executor.home, "slaim/tasks/11-0/stdout"), "utf8")).toBe("survived\n");
+    expect(readFileSync(join(executor.dir("11-0"), "stdout"), "utf8")).toBe("survived\n");
     // Killing a finished or unknown task does nothing.
     await executor.poll(here, [], ["11-0", "12-0"]);
   });

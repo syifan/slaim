@@ -1,7 +1,9 @@
-import { runDir, type Machine, type Store } from "./db.ts";
+import { runDir, type Job, type Machine, type Store, type Task } from "./db.ts";
 import { targetOf, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import type { PolicyEvent } from "./policy/events.ts";
+
+const dirOf = (t: Task & { job: Job }) => runDir(t.job, t);
 
 export interface MonitorOptions {
   pollIntervalSeconds: number;
@@ -38,14 +40,15 @@ export class Monitor {
   private executor: Executor;
   private dispatcher: Dispatcher;
   private emit: (event: PolicyEvent) => void;
-  private options: MonitorOptions;
+  /** Asked whenever a value is needed, so that a changed setting applies at once. */
+  private options: () => MonitorOptions;
 
   constructor(
     store: Store,
     executor: Executor,
     dispatcher: Dispatcher,
     emit: (event: PolicyEvent) => void,
-    options: MonitorOptions,
+    options: () => MonitorOptions,
   ) {
     this.store = store;
     this.executor = executor;
@@ -57,11 +60,24 @@ export class Monitor {
   /** Ticks now and then periodically. */
   start(): void {
     this.stopped = false;
-    const loop = async () => {
-      await this.requestTick().catch((e) => console.error("monitor tick failed:", e));
-      if (!this.stopped) this.timer = setTimeout(loop, this.options.pollIntervalSeconds * 1000);
-    };
-    void loop();
+    void this.loop();
+  }
+
+  private loop = async (): Promise<void> => {
+    this.timer = null;
+    await this.requestTick().catch((e) => console.error("monitor tick failed:", e));
+    if (!this.stopped) this.wait();
+  };
+
+  private wait(): void {
+    this.timer = setTimeout(this.loop, this.options().pollIntervalSeconds * 1000);
+  }
+
+  /** The poll interval changed: the wait under way, if any, starts over with the new one. */
+  rearm(): void {
+    if (!this.timer) return;
+    clearTimeout(this.timer);
+    this.wait();
   }
 
   /** Stops ticking and waits for the work in flight. */
@@ -100,7 +116,7 @@ export class Monitor {
     }
     this.dispatcher.schedule();
     // After scheduling, so that a job is only reported if it still could not start.
-    for (const jobId of this.store.takeLongWaitingJobs(this.options.longWaitMinutes * 60_000)) {
+    for (const jobId of this.store.takeLongWaitingJobs(this.options().longWaitMinutes * 60_000)) {
       this.emit({ type: "job_waiting_long", jobId });
     }
   }
@@ -149,20 +165,20 @@ export class Monitor {
     // yet: it cannot be polled, and a kill for it would do nothing and be
     // forgotten. Both wait for a poll issued after the start was answered.
     const started = (dir: string) => !this.dispatcher.isStarting(dir);
-    const watched = this.store.runningTasks(machine.name).filter((t) => started(runDir(t)));
+    const watched = this.store.runningTasks(machine.name).filter((t) => started(dirOf(t)));
     const kills = this.store.pendingKills(machine.name).filter(started);
     // Starts answered while the poll is under way may not be in its measurement.
     const issuedAt = Date.now();
     let result;
     try {
-      result = await this.executor.poll(targetOf(machine), watched.map(runDir), kills);
+      result = await this.executor.poll(targetOf(machine), watched.map(dirOf), kills);
     } catch (e) {
       if (!this.store.isRegistered(machine)) return;
       const failures = (this.failedPolls.get(machine.id) ?? 0) + 1;
       this.failedPolls.set(machine.id, failures);
       // Repeated while the machine stays away, so that no running task is
       // ever left on an unreachable machine, e.g. after a crash of the head.
-      if (failures >= this.options.unreachableAfterPolls || machine.status === "unreachable") {
+      if (failures >= this.options().unreachableAfterPolls || machine.status === "unreachable") {
         this.store.loseMachine(machine.name, (e as Error).message);
       }
       return;
@@ -179,7 +195,7 @@ export class Monitor {
       measuredAt: issuedAt,
     });
     for (const before of watched) {
-      const status = result.tasks.get(runDir(before));
+      const status = result.tasks.get(dirOf(before));
       // The task may have been cancelled or lost while the poll was under way.
       const task = this.store.getTask(before.id)!;
       if (!status || task.state !== "running" || task.attempt !== before.attempt) continue;
@@ -212,7 +228,7 @@ export class Monitor {
   private async recover(machine: Machine): Promise<void> {
     if (machine.status === "unreachable") {
       this.store.updateMachine(machine.name, { status: "error", error: "reachable again, but it has not passed a probe yet" });
-    } else if (machine.status !== "error" || Date.now() - (this.reprobedAt.get(machine.id) ?? 0) < this.options.reprobeMinutes * 60_000) {
+    } else if (machine.status !== "error" || Date.now() - (this.reprobedAt.get(machine.id) ?? 0) < this.options().reprobeMinutes * 60_000) {
       return;
     }
     this.reprobedAt.set(machine.id, Date.now());

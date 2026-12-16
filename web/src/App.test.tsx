@@ -17,7 +17,7 @@ test("a change of token starts over: nothing of the old login is shown under the
     const who = (init?.headers as Record<string, string>).authorization === "Bearer token-alice" ? "alice" : "bob";
     switch (`${init?.method} ${String(input)}`) {
       case "GET /api/info":
-        return json({ devMode: false, agentEnabled: true, retentionDays: 365 });
+        return json({ devMode: false, agentEnabled: true });
       case "GET /api/me":
         return json(user(who));
       case "POST /api/tokens":
@@ -63,7 +63,7 @@ test("a change of token starts over: nothing of the old login is shown under the
 
 test("without a token the login screen is shown, and a 401 leads back to it", async () => {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) =>
-    String(input) === "/api/info" ? json({ devMode: true, agentEnabled: false, retentionDays: 365 }) : json({ error: "missing or invalid token" }, 401),
+    String(input) === "/api/info" ? json({ devMode: true, agentEnabled: false }) : json({ error: "missing or invalid token" }, 401),
   );
   setToken("expired");
   renderWholeApp(<App />, "/jobs");
@@ -84,7 +84,7 @@ test("an action that ends after its login is gone reports nothing", async () => 
     const who = (init?.headers as Record<string, string>).authorization === "Bearer token-alice" ? "alice" : "bob";
     switch (`${init?.method} ${String(input)}`) {
       case "GET /api/info":
-        return json({ devMode: false, agentEnabled: true, retentionDays: 365 });
+        return json({ devMode: false, agentEnabled: true });
       case "GET /api/me":
         return json(user(who));
       case "GET /api/tokens":
@@ -109,7 +109,7 @@ test("an action that ends after its login is gone reports nothing", async () => 
 test("a refusal that arrives after its login is gone opens no dialog for the next one", async () => {
   const remove = heldBack();
   const machine = {
-    id: 1, name: "marin-1", host: "marin-1", port: null, sshUser: "slaim", labels: [], capCores: null, capMemoryMb: null, capGpus: null, preference: 0,
+    id: 1, name: "marin-1", host: "marin-1", port: null, sshUser: "slaim", workDir: "slaim", labels: [], capCores: null, capMemoryMb: null, capGpus: null, preference: 0,
     status: "unreachable", draining: true, error: null, os: "linux", arch: "arm64", cores: 8, memoryMb: 1024, gpus: 0, load1: null, freeMemoryMb: null,
     freeDiskMb: null, measuredAt: null, createdAt: 1, capacity: { cores: 8, memoryMb: 1024, gpus: 0 }, runningTasks: 0, usedCores: 0, usedMemoryMb: 0,
     scheduledMemoryMb: 0, usedGpus: 0,
@@ -118,13 +118,13 @@ test("a refusal that arrives after its login is gone opens no dialog for the nex
     const who = (init?.headers as Record<string, string>).authorization === "Bearer token-alice" ? "alice" : "bob";
     switch (`${init?.method} ${String(input)}`) {
       case "GET /api/info":
-        return json({ devMode: false, agentEnabled: true, retentionDays: 365 });
+        return json({ devMode: false, agentEnabled: true });
       case "GET /api/me":
         return json({ ...user(who), isAdmin: true });
       case "GET /api/machines":
         return json([machine]);
       case "GET /api/admin/join":
-        return json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", command: "curl | sudo sh" });
+        return json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", workDir: "slaim", command: "curl | sudo sh" });
       case "DELETE /api/admin/machines/marin-1":
         return remove.pending;
       default:

@@ -6,7 +6,9 @@ import type { OutputFile, PollResult, ProbeResult, TaskSpec, TaskStatus } from "
  * output. Workers have nothing installed, so everything here must work with
  * the tools of a stock Linux or macOS.
  *
- * Layout on a worker, under `$HOME/<workDir>/tasks/<runDir>/`:
+ * Layout on a worker: a task attempt has the directory
+ * `$HOME/<workDir>/users/<user>/jobs/<jobId>/<taskId>-<attempt>/` (the part
+ * after the work directory is the attempt's `runDir`). In it:
  *   stdout, stderr    the task's output; the task's working directory is here
  *   .slaim/pid        the wrapper's pid
  *   .slaim/pgid       the process group of the wrapper and the task
@@ -17,7 +19,7 @@ import type { OutputFile, PollResult, ProbeResult, TaskSpec, TaskStatus } from "
 
 export const sq = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
-const taskRoot = (workDir: string) => `"$HOME"/${sq(workDir)}/tasks`;
+const taskRoot = (workDir: string) => `"$HOME"/${sq(workDir)}`;
 
 function heredoc(path: string, content: string): string {
   const delimiter = `SLAIM_${randomBytes(8).toString("hex")}`;

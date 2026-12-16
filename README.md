@@ -23,16 +23,20 @@ Requires Node.js 24 or newer.
 
     npm install
     npm run build
-    cat > slaim.config.json <<'EOF'
+    mkdir data
+    cat > data/config.json <<'EOF'
     { "auth": { "admins": ["me"], "devMode": true } }
     EOF
-    npm start                 # http://127.0.0.1:8420, log in as "me"
+    npm start -- data         # http://127.0.0.1:8420, log in as "me"
+
+The argument is the data directory (default: the current directory). It holds
+`config.json`, and slaim keeps everything else it stores there too.
 
 `devMode` skips GitHub: anyone who can reach the server can log in as any
 known user. Never use it in a deployment.
 
 During development, `npm run dev` restarts the head on changes (Node runs the
-TypeScript directly) and `npm run dev:web` serves the site with hot reload.
+TypeScript directly, with `./data` as the data directory) and `npm run dev:web` serves the site with hot reload.
 
 ## Deployment
 
@@ -42,14 +46,16 @@ Pick any machine that can SSH to the workers.
 
     git clone https://github.com/syifan/slaim /opt/slaim && cd /opt/slaim
     npm ci && npm run build
-    cp config.example.json /etc/slaim/config.json    # and edit it
+    mkdir -p /var/lib/slaim                             # the data directory
+    cp config.example.json /var/lib/slaim/config.json   # and edit it
 
 Run it as a service, so that it restarts automatically:
 
 - Linux: [deploy/slaim.service](deploy/slaim.service) (systemd)
 - macOS: [deploy/com.slaim.head.plist](deploy/com.slaim.head.plist) (launchd)
 
-On first start the head creates its SSH key pair in the data directory.
+The service starts slaim in its data directory. On first start the head
+creates its database and its SSH key pair there.
 Stopping or restarting the head does not affect running tasks: they run
 detached on the workers, and the head reconciles its database with them when
 it starts.
@@ -62,7 +68,7 @@ tailnet with HTTPS using [Tailscale Serve](https://tailscale.com/kb/1312/serve):
     tailscale serve --bg 8420
 
 This makes it reachable at `https://<head>.<tailnet>.ts.net` for devices on
-the tailnet only. Set `publicUrl` in the config to that URL: workers use it
+the tailnet only. Set `publicUrl` in `config.json` to that URL: workers use it
 to pull inputs, and it appears in the instructions and the join command. A
 reverse proxy works as well. Do not expose slaim to the internet.
 
@@ -71,8 +77,8 @@ reverse proxy works as well. Do not expose slaim to the internet.
 Users log in with GitHub through the OAuth Device Flow: the site shows a
 code and the user enters it at github.com/login/device. slaim ships with the
 client ID of its own OAuth App, so there is nothing to set up. Only GitHub
-users that an admin has added can log in; the first admins are named in the
-config file.
+users that an admin has added can log in; the first admins are named in
+`config.json`.
 
 ### 4. Workers
 
@@ -85,6 +91,12 @@ public key. On macOS, also turn on Remote Login (System Settings > General >
 Sharing). Then register the machine on the Machines page: name, address (if it
 differs from the name), labels, and optionally how much of it slaim may use.
 The head probes it and marks it ready.
+
+A machine gets the SSH user and work directory that are the defaults at that
+moment (Admin > SSH defaults), unless you give it its own. To change them
+later, use "SSH" on the Machines page. That works only while the machine is
+idle: drain it and wait for its tasks. The machine is then probed with the new
+values; files of earlier tasks stay where they were written.
 
 The head uses the system `ssh`, so host aliases from the head account's
 `~/.ssh/config` and Tailscale names work as machine addresses.
@@ -104,56 +116,78 @@ A machine gets tasks only while it is `ready`, which takes a successful probe
 (the probe also measures its load and free memory). If a task cannot be
 started on a machine (for example its disk is full), the machine goes into
 the `error` state with the message shown on the website; the head probes it
-again every `monitor.reprobeMinutes`, and "Probe" on the Machines page does so
+again every few minutes (Admin > Monitor), and "Probe" on the Machines page does so
 at once. A machine that stops answering is `unreachable`; when it answers
 again it is probed before it is used.
 
 ### 5. Policy agent
 
-The agent uses OpenAI's `gpt-6.2-sol` by default: set `OPENAI_API_KEY` in the
-head's environment (or `agent.apiKey` in the config). For Anthropic, set
-`"agent": {"provider": "anthropic", "model": "<model id>"}` and
-`ANTHROPIC_API_KEY`. `agent.baseURL` points either provider at a compatible
-server. Without a key the scheduler works as usual, but requests, intents and
-policies get no answer.
+The agent is off until an admin gives it an API key: Admin > Policy agent.
+It uses OpenAI's `gpt-6.2-sol` by default; choose Anthropic and a model
+there, or point either provider at a compatible server with a base URL.
+"Test connection" makes one small call to the model. The key is write-only:
+the site shows only its last four characters. It is stored in the database
+in plain text, so keep the data directory readable by the head's account
+only. slaim does not read `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` from the
+environment. Without a key the scheduler works as usual, but requests,
+intents and policies get no answer.
 
 ## Configuration
 
-The head takes the path of a JSON config file as its argument (default
-`./slaim.config.json`, or `$SLAIM_CONFIG`). Every key is optional. See
-[config.example.json](config.example.json).
+Only what the head must know before it can start is in a file. Everything
+else is set by admins on the website, kept in the database and applied
+without a restart.
+
+### config.json
+
+    slaim [data-directory]      # default: the current directory
+
+The head reads `config.json` from its data directory. Every key is optional.
+See [config.example.json](config.example.json).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `listen.host`, `listen.port` | `127.0.0.1`, `8420` | Where the HTTP server binds. |
 | `publicUrl` | `http://127.0.0.1:8420` | URL at which users and workers reach the head. Given to tasks as `SLAIM_URL`. |
-| `dataDir` | `./data` | SQLite database, uploaded inputs, the head's SSH key. |
-| `retentionDays` | `365` | How long data is meant to be kept. Deleting expired data is not implemented yet. |
 | `auth.admins` | `[]` | GitHub usernames made admins at every start. |
-| `auth.githubClientId` | slaim's OAuth App | Client ID of a GitHub OAuth App with Device Flow enabled, to use your own. |
 | `auth.devMode` | `false` | Log in as any known user without GitHub. Development only. |
-| `ssh.user` | `slaim` | Default service account on workers; also what the join script creates. |
-| `ssh.workDir` | `slaim` | Task directory on workers, relative to the service account's home. |
-| `ssh.controlDir` | `/tmp/slaim-ssh-<uid>` | Directory for SSH ControlMaster sockets. Keep the path short. |
-| `ssh.extraArgs` | `[]` | Extra arguments for every `ssh` call. |
-| `monitor.pollIntervalSeconds` | `10` | How often workers are polled (one SSH round trip per worker). |
-| `monitor.unreachableAfterPolls` | `3` | Failed polls in a row before a worker's tasks count as lost and are requeued. |
-| `monitor.reprobeMinutes` | `5` | How often a machine on which a task start failed (state `error`) is probed again. |
-| `monitor.longWaitMinutes` | `60` | A job that could not start anything for this long wakes the policy agent. |
-| `agent.provider` | `openai` | `openai` or `anthropic`. |
-| `agent.model` | `gpt-6.2-sol` | Model of the policy agent. Required for `anthropic`. |
-| `agent.baseURL` | the provider's | Base URL of a compatible server, e.g. an OpenAI-compatible one. |
-| `agent.apiKey` | `$OPENAI_API_KEY` or `$ANTHROPIC_API_KEY` | API key. |
-| `agent.maxSteps` | `20` | Upper bound on model calls in one agent run. |
 
-Scheduler parameters (slow start, memory margin, load factor) are not in the
-config file: admins set them on the admin page and the policy agent may tune
-them.
+Keys of earlier versions (`dataDir`, `retentionDays`, `auth.githubClientId`,
+`ssh`, `monitor`, `agent`) are refused at start-up with a message that says
+what became of them.
+
+The data directory holds:
+
+| Path | What |
+| --- | --- |
+| `config.json` | The file above. |
+| `slaim.db` | The SQLite database: jobs, machines, users, settings. |
+| `id_ed25519`, `id_ed25519.pub` | The head's SSH key pair. |
+| `users/<user>/jobs/<job>/inputs/` | The input files uploaded for a job. `<user>` is the GitHub login in lower case. |
+| `staging/` | Uploads in progress. |
+
+### Admin console
+
+The Admin page, for admins only:
+
+| Tab | Settings |
+| --- | --- |
+| Users | Who may log in, who is an admin, core quotas. |
+| Scheduler | Slow start, memory margin, load factor. The policy agent may tune these too. |
+| Policy agent | Policies in plain language; the agent's provider, model, base URL, API key and maximum steps per run. |
+| Monitor | Poll interval (default 10 s), failed polls before a worker is unreachable and its tasks are requeued (3), minutes between probes of a machine in the `error` state (5), minutes a job waits before the agent is told (60). |
+| SSH defaults | SSH user (`slaim`) and work directory (`slaim`, relative to that user's home) of newly added machines, and extra arguments for every `ssh` call. |
+| Audit log | Who changed which setting when, from what to what. Also records changes to a machine's SSH settings. |
+
+The policy agent cannot change these settings, apart from the scheduler
+parameters.
 
 ## How tasks run
 
 Each task runs as `sh` in its own directory on a worker,
-`~/slaim/tasks/<task>-<attempt>/`, with `stdout` and `stderr` captured there.
+`~/<workDir>/users/<user>/jobs/<job>/<task>-<attempt>/` (`<workDir>` is the
+machine's work directory, `slaim` by default), with `stdout` and `stderr`
+captured there.
 A small wrapper records the exit code and samples the memory of the task's
 process group (VmHWM from `/proc` on Linux, RSS from `ps` on macOS). Memory
 limits are not enforced; the scheduler learns from the measured peaks.
@@ -175,6 +209,7 @@ Source layout:
 | `src/executor/` | What the head does on workers: `SshExecutor`, the sh scripts it runs, `FakeExecutor`. |
 | `src/policy/` | Event filter and coalescing, the agent and its tools. |
 | `src/api.ts`, `src/auth.ts` | REST API, GitHub device flow and tokens. |
+| `src/config.ts`, `src/settings.ts` | The start-up config file; the settings admins edit on the website. |
 | `src/db.ts` | SQLite schema and data access. |
 | `web/` | The website (Vite + React, Mantine, TanStack Query). |
 

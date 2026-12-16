@@ -1,7 +1,6 @@
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import type { AddressInfo } from "node:net";
-import { join } from "node:path";
 import { promisify } from "node:util";
 import { serve, type ServerType } from "@hono/node-server";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -46,23 +45,15 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     const server = serve({ fetch: (req) => slaim.app.fetch(req), hostname: host, port: 0 });
     await new Promise((resolve) => server.once("listening", resolve));
     const port = (server.address() as AddressInfo).port;
-    const config = parseConfig({
-      dataDir,
-      publicUrl: `http://host.docker.internal:${port}`,
-      auth: { admins: ["admin"], devMode: true },
-      monitor: { pollIntervalSeconds: 0.5, unreachableAfterPolls: 2 },
-    });
+    const config = parseConfig({ publicUrl: `http://host.docker.internal:${port}`, auth: { admins: ["admin"], devMode: true } });
     const key = ensureHeadKey(dataDir);
     slaim = createSlaim(config, {
-      executor: new SshExecutor({
-        keyPath: key.keyPath,
-        workDir: config.ssh.workDir,
-        controlDir: join(dataDir, "cm"),
-        extraArgs: ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"],
-      }),
-      model: null,
+      dataDir,
+      executor: new SshExecutor({ keyPath: key.keyPath, extraArgs: () => slaim.settings.get("ssh").extraArgs }),
       headPublicKey: key.publicKey,
     });
+    slaim.settings.update("monitor", { pollIntervalSeconds: 0.5, unreachableAfterPolls: 2 }, "admin");
+    slaim.settings.update("ssh", { extraArgs: ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"] }, "admin");
     slaim.start();
     return { slaim, server, url: `http://127.0.0.1:${port}` };
   }

@@ -2,7 +2,9 @@
 <!--
   launchd template for the slaim head on macOS.
 
-  Replace /opt/slaim, /usr/local/bin/node and the config path with yours, then:
+  The head runs in its data directory, /opt/slaim/data here: it holds
+  config.json, the database, the head's SSH key and the users' files.
+  Replace /opt/slaim, /opt/slaim/data and /usr/local/bin/node with yours, then:
 
     sudo cp deploy/com.slaim.head.plist /Library/LaunchDaemons/
     sudo launchctl bootstrap system /Library/LaunchDaemons/com.slaim.head.plist
@@ -18,17 +20,11 @@
   <array>
     <string>/usr/local/bin/node</string>
     <string>/opt/slaim/dist/main.js</string>
-    <string>/opt/slaim/slaim.config.json</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/opt/slaim</string>
+  <string>/opt/slaim/data</string>
   <key>UserName</key>
   <string>REPLACE_WITH_USER</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>OPENAI_API_KEY</key>
-    <string>REPLACE_OR_REMOVE</string>
-  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

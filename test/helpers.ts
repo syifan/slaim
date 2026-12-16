@@ -2,7 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LanguageModel } from "ai";
-import { createSlaim, type Slaim } from "../src/app.ts";
+import { createSlaim, type Dependencies, type Slaim } from "../src/app.ts";
 import { parseConfig, type Config } from "../src/config.ts";
 import { FakeExecutor } from "../src/executor/fake.ts";
 
@@ -10,6 +10,7 @@ export interface TestCluster {
   slaim: Slaim;
   executor: FakeExecutor;
   config: Config;
+  dataDir: string;
   /** Calls the API as `user` (logged in through dev mode) and returns status and parsed body. */
   api(user: string | null, method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<{ status: number; body: any }>;
   /** Registers a fake worker as a ready machine. */
@@ -22,17 +23,32 @@ export const tempDir = () => mkdtempSync(join(tmpdir(), "slaim-test-"));
 
 /** A head with a fake executor; users `admin` (admin), `alice` and `bob` exist. */
 export function testCluster(
-  options: { dataDir?: string; model?: LanguageModel | null; executor?: FakeExecutor; fetch?: typeof fetch; config?: Record<string, unknown> } = {},
+  options: {
+    dataDir?: string;
+    /** A fake model: the agent is on, without an API key. */
+    model?: LanguageModel | null;
+    /** In place of `model`: makes the agent's model from its settings, as the real head does. */
+    agentModel?: Dependencies["agentModel"];
+    executor?: FakeExecutor;
+    fetch?: typeof fetch;
+    config?: Record<string, unknown>;
+    /** The monitor's settings, in place of the tests' own (a machine is unreachable after two failed polls). */
+    monitor?: Record<string, unknown>;
+  } = {},
 ): TestCluster {
-  const config = parseConfig({
-    dataDir: options.dataDir ?? tempDir(),
-    publicUrl: "http://head.test",
-    auth: { admins: ["admin"], devMode: true },
-    monitor: { unreachableAfterPolls: 2 },
-    ...options.config,
-  });
+  const config = parseConfig({ publicUrl: "http://head.test", auth: { admins: ["admin"], devMode: true }, ...options.config });
+  const dataDir = options.dataDir ?? tempDir();
   const executor = options.executor ?? new FakeExecutor();
-  const slaim = createSlaim(config, { executor, model: options.model ?? null, headPublicKey: "ssh-ed25519 AAAATEST slaim-head", fetch: options.fetch });
+  const { model } = options;
+  const slaim = createSlaim(config, {
+    dataDir,
+    executor,
+    // By default the real rule applies: the agent is on only with an API key.
+    agentModel: options.agentModel ?? (model ? () => model : undefined),
+    headPublicKey: "ssh-ed25519 AAAATEST slaim-head",
+    fetch: options.fetch,
+  });
+  if (options.monitor || slaim.store.getParam("monitor") === undefined) slaim.store.setParam("monitor", options.monitor ?? { unreachableAfterPolls: 2 });
   slaim.store.upsertUser("alice", false);
   slaim.store.upsertUser("bob", false);
 
@@ -59,6 +75,7 @@ export function testCluster(
     slaim,
     executor,
     config,
+    dataDir,
     api,
     async addMachine(name, probe, extra = {}) {
       executor.addWorker(name, probe);
@@ -71,6 +88,9 @@ export function testCluster(
     },
   };
 }
+
+/** The run directory of a task attempt such as "1-0", by default of alice's job 1. */
+export const dir = (attempt: string, jobId = 1, user = "alice") => `users/${user}/jobs/${jobId}/${attempt}`;
 
 /** A job of `n` tasks, each `./sim --seed <i>`, declaring 1 core and 1000 MB unless overridden. */
 export const job = (n: number, overrides: Record<string, unknown> = {}) => ({

@@ -15,7 +15,7 @@
     "build": "tsc -p tsconfig.build.json && vite build web",
     "build:server": "tsc -p tsconfig.build.json",
     "build:web": "vite build web",
-    "dev": "node --watch src/main.ts",
+    "dev": "node --watch src/main.ts data",
     "dev:web": "vite web",
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit && tsc --noEmit -p web",

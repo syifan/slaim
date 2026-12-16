@@ -8,11 +8,8 @@ import type { Executor, OutputFile, PollResult, ProbeResult, Target, TaskSpec } 
 export interface SshOptions {
   /** Private key of the head. */
   keyPath: string;
-  /** Task directory on workers, relative to the SSH user's home. */
-  workDir: string;
-  /** Directory for ControlMaster sockets. Socket paths are limited to about 100 characters. */
-  controlDir?: string;
-  extraArgs?: string[];
+  /** Extra arguments for every ssh invocation; asked each time, so a change applies to the next command. */
+  extraArgs?: () => string[];
   /** Kills a command (other than a file stream) that takes longer. */
   timeoutMs?: number;
 }
@@ -38,7 +35,8 @@ interface ScriptResult {
  * rather than one handshake.
  */
 export class SshExecutor implements Executor {
-  private controlDir: string;
+  /** ControlMaster sockets. Socket paths are limited to about 100 characters, so the directory is short and fixed. */
+  private controlDir = `/tmp/slaim-ssh-${userInfo().uid}`;
   private targets = new Map<string, Target>();
   private sessions = new Map<string, { active: number; waiting: (() => void)[] }>();
 
@@ -46,7 +44,6 @@ export class SshExecutor implements Executor {
 
   constructor(options: SshOptions) {
     this.options = options;
-    this.controlDir = options.controlDir ?? `/tmp/slaim-ssh-${userInfo().uid}`;
     mkdirSync(this.controlDir, { recursive: true, mode: 0o700 });
   }
 
@@ -63,7 +60,7 @@ export class SshExecutor implements Executor {
       "-o", "ControlPersist=120",
       "-i", this.options.keyPath,
       ...(target.port ? ["-p", String(target.port)] : []),
-      ...(this.options.extraArgs ?? []),
+      ...(this.options.extraArgs?.() ?? []),
       ...sshArgs,
       "-l", target.user,
       target.host,
@@ -161,28 +158,28 @@ export class SshExecutor implements Executor {
 
   /** Whether the task directory, or a file in it, exists. */
   private async exists(target: Target, runDir: string, path?: string): Promise<boolean> {
-    const r = await this.run(target, scripts.existsScript(this.options.workDir, runDir, path));
+    const r = await this.run(target, scripts.existsScript(target.workDir, runDir, path));
     if (r.code !== 0 && r.code !== scripts.NOT_FOUND) throw new Error(`reading from ${target.host} failed: ${r.stderr.trim()}`);
     return r.code === 0;
   }
 
   async probe(target: Target): Promise<ProbeResult> {
-    return scripts.parseProbe(await this.runOk(target, scripts.probeScript(this.options.workDir)));
+    return scripts.parseProbe(await this.runOk(target, scripts.probeScript(target.workDir)));
   }
 
   async startTask(target: Target, spec: TaskSpec, stillWanted = () => true): Promise<boolean> {
-    const r = await this.run(target, scripts.startScript(this.options.workDir, spec), stillWanted);
+    const r = await this.run(target, scripts.startScript(target.workDir, spec), stillWanted);
     if (r === null) return false;
     this.ok(target, r);
     return true;
   }
 
   async poll(target: Target, watch: string[], kill: string[]): Promise<PollResult> {
-    return scripts.parsePoll(await this.runOk(target, scripts.pollScript(this.options.workDir, watch, kill)));
+    return scripts.parsePoll(await this.runOk(target, scripts.pollScript(target.workDir, watch, kill)));
   }
 
   async listFiles(target: Target, runDir: string): Promise<OutputFile[] | null> {
-    const r = await this.run(target, scripts.listScript(this.options.workDir, runDir));
+    const r = await this.run(target, scripts.listScript(target.workDir, runDir));
     if (r.code === scripts.NOT_FOUND) return null;
     if (r.code !== 0) throw new Error(`listing files on ${target.host} failed: ${r.stderr.trim()}`);
     return scripts.parseList(r.stdout);
@@ -190,12 +187,12 @@ export class SshExecutor implements Executor {
 
   async readFile(target: Target, runDir: string, path: string): Promise<Readable | null> {
     if (!(await this.exists(target, runDir, path))) return null;
-    return this.stream(target, scripts.catScript(this.options.workDir, runDir, path));
+    return this.stream(target, scripts.catScript(target.workDir, runDir, path));
   }
 
   async archive(target: Target, runDir: string): Promise<Readable | null> {
     if (!(await this.exists(target, runDir))) return null;
-    return this.stream(target, scripts.archiveScript(this.options.workDir, runDir));
+    return this.stream(target, scripts.archiveScript(target.workDir, runDir));
   }
 
   /** Closes the ControlMaster connections. */

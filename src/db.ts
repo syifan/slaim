@@ -1,3 +1,4 @@
+import { chmodSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { DEFAULT_PARAMS, type SchedulerParams } from "./scheduler.ts";
 
@@ -27,6 +28,7 @@ CREATE TABLE IF NOT EXISTS machines (
   host TEXT NOT NULL,
   port INTEGER,
   sshUser TEXT NOT NULL,
+  workDir TEXT NOT NULL,                    -- relative to the SSH user's home
   labels TEXT NOT NULL DEFAULT '[]',
   capCores REAL, capMemoryMb REAL, capGpus INTEGER,
   preference INTEGER NOT NULL DEFAULT 0,    -- higher is used first
@@ -105,6 +107,14 @@ CREATE TABLE IF NOT EXISTS params (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS audit_log (     -- changes admins made to settings
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  user TEXT NOT NULL,
+  key TEXT NOT NULL,
+  oldValue TEXT NOT NULL,
+  newValue TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS agent_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   startedAt INTEGER NOT NULL,
@@ -149,6 +159,8 @@ export interface Machine {
   host: string;
   port: number | null;
   sshUser: string;
+  /** Where slaim keeps its files on the machine, relative to the SSH user's home. */
+  workDir: string;
   labels: string[];
   capCores: number | null;
   capMemoryMb: number | null;
@@ -260,6 +272,16 @@ export interface AgentLogEntry {
   reason: string;
 }
 
+/** One change an admin made to a setting; the values are as shown, a secret masked. */
+export interface AuditEntry {
+  id: number;
+  at: number;
+  user: string;
+  key: string;
+  oldValue: string;
+  newValue: string;
+}
+
 export interface NewJob {
   user: string;
   name: string;
@@ -302,8 +324,16 @@ export function capacity(m: Machine): { cores: number; memoryMb: number; gpus: n
   };
 }
 
-/** Where a task attempt lives on its worker, under the work directory. */
-export const runDir = (t: { id: number; attempt: number }) => `${t.id}-${t.attempt}`;
+/**
+ * Where a job's files are, on the head (under the data directory) and on
+ * workers (under the work directory): one directory per user, in it one per
+ * job. The user's part is the login in lower case, so that a user has one
+ * directory however the login is spelled.
+ */
+export const jobDir = (job: Pick<Job, "id" | "user">) => `users/${userKey(job.user)}/jobs/${job.id}`;
+
+/** Where a task attempt lives on its worker, under the work directory. It also identifies the attempt. */
+export const runDir = (job: Pick<Job, "id" | "user">, t: { id: number; attempt: number }) => `${jobDir(job)}/${t.id}-${t.attempt}`;
 
 const WAITING = "('pending', 'lost')";
 
@@ -318,6 +348,8 @@ export class Store {
 
   constructor(path: string) {
     this.db = new DatabaseSync(path);
+    // The settings hold the policy agent's API key: the file is for the head's account only.
+    chmodSync(path, 0o600);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA);
   }
@@ -436,10 +468,10 @@ export class Store {
     return r && this.toMachine(r);
   }
 
-  addMachine(m: Pick<Machine, "name" | "host" | "port" | "sshUser" | "labels" | "preference" | "capCores" | "capMemoryMb" | "capGpus">): void {
+  addMachine(m: Pick<Machine, "name" | "host" | "port" | "sshUser" | "workDir" | "labels" | "preference" | "capCores" | "capMemoryMb" | "capGpus">): void {
     this.run(
-      "INSERT INTO machines (name, host, port, sshUser, labels, preference, capCores, capMemoryMb, capGpus, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      m.name, m.host, m.port, m.sshUser, JSON.stringify(m.labels), m.preference, m.capCores, m.capMemoryMb, m.capGpus, Date.now(),
+      "INSERT INTO machines (name, host, port, sshUser, workDir, labels, preference, capCores, capMemoryMb, capGpus, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      m.name, m.host, m.port, m.sshUser, m.workDir, JSON.stringify(m.labels), m.preference, m.capCores, m.capMemoryMb, m.capGpus, Date.now(),
     );
   }
 
@@ -557,9 +589,11 @@ export class Store {
    */
   cancelJob(id: number): void {
     this.transaction(() => {
+      const job = this.getJob(id);
+      if (!job) return;
       const now = Date.now();
       this.run("UPDATE jobs SET cancelled = 1 WHERE id = ?", id);
-      for (const t of this.listTasks({ jobId: id, state: "running", limit: -1 })) this.addKill(t.machine!, runDir(t));
+      for (const t of this.listTasks({ jobId: id, state: "running", limit: -1 })) this.addKill(t.machine!, runDir(job, t));
       this.run(
         `UPDATE tasks SET state = 'cancelled', finishedAt = ? WHERE jobId = ? AND state IN ('pending', 'lost', 'running')`,
         now, id,
@@ -650,7 +684,7 @@ export class Store {
     return this.transaction(() => {
       const t = this.getTask(attempt.id);
       if (!t || t.state !== "running" || t.attempt !== attempt.attempt) return false;
-      if (opts.kill) this.addKill(t.machine!, runDir(t));
+      if (opts.kill) this.addKill(t.machine!, runDir(this.getJob(t.jobId)!, t));
       this.run(
         "UPDATE tasks SET state = 'lost', machine = NULL, attempt = attempt + 1, placedAt = NULL, startedAt = NULL WHERE id = ?",
         t.id,
@@ -801,18 +835,35 @@ export class Store {
     return expired;
   }
 
+  /** A stored JSON value: the scheduler's parameters, or a section of the admins' settings (settings.ts). */
+  getParam(key: string): unknown {
+    const row = this.get<{ value: string }>("SELECT value FROM params WHERE key = ?", key);
+    return row && JSON.parse(row.value);
+  }
+
+  setParam(key: string, value: unknown): void {
+    this.run("INSERT INTO params (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, JSON.stringify(value));
+  }
+
   getParams(): SchedulerParams {
-    const row = this.get<{ value: string }>("SELECT value FROM params WHERE key = 'scheduler'");
-    return { ...DEFAULT_PARAMS, ...(row ? JSON.parse(row.value) : {}) };
+    return { ...DEFAULT_PARAMS, ...(this.getParam("scheduler") as Partial<SchedulerParams> | undefined) };
   }
 
   setParams(changes: Partial<SchedulerParams>): SchedulerParams {
     const params = { ...this.getParams(), ...changes };
-    this.run(
-      "INSERT INTO params (key, value) VALUES ('scheduler', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-      JSON.stringify(params),
-    );
+    this.setParam("scheduler", params);
     return params;
+  }
+
+  // ---- audit log
+
+  addAudit(user: string, key: string, oldValue: string, newValue: string): void {
+    this.run("INSERT INTO audit_log (at, user, key, oldValue, newValue) VALUES (?, ?, ?, ?, ?)", Date.now(), user, key, oldValue, newValue);
+  }
+
+  /** Newest first. */
+  listAudit(limit: number): AuditEntry[] {
+    return this.all<AuditEntry>("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", limit);
   }
 
   // ---- policy agent runs and log
