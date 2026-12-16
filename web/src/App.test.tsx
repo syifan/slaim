@@ -71,6 +71,32 @@ test("without a token the login screen is shown, and a 401 leads back to it", as
   expect(screen.getByRole("button", { name: "Dev login" })).toBeTruthy();
 });
 
+test("whether the policy agent is on is read again now and then: another admin may change it", async () => {
+  let agentEnabled = false;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    switch (`${init?.method} ${String(input)}`) {
+      case "GET /api/info":
+        return json({ devMode: false, agentEnabled });
+      case "GET /api/me":
+        return json(user("alice"));
+      default:
+        return json([]);
+    }
+  });
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    setToken("token-alice");
+    renderWholeApp(<App />, "/agent");
+    expect(await screen.findByText("The policy agent is off")).toBeTruthy();
+    agentEnabled = true; // an admin sets a key elsewhere
+    await act(() => vi.advanceTimersByTimeAsync(31_000));
+    await waitFor(() => expect(screen.queryByText("The policy agent is off")).toBeNull());
+    expect(screen.getByText("enabled")).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 /** Answers held back until the test releases them, to make them arrive after a change of login. */
 function heldBack() {
   let release: (response: Response) => void = () => {};

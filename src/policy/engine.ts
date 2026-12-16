@@ -18,7 +18,8 @@ export class PolicyEngine {
 
   /**
    * @param agent the agent as configured at this moment, or null if it is off. It is asked for
-   *   every event and every run, so turning the agent on or off applies at once.
+   *   every event and at the start of every run, so a change of its settings (also turning it
+   *   on or off) applies from the next run. A run in progress finishes as it started.
    * @param onChange called after each run, since the agent may have changed scheduler parameters.
    */
   constructor(agent: () => AgentRunner | null, onChange: () => void) {

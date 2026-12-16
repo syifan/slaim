@@ -154,6 +154,44 @@ describe("the policy agent's API key", () => {
     expect((await c.api("alice", "GET", "/api/requests/1")).body).toMatchObject({ status: "declined", resolution: "cannot do that" });
   });
 
+  it("applies from the next run: a run in progress finishes, and its requests get no second run", async () => {
+    const resolve = (requestId: number) => ({
+      ...answer,
+      content: [{ type: "tool-call" as const, toolCallId: "c", toolName: "resolve_request", input: JSON.stringify({ requestId, status: "done", reason: "ok" }) }],
+      finishReason: { unified: "tool-calls" as const, raw: undefined },
+    });
+    let release!: () => void;
+    const thinking = new Promise<void>((r) => (release = r));
+    const steps = [resolve(1), answer, resolve(2), answer];
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        if (steps.length === 4) await thinking; // the first run is held at its first step
+        return steps.shift()!;
+      },
+    });
+    const c = testCluster({ agentModel: (agent) => (agent.apiKey ? model : null) });
+    const key = (apiKey: string | null) => c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey });
+    await key(KEY);
+    await c.api("alice", "POST", "/api/requests", { text: "first" });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(model.doGenerateCalls).toHaveLength(1); // the run is under way
+
+    // The key is removed and set again while the run is at work: request 1, still open, is handed over once more.
+    await key(null);
+    await c.api("alice", "POST", "/api/requests", { text: "second, while the agent is off" });
+    await key(KEY);
+    release();
+    await c.slaim.policy.idle();
+
+    // The run in progress finished; one more run answered only what was still open.
+    expect((await c.api("alice", "GET", "/api/requests/1")).body.status).toBe("done");
+    expect((await c.api("alice", "GET", "/api/requests/2")).body.status).toBe("done");
+    const runs = c.slaim.store.listAgentRuns(10).reverse();
+    expect(runs.map((r) => (r.events as { requestId: number }[]).map((e) => e.requestId))).toEqual([[1], [2]]);
+    expect(runs.every((r) => r.error === null)).toBe(true);
+    expect(model.doGenerateCalls).toHaveLength(4);
+  });
+
   it("tests the connection with one call to the model and reports the outcome", async () => {
     const good = new MockLanguageModelV4({ doGenerate: async () => answer });
     const c = testCluster({ model: good });
@@ -359,6 +397,30 @@ describe("a machine's SSH settings", () => {
     expect((await oldProbe).status).toBe(409); // "ready" for the old account is not said of the new one
     await oldPoll;
     expect(c.slaim.store.getMachine("m1")).toEqual(afterEdit);
+  });
+
+  it("make a late answer worthless also when the old values have been set again", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    let answerOld!: () => void;
+    const held = new Promise<void>((resolve) => (answerOld = resolve));
+    const realProbe = c.executor.probe.bind(c.executor);
+    let probes = 0;
+    // Only the first probe, of the first account, gets an answer, and late; the machine is down after it.
+    c.executor.probe = async (target) => {
+      if (probes++ > 0) throw new Error("connection refused");
+      await held;
+      return realProbe(target);
+    };
+    const edit = (sshUser: string) => c.api("admin", "POST", "/api/admin/machines/m1/ssh", { sshUser });
+    const oldProbe = c.api("admin", "POST", "/api/admin/machines/m1/probe");
+    await new Promise((r) => setTimeout(r, 10));
+    expect((await edit("other")).body.status).toBe("unprobed");
+    expect((await edit("slaim")).body).toMatchObject({ sshUser: "slaim", status: "unprobed", error: "connection refused" });
+
+    answerOld();
+    expect((await oldProbe).status).toBe(409);
+    expect(c.slaim.store.getMachine("m1")).toMatchObject({ sshUser: "slaim", status: "unprobed", error: "connection refused" });
   });
 
   it("make a late failure of a poll of the old account count for nothing", async () => {

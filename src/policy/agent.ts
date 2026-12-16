@@ -42,8 +42,15 @@ function prompt(store: Store, events: PolicyEvent[]): string {
 /**
  * One run of the policy agent over a batch of events. The run, the agent's
  * summary and every change it makes are recorded in the database.
+ *
+ * A request can be handed over more than once, e.g. again when the agent is
+ * turned on while an earlier run is still at work on it. One that has been
+ * answered by the time its turn comes is left out, and nothing runs if no
+ * event is left.
  */
 export async function runAgent(store: Store, model: LanguageModel, events: PolicyEvent[], options: { maxSteps: number; apiKey?: string | undefined }): Promise<void> {
+  events = events.filter((e) => e.type !== "request_submitted" || store.getRequest(e.requestId)?.status === "open");
+  if (events.length === 0) return;
   const runId = store.startAgentRun(events);
   try {
     const result = await generateText({

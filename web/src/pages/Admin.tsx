@@ -183,7 +183,7 @@ const DEFAULT_OPENAI_MODEL = "gpt-6.2-sol";
 function AgentForm({ agent }: { agent: Settings["agent"] }) {
   const [form, setForm] = useState({ provider: agent.provider, model: agent.model ?? "", baseURL: agent.baseURL ?? "", maxSteps: String(agent.maxSteps), apiKey: "" });
   const save = useSaveSettings("agent", "Policy agent settings saved");
-  const removeKey = useSaveSettings("agent", "API key removed: the policy agent is off");
+  const removeKey = useSaveSettings("agent", "API key removed: the policy agent starts no more runs");
   // Not an action with a notification: the answer stays on the page, next to the settings it is about.
   const test = useMutation({ mutationFn: () => api<{ ok: boolean; error?: string }>("POST", `${SETTINGS}/agent/test`) });
   const set = (change: Partial<typeof form>) => setForm((current) => ({ ...current, ...change }));
@@ -249,7 +249,7 @@ function AgentForm({ agent }: { agent: Settings["agent"] }) {
               onClick={() =>
                 confirmDestructive({
                   title: "Remove the API key?",
-                  message: "The policy agent is turned off: requests, intents and policies get no answer until a key is set again.",
+                  message: "The policy agent starts no more runs: requests, intents and policies get no answer until a key is set again. A run in progress finishes.",
                   confirmLabel: "Remove key",
                   onConfirm: () => removeKey.mutate({ apiKey: null }),
                 })
@@ -270,7 +270,7 @@ function AgentForm({ agent }: { agent: Settings["agent"] }) {
 function Agent() {
   const settings = useSettings();
   return (
-    <Section title="Model" hint="The model behind the policy agent. A change applies at once; setting or removing the API key turns the agent on or off.">
+    <Section title="Model" hint="The model behind the policy agent. A change applies from the agent's next run, also setting or removing the API key, which turns the agent on or off; a run in progress finishes with the settings it started with.">
       <QueryError error={settings.error} updatedAt={settings.dataUpdatedAt} />
       {/* The form starts over from what the server holds whenever that changes, e.g. after a save. */}
       {settings.data && <AgentForm key={JSON.stringify(settings.data.agent)} agent={settings.data.agent} />}
@@ -349,7 +349,7 @@ function SshDefaults() {
 function AuditLog() {
   const entries = useApiQuery<AuditEntry[]>(AUDIT, { poll: POLL.slow });
   return (
-    <Section title="Audit log" hint="Every change admins made to the settings on this page and to a machine's SSH settings, newest first.">
+    <Section title="Audit log" hint="Changes admins made to the scheduler parameters, to the policy agent's model settings, to the monitor and SSH defaults, and to a machine's SSH settings, newest first. Changes of users and policies are not recorded here.">
       <DataTable
         rows={entries.data}
         error={entries.error} updatedAt={entries.dataUpdatedAt}

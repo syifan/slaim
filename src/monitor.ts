@@ -30,6 +30,8 @@ export class Monitor {
   /** Failed polls in a row, and when a machine in the `error` state was last probed by a tick; both by machine id. */
   private failedPolls = new Map<number, number>();
   private reprobedAt = new Map<number, number>();
+  /** Counts the changes of how a machine is reached (`forget`), by machine id. */
+  private generations = new Map<number, number>();
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
   /** The tick in progress, and the one that follows it if any was requested meanwhile. */
@@ -109,18 +111,23 @@ export class Monitor {
   }
 
   /**
-   * True while the machine is registered and reached as it was when
-   * `machine` was read. An answer to a probe or poll that was sent to
-   * another account or work directory says nothing about the machine as it
-   * is now.
+   * To be called when a probe or poll of the machine is sent. The result
+   * says whether the answer still applies when it arrives: the machine is
+   * still registered, and how it is reached was not changed meanwhile. An
+   * answer from another account or work directory says nothing about the
+   * machine as it is now, also if the old values have been set again since.
    */
-  private unchanged(machine: Machine): boolean {
-    const now = this.store.getMachine(machine.name);
-    return now?.id === machine.id && JSON.stringify(targetOf(now)) === JSON.stringify(targetOf(machine));
+  private issue(machine: Machine): () => boolean {
+    const generation = this.generations.get(machine.id);
+    return () => this.store.isRegistered(machine) && this.generations.get(machine.id) === generation;
   }
 
-  /** How the machine is reached was changed: what was counted against it no longer applies. */
+  /**
+   * How the machine is reached was changed: answers to what was sent before
+   * are dropped, and what was counted against the machine no longer applies.
+   */
   forget(machine: Pick<Machine, "id">): void {
+    this.generations.set(machine.id, (this.generations.get(machine.id) ?? 0) + 1);
     this.failedPolls.delete(machine.id);
     this.reprobedAt.delete(machine.id);
   }
@@ -149,6 +156,7 @@ export class Monitor {
   async probe(machine: Machine): Promise<Machine | null> {
     let found;
     let failure: string | null = null;
+    const applies = this.issue(machine);
     const issuedAt = Date.now();
     try {
       found = await this.executor.probe(targetOf(machine));
@@ -156,7 +164,7 @@ export class Monitor {
     } catch (e) {
       failure = (e as Error).message;
     }
-    if (!this.unchanged(machine)) return null;
+    if (!applies()) return null;
     if (failure !== null || !found) {
       this.store.updateMachine(machine.name, { error: failure });
     } else {
@@ -186,12 +194,13 @@ export class Monitor {
     const watched = this.store.runningTasks(machine.name).filter((t) => started(dirOf(t)));
     const kills = this.store.pendingKills(machine.name).filter(started);
     // Starts answered while the poll is under way may not be in its measurement.
+    const applies = this.issue(machine);
     const issuedAt = Date.now();
     let result;
     try {
       result = await this.executor.poll(targetOf(machine), watched.map(dirOf), kills);
     } catch (e) {
-      if (!this.unchanged(machine)) return;
+      if (!applies()) return;
       const failures = (this.failedPolls.get(machine.id) ?? 0) + 1;
       this.failedPolls.set(machine.id, failures);
       // Repeated while the machine stays away, so that no running task is
@@ -204,7 +213,7 @@ export class Monitor {
     // The machine was removed during the poll (and perhaps another one
     // registered under its name), or its account or work directory was
     // changed: the answer is about a machine we no longer have.
-    if (!this.unchanged(machine)) return;
+    if (!applies()) return;
     this.failedPolls.delete(machine.id);
     this.store.clearKills(machine.name, kills);
     this.store.updateMachine(machine.name, {

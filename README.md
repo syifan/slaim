@@ -130,7 +130,9 @@ the site shows only its last four characters. It is stored in the database
 in plain text, so keep the data directory readable by the head's account
 only. slaim does not read `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` from the
 environment. Without a key the scheduler works as usual, but requests,
-intents and policies get no answer.
+intents and policies get no answer. A change of these settings, also setting
+or removing the key, applies from the agent's next run; a run in progress
+finishes with the settings it started with.
 
 ## Configuration
 
@@ -177,7 +179,7 @@ The Admin page, for admins only:
 | Policy agent | Policies in plain language; the agent's provider, model, base URL, API key and maximum steps per run. |
 | Monitor | Poll interval (default 10 s), failed polls before a worker is unreachable and its tasks are requeued (3), minutes between probes of a machine in the `error` state (5), minutes a job waits before the agent is told (60). |
 | SSH defaults | SSH user (`slaim`) and work directory (`slaim`, relative to that user's home) of newly added machines, and extra arguments for every `ssh` call. |
-| Audit log | Who changed which setting when, from what to what. Also records changes to a machine's SSH settings. |
+| Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings, monitor settings, SSH defaults, and a machine's SSH settings. Changes of users and policies are not recorded. |
 
 The policy agent cannot change these settings, apart from the scheduler
 parameters.

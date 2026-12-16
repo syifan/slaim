@@ -159,8 +159,9 @@ Two layers.
 - Model: OpenAI `gpt-6.2-sol` by default; provider, model, base URL and API
   key are set in the admin console. The key is write-only there (only its
   last four characters are shown) and is never read from the environment.
-  Without a key the agent is off; setting or removing the key turns it on or
-  off at once. Tests use a fake model.
+  Without a key the agent is off. A change of these settings, also setting
+  or removing the key, applies from the agent's next run; a run in progress
+  finishes with the settings it started with. Tests use a fake model.
 - The agent cannot change the admin console's settings other than the
   scheduler parameters.
 
@@ -195,7 +196,9 @@ Two layers.
   model and API key, with a connection test); the monitor (poll interval,
   failed polls before a worker is unreachable, long-wait and re-probe times);
   SSH defaults (user and work directory of new machines, extra ssh
-  arguments); and an **audit log** of every settings change: who, when,
+  arguments); and an **audit log** of the changes to the scheduler parameters, the
+  agent's model settings, the monitor, the SSH defaults and a machine's SSH
+  settings (not of users and policies): who, when,
   which setting, old and new value (secrets masked).
 
 ## Implementation

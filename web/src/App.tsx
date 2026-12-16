@@ -46,7 +46,8 @@ function Pages({ me, info }: { me: User; info: Info }) {
 
 /** The app for one token, or for none: the login screen. */
 function Session({ token }: { token: string | null }) {
-  const info = useApiQuery<Info>("/api/info", { poll: POLL.never });
+  // Read again now and then: an admin may turn the policy agent on or off from another browser.
+  const info = useApiQuery<Info>("/api/info", { poll: POLL.slow });
   const me = useApiQuery<User>("/api/me", { poll: POLL.never, enabled: !!token });
 
   const failed = info.error ?? (token ? me.error : null);
