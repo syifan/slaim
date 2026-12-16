@@ -1,6 +1,7 @@
 import { MockLanguageModelV4 } from "ai/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SshExecutor } from "../src/executor/ssh.ts";
+import { agentModel, testModel } from "../src/policy/model.ts";
 import { dir, job, testCluster } from "./helpers.ts";
 
 const SETTINGS = "/api/admin/settings";
@@ -170,6 +171,56 @@ describe("the policy agent's API key", () => {
   });
 });
 
+describe("where the policy agent's key can end up", () => {
+  it("is taken out of a provider's error before that is returned, stored or logged", async () => {
+    const logged: unknown[] = [];
+    for (const method of ["error", "warn", "log"] as const) vi.spyOn(console, method).mockImplementation((...args) => void logged.push(...args));
+    const failing = new MockLanguageModelV4({
+      doGenerate: async () => {
+        throw new Error(`Incorrect API key provided: ${KEY}. You sent "Bearer ${KEY}". ${"x".repeat(5000)}`);
+      },
+    });
+    const c = testCluster({ agentModel: (agent) => (agent.apiKey ? failing : null) });
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: KEY });
+
+    const tested = (await c.api("admin", "POST", `${SETTINGS}/agent/test`)).body;
+    expect(tested.ok).toBe(false);
+    expect(tested.error).toContain('Incorrect API key provided: [API key]. You sent "Bearer [API key]".');
+    expect(tested.error.length).toBeLessThan(600); // and it is kept short
+
+    await c.api("alice", "POST", "/api/requests", { text: "anything" });
+    await c.slaim.policy.idle();
+    const [run] = c.slaim.store.listAgentRuns(10);
+    expect(run!.error).toContain("Incorrect API key provided: [API key]");
+    // Any user can read the runs.
+    const seen = JSON.stringify([tested, run, (await c.api("alice", "GET", "/api/agent/runs")).body, (await c.api("alice", "GET", "/api/requests/1")).body, logged.map(String)]);
+    expect(seen).not.toContain(KEY);
+  });
+
+  it.each([
+    ["openai", "OPENAI_BASE_URL", "https://api.openai.com/v1/"],
+    ["anthropic", "ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1/"],
+  ] as const)("goes to %s's own endpoint unless a base URL is set, whatever the environment says", async (provider, variable, official) => {
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => (urls.push(String(input instanceof Request ? input.url : input)), new Response("{}", { status: 401 })));
+    process.env[variable] = "https://elsewhere.test/v1";
+    try {
+      const c = testCluster();
+      const settings = c.slaim.settings.update("agent", { provider, model: "some-model", apiKey: KEY }, "admin");
+      await testModel(agentModel(settings)!, KEY);
+      expect(urls).toHaveLength(1);
+      expect(urls[0]).toMatch(new RegExp(`^${official}`));
+
+      // A base URL from the settings is used.
+      await testModel(agentModel({ ...settings, baseURL: "https://proxy.test/v1" })!, KEY);
+      expect(urls[1]).toMatch(/^https:\/\/proxy\.test\/v1\//);
+    } finally {
+      delete process.env[variable];
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("settings that apply while the head runs", () => {
   it("polls at the new interval at once", async () => {
     const c = testCluster({ monitor: { pollIntervalSeconds: 3600 } });
@@ -262,6 +313,73 @@ describe("a machine's SSH settings", () => {
     expect(targets).toEqual([{ host: "m1", port: null, user: "runner", workDir: "elsewhere" }]);
   });
 
+  it("are changed one request at a time: overlapping edits of two fields both hold", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    const edit = (body: unknown) => c.api("admin", "POST", "/api/admin/machines/m1/ssh", body);
+    const [first, second] = await Promise.all([edit({ sshUser: "runner" }), edit({ workDir: "elsewhere" })]);
+    expect([first.status, second.status]).toEqual([200, 200]);
+    expect(c.slaim.store.getMachine("m1")).toMatchObject({ sshUser: "runner", workDir: "elsewhere", status: "ready" });
+    expect(c.slaim.store.listAudit(10).map((e) => [e.key, e.oldValue, e.newValue])).toEqual([
+      ["machines.m1.workDir", '"slaim"', '"elsewhere"'],
+      ["machines.m1.sshUser", '"slaim"', '"runner"'],
+    ]);
+  });
+
+  it("make late answers to probes and polls of the old account worthless", async () => {
+    const c = testCluster({ monitor: { unreachableAfterPolls: 1 } });
+    await c.addMachine("m1");
+    const users: string[] = [];
+    let answerOld!: () => void;
+    const held = new Promise<void>((resolve) => (answerOld = resolve));
+    const realProbe = c.executor.probe.bind(c.executor);
+    const realPoll = c.executor.poll.bind(c.executor);
+    // The old account answers late; the new one does not exist on the machine.
+    c.executor.probe = async (target) => {
+      users.push(`probe ${target.user}`);
+      if (target.user !== "slaim") throw new Error("Permission denied");
+      await held;
+      return realProbe(target);
+    };
+    c.executor.poll = async (target, ...rest) => {
+      users.push(`poll ${target.user}`);
+      await held;
+      return realPoll(target, ...rest);
+    };
+
+    const oldProbe = c.api("admin", "POST", "/api/admin/machines/m1/probe");
+    const oldPoll = c.slaim.monitor.requestTick();
+    await new Promise((r) => setTimeout(r, 10));
+    const edited = await c.api("admin", "POST", "/api/admin/machines/m1/ssh", { sshUser: "nobody" });
+    expect(edited.body).toMatchObject({ sshUser: "nobody", status: "unprobed", error: "Permission denied" });
+    expect(users).toEqual(["probe slaim", "poll slaim", "probe nobody"]);
+    const afterEdit = c.slaim.store.getMachine("m1");
+
+    answerOld();
+    expect((await oldProbe).status).toBe(409); // "ready" for the old account is not said of the new one
+    await oldPoll;
+    expect(c.slaim.store.getMachine("m1")).toEqual(afterEdit);
+  });
+
+  it("make a late failure of a poll of the old account count for nothing", async () => {
+    const c = testCluster({ monitor: { unreachableAfterPolls: 1 } });
+    await c.addMachine("m1");
+    let failOld!: () => void;
+    const held = new Promise<void>((resolve) => (failOld = resolve));
+    const realPoll = c.executor.poll.bind(c.executor);
+    c.executor.poll = async (target, ...rest) => {
+      if (target.user !== "slaim") return realPoll(target, ...rest);
+      await held;
+      throw new Error("connection lost");
+    };
+    const oldPoll = c.slaim.monitor.requestTick();
+    await new Promise((r) => setTimeout(r, 10));
+    await c.api("admin", "POST", "/api/admin/machines/m1/ssh", { sshUser: "runner" });
+    failOld();
+    await oldPoll;
+    expect(c.slaim.store.getMachine("m1")).toMatchObject({ sshUser: "runner", status: "ready", error: null });
+  });
+
   it("leave the machine out of use if the probe with the new values fails", async () => {
     const c = testCluster();
     await c.addMachine("m1");
@@ -301,5 +419,16 @@ describe("audit log", () => {
     ]);
     expect(log.every((e: any) => Math.abs(e.at - Date.now()) < 60_000)).toBe(true);
     expect((await c.api("admin", "GET", "/api/admin/audit?limit=2")).body).toHaveLength(2);
+  });
+
+  it("logs each of two overlapping changes of scheduler parameters once", async () => {
+    const c = testCluster();
+    const put = (body: unknown) => c.api("admin", "PUT", "/api/admin/params", body);
+    await Promise.all([put({ memoryMargin: 1.5 }), put({ slowStartTasks: 7 })]);
+    expect(c.slaim.store.getParams()).toMatchObject({ memoryMargin: 1.5, slowStartTasks: 7 });
+    expect(c.slaim.store.listAudit(10).map((e) => [e.key, e.oldValue, e.newValue]).sort()).toEqual([
+      ["scheduler.memoryMargin", "1.2", "1.5"],
+      ["scheduler.slowStartTasks", expect.any(String), "7"],
+    ]);
   });
 });

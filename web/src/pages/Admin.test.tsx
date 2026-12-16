@@ -78,6 +78,29 @@ test("the policy agent's key is written, never shown, and can be removed", async
   expect(screen.queryByRole("button", { name: "Remove key" })).toBeNull();
 });
 
+test("a saved key leaves the page even when nothing the server returns has changed", async () => {
+  const writes = serve();
+  renderApp(<Admin />, "/admin");
+  await openTab("Policy agent");
+  const save = async (key: string) => {
+    await userEvent.type(await screen.findByLabelText("API key"), key);
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  };
+  await save("sk-first-key-wxyz");
+  expect(await screen.findByText("The agent is on. API key: ****wxyz")).toBeTruthy();
+  // Another key with the same ending: the server's answer is the same as before.
+  await save("sk-second-key-wxyz");
+  await waitFor(() => expect(writes).toHaveLength(2));
+  await waitFor(() => expect((screen.getByLabelText("API key") as HTMLInputElement).value).toBe(""));
+  expect(document.body.innerHTML).not.toContain("sk-second-key-wxyz");
+
+  // An ordinary edit afterwards does not send the key again.
+  await userEvent.type(screen.getByLabelText("Model"), "some-model");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(writes).toHaveLength(3));
+  expect(writes[2]!.body).toEqual({ provider: "openai", model: "some-model", baseURL: null, maxSteps: 20 });
+});
+
 test("a connection test reports the model's answer or the error", async () => {
   let outcome: unknown = { ok: false, error: "401 incorrect API key" };
   serve({ "POST /api/admin/settings/agent/test": () => json(outcome) });

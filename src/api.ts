@@ -429,9 +429,14 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   });
 
   app.put("/api/admin/params", async (c) => {
-    const before = store.getParams();
-    const params = store.setParams(parse(paramsSchema, await json(c)));
-    auditChanges(store, c.get("user").login, "scheduler", { ...before }, { ...params });
+    const changes = parse(paramsSchema, await json(c));
+    // Read, changed and logged in one step: nothing else can come in between.
+    const params = store.transaction(() => {
+      const before = store.getParams();
+      const after = store.setParams(changes);
+      auditChanges(store, c.get("user").login, "scheduler", { ...before }, { ...after });
+      return after;
+    });
     dispatcher.schedule();
     return c.json(params);
   });
@@ -463,8 +468,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   });
   /** One minimal call to the model with the saved settings. */
   app.post("/api/admin/settings/agent/test", async (c) => {
-    const model = ctx.agentModel(settings.get("agent"));
-    return c.json(model ? await testModel(model) : { ok: false, error: "no API key is set" });
+    const agent = settings.get("agent");
+    const model = ctx.agentModel(agent);
+    return c.json(model ? await testModel(model, agent.apiKey) : { ok: false, error: "no API key is set" });
   });
   app.get("/api/admin/audit", (c) => c.json(store.listAudit(limit(c, 200))));
 
@@ -507,7 +513,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   };
   const probe = async (m: Machine) => {
     const probed = await monitor.probe(m);
-    if (!probed) throw new HTTPException(409, { message: `machine ${m.name} was removed while it was being probed` });
+    if (!probed) throw new HTTPException(409, { message: `machine ${m.name} was removed or changed while it was being probed` });
     return probed;
   };
   /** Registers a machine and probes it; it is ready if the probe succeeds, else `error` says why not. */
@@ -557,8 +563,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
    * they were written and are no longer served.
    */
   app.post("/api/admin/machines/:name/ssh", async (c) => {
-    const m = machine(c);
     const changes = parse(z.strictObject({ sshUser: sshUserSchema.optional(), workDir: workDirSchema.optional() }), await json(c));
+    // From here to the end of the transaction nothing waits: the machine is read, checked and changed in one step.
+    const m = machine(c);
     const busy = store.runningTasks(m.name).length + dispatcher.startingOn(m.name) + store.pendingKills(m.name).length;
     if (busy > 0) {
       throw new HTTPException(409, {
@@ -572,9 +579,11 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       store.updateMachine(m.name, { ...after, status: "unprobed", error: null });
       auditChanges(store, c.get("user").login, `machines.${m.name}`, before, after);
     });
-    const probed = await probe(machine(c));
+    monitor.forget(m);
+    // If the machine is changed again meanwhile, this probe's result is dropped and the later one's counts.
+    await monitor.probe(machine(c));
     dispatcher.schedule();
-    return c.json(machineView(probed));
+    return c.json(machineView(machine(c)));
   });
   /**
    * Removes a drained machine. Not while slaim still has to kill cancelled

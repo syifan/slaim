@@ -414,7 +414,7 @@ describe("races", () => {
     release();
     const late = await probe;
     expect(late.status).toBe(409);
-    expect(late.body.error).toContain("removed while it was being probed");
+    expect(late.body.error).toContain("removed or changed while it was being probed");
     expect(c.slaim.store.getMachine("m1")).toMatchObject({ host: "elsewhere", cores: 4, status: "ready" });
   });
 

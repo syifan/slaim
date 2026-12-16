@@ -186,16 +186,20 @@ function AgentForm({ agent }: { agent: Settings["agent"] }) {
   const removeKey = useSaveSettings("agent", "API key removed: the policy agent is off");
   // Not an action with a notification: the answer stays on the page, next to the settings it is about.
   const test = useMutation({ mutationFn: () => api<{ ok: boolean; error?: string }>("POST", `${SETTINGS}/agent/test`) });
-  const set = (change: Partial<typeof form>) => setForm({ ...form, ...change });
+  const set = (change: Partial<typeof form>) => setForm((current) => ({ ...current, ...change }));
   const submit = () =>
-    save.mutate({
-      provider: form.provider,
-      model: form.model.trim() || null,
-      baseURL: form.baseURL.trim() || null,
-      maxSteps: Number(form.maxSteps),
-      // An empty field keeps the stored key.
-      ...(form.apiKey ? { apiKey: form.apiKey } : {}),
-    });
+    save.mutate(
+      {
+        provider: form.provider,
+        model: form.model.trim() || null,
+        baseURL: form.baseURL.trim() || null,
+        maxSteps: Number(form.maxSteps),
+        // An empty field keeps the stored key.
+        ...(form.apiKey ? { apiKey: form.apiKey } : {}),
+      },
+      // The key has been handed over: it does not stay on the page, and a later save does not send it again.
+      { onSuccess: () => set({ apiKey: "" }) },
+    );
 
   return (
     <form onSubmit={(e) => (e.preventDefault(), submit())}>

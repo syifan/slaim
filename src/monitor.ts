@@ -108,6 +108,23 @@ export class Monitor {
     return this.next;
   }
 
+  /**
+   * True while the machine is registered and reached as it was when
+   * `machine` was read. An answer to a probe or poll that was sent to
+   * another account or work directory says nothing about the machine as it
+   * is now.
+   */
+  private unchanged(machine: Machine): boolean {
+    const now = this.store.getMachine(machine.name);
+    return now?.id === machine.id && JSON.stringify(targetOf(now)) === JSON.stringify(targetOf(machine));
+  }
+
+  /** How the machine is reached was changed: what was counted against it no longer applies. */
+  forget(machine: Pick<Machine, "id">): void {
+    this.failedPolls.delete(machine.id);
+    this.reprobedAt.delete(machine.id);
+  }
+
   private async tick(): Promise<void> {
     const machines = this.store.listMachines().filter((m) => m.status !== "unprobed");
     await Promise.all(machines.map((m) => this.pollMachine(m)));
@@ -125,8 +142,9 @@ export class Monitor {
    * Probes a machine: its hardware and tools, and its load and free memory
    * at this moment. If the probe succeeds the machine is ready; if not, its
    * state stays as it was and `error` says what went wrong. Returns null if
-   * the machine was removed while the probe was under way; the result is
-   * then dropped, also if a machine of the same name was registered since.
+   * the machine was removed, or how it is reached was changed, while the
+   * probe was under way; the result is then dropped, also if a machine of
+   * the same name was registered since.
    */
   async probe(machine: Machine): Promise<Machine | null> {
     let found;
@@ -138,7 +156,7 @@ export class Monitor {
     } catch (e) {
       failure = (e as Error).message;
     }
-    if (!this.store.isRegistered(machine)) return null;
+    if (!this.unchanged(machine)) return null;
     if (failure !== null || !found) {
       this.store.updateMachine(machine.name, { error: failure });
     } else {
@@ -173,7 +191,7 @@ export class Monitor {
     try {
       result = await this.executor.poll(targetOf(machine), watched.map(dirOf), kills);
     } catch (e) {
-      if (!this.store.isRegistered(machine)) return;
+      if (!this.unchanged(machine)) return;
       const failures = (this.failedPolls.get(machine.id) ?? 0) + 1;
       this.failedPolls.set(machine.id, failures);
       // Repeated while the machine stays away, so that no running task is
@@ -184,8 +202,9 @@ export class Monitor {
       return;
     }
     // The machine was removed during the poll (and perhaps another one
-    // registered under its name): the answer is about a machine we no longer have.
-    if (!this.store.isRegistered(machine)) return;
+    // registered under its name), or its account or work directory was
+    // changed: the answer is about a machine we no longer have.
+    if (!this.unchanged(machine)) return;
     this.failedPolls.delete(machine.id);
     this.store.clearKills(machine.name, kills);
     this.store.updateMachine(machine.name, {

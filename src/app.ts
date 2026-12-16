@@ -49,7 +49,7 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     () => {
       const agent = settings.get("agent");
       const m = model(agent);
-      return m && ((events) => runAgent(store, m, events, agent.maxSteps));
+      return m && ((events) => runAgent(store, m, events, agent));
     },
     () => dispatcher.schedule(),
   );

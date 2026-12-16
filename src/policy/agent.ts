@@ -1,6 +1,7 @@
 import { generateText, isStepCount, type LanguageModel } from "ai";
 import type { Store } from "../db.ts";
 import type { PolicyEvent } from "./events.ts";
+import { modelError } from "./model.ts";
 import { agentTools, snapshot } from "./tools.ts";
 
 const INSTRUCTIONS = `
@@ -42,7 +43,7 @@ function prompt(store: Store, events: PolicyEvent[]): string {
  * One run of the policy agent over a batch of events. The run, the agent's
  * summary and every change it makes are recorded in the database.
  */
-export async function runAgent(store: Store, model: LanguageModel, events: PolicyEvent[], maxSteps: number): Promise<void> {
+export async function runAgent(store: Store, model: LanguageModel, events: PolicyEvent[], options: { maxSteps: number; apiKey?: string | undefined }): Promise<void> {
   const runId = store.startAgentRun(events);
   try {
     const result = await generateText({
@@ -50,10 +51,11 @@ export async function runAgent(store: Store, model: LanguageModel, events: Polic
       instructions: INSTRUCTIONS,
       prompt: prompt(store, events),
       tools: agentTools(store, runId),
-      stopWhen: isStepCount(maxSteps),
+      stopWhen: isStepCount(options.maxSteps),
     });
     store.finishAgentRun(runId, { summary: result.text });
   } catch (e) {
-    store.finishAgentRun(runId, { error: (e as Error).message });
+    // The run's error is shown to every user.
+    store.finishAgentRun(runId, { error: modelError(e, options.apiKey) });
   }
 }
