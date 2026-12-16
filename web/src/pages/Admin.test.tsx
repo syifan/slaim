@@ -1,0 +1,180 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, test, vi } from "vitest";
+import { setToken } from "../api/client.ts";
+import type { AuditEntry, Machine, Settings, User } from "../api/types.ts";
+import { renderApp } from "../test/render.tsx";
+import { Admin } from "./Admin.tsx";
+import { Machines } from "./Machines.tsx";
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+const defaults = (): Settings => ({
+  ssh: { user: "slaim", workDir: "slaim", extraArgs: [] },
+  monitor: { pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 5 },
+  agent: { provider: "openai", maxSteps: 20, apiKeySet: false, apiKeyHint: null },
+});
+
+/** A head that keeps settings as the real one does: the key goes in and never comes out. */
+function serve(routes: Record<string, () => Response> = {}) {
+  const settings = defaults();
+  const writes: { path: string; body: any }[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const key = `${init?.method} ${String(input)}`;
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (init?.method !== "GET") writes.push({ path: key, body });
+    if (routes[key]) return routes[key]();
+    const section = key.match(/^PUT \/api\/admin\/settings\/(ssh|monitor|agent)$/)?.[1] as keyof Settings | undefined;
+    if (section === "agent") {
+      const { apiKey, ...rest } = body;
+      Object.assign(settings.agent, rest);
+      if (apiKey !== undefined) Object.assign(settings.agent, { apiKeySet: apiKey !== null, apiKeyHint: apiKey === null ? null : `****${apiKey.slice(-4)}` });
+      return json(settings);
+    }
+    if (section) return json(Object.assign(settings, { [section]: { ...settings[section], ...body } }));
+    if (key === "GET /api/admin/settings") return json(settings);
+    if (key === "GET /api/admin/users") return json([{ login: "admin", isAdmin: true, quotaCores: null, createdAt: 1 }]);
+    if (key === "GET /api/admin/policies") return json([]);
+    return json({ error: "not found" }, 404);
+  });
+  setToken("secret");
+  return writes;
+}
+
+const openTab = async (name: string) => userEvent.click(await screen.findByRole("tab", { name }));
+
+test("the console has a tab per area and opens on the users", async () => {
+  serve();
+  renderApp(<Admin />, "/admin");
+  expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Users", "Scheduler", "Policy agent", "Monitor", "SSH defaults", "Audit log"]);
+  expect(await screen.findByText("admin")).toBeTruthy();
+});
+
+test("the policy agent's key is written, never shown, and can be removed", async () => {
+  const writes = serve();
+  renderApp(<Admin />, "/admin");
+  await openTab("Policy agent");
+  expect(await screen.findByText(/The agent is off: it has no API key/)).toBeTruthy();
+
+  await userEvent.type(screen.getByLabelText("Model"), "some-model");
+  await userEvent.type(screen.getByLabelText("API key"), "sk-secret-key-wxyz");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByText("The agent is on. API key: ****wxyz")).toBeTruthy();
+  expect(writes).toEqual([{ path: "PUT /api/admin/settings/agent", body: { provider: "openai", model: "some-model", baseURL: null, maxSteps: 20, apiKey: "sk-secret-key-wxyz" } }]);
+  // The form starts over from the server's answer: the key is gone from the page.
+  await waitFor(() => expect((screen.getByLabelText("API key") as HTMLInputElement).value).toBe(""));
+  expect(document.body.innerHTML).not.toContain("sk-secret-key-wxyz");
+
+  // Saving something else leaves the key alone.
+  await userEvent.selectOptions(screen.getByLabelText("Provider"), "anthropic");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1]!.body).toEqual({ provider: "anthropic", model: "some-model", baseURL: null, maxSteps: 20 });
+
+  await userEvent.click(screen.getByRole("button", { name: "Remove key" }));
+  await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Remove key" }));
+  expect(await screen.findByText(/The agent is off/)).toBeTruthy();
+  expect(writes[2]!.body).toEqual({ apiKey: null });
+  expect(screen.queryByRole("button", { name: "Remove key" })).toBeNull();
+});
+
+test("a connection test reports the model's answer or the error", async () => {
+  let outcome: unknown = { ok: false, error: "401 incorrect API key" };
+  serve({ "POST /api/admin/settings/agent/test": () => json(outcome) });
+  renderApp(<Admin />, "/admin");
+  await openTab("Policy agent");
+  await userEvent.click(await screen.findByRole("button", { name: "Test connection" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("401 incorrect API key");
+  outcome = { ok: true };
+  await userEvent.click(screen.getByRole("button", { name: "Test connection" }));
+  expect(await screen.findByText("The model answered")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("a monitor setting is saved when its field is left", async () => {
+  const writes = serve();
+  renderApp(<Admin />, "/admin");
+  await openTab("Monitor");
+  const interval = await screen.findByLabelText(/Seconds between polls/);
+  expect((interval as HTMLInputElement).value).toBe("10");
+  await userEvent.clear(interval);
+  await userEvent.type(interval, "30{Enter}");
+  await waitFor(() => expect(writes).toEqual([{ path: "PUT /api/admin/settings/monitor", body: { pollIntervalSeconds: 30 } }]));
+  expect(await screen.findByText("Setting saved")).toBeTruthy();
+});
+
+test("the SSH defaults are saved together, one extra argument per line", async () => {
+  const writes = serve();
+  renderApp(<Admin />, "/admin");
+  await openTab("SSH defaults");
+  const user = await screen.findByLabelText("SSH user");
+  await userEvent.clear(user);
+  await userEvent.type(user, "runner");
+  await userEvent.type(screen.getByLabelText("Extra ssh arguments"), "-o\nLogLevel=ERROR\n");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(writes).toEqual([{ path: "PUT /api/admin/settings/ssh", body: { user: "runner", workDir: "slaim", extraArgs: ["-o", "LogLevel=ERROR"] } }]));
+});
+
+test("a refused setting is reported with the server's reason", async () => {
+  serve({ "PUT /api/admin/settings/ssh": () => json({ error: "workDir: must not contain . or .. segments" }, 400) });
+  renderApp(<Admin />, "/admin");
+  await openTab("SSH defaults");
+  await userEvent.click(await screen.findByRole("button", { name: "Save" }));
+  expect(await screen.findByText("workDir: must not contain . or .. segments")).toBeTruthy();
+});
+
+test("the audit log lists the changes", async () => {
+  const entries: AuditEntry[] = [
+    { id: 2, at: 1_800_000_000_000, user: "carol", key: "agent.apiKey", oldValue: "(not set)", newValue: "****abcd" },
+    { id: 1, at: 1_800_000_000_000, user: "admin", key: "monitor.pollIntervalSeconds", oldValue: "10", newValue: "30" },
+  ];
+  serve({ "GET /api/admin/audit": () => json(entries) });
+  renderApp(<Admin />, "/admin");
+  await openTab("Audit log");
+  expect(await screen.findByText("agent.apiKey")).toBeTruthy();
+  expect(screen.getByText("(not set) → ****abcd")).toBeTruthy();
+  expect(screen.getByText("10 → 30")).toBeTruthy();
+  expect(screen.getByText("carol")).toBeTruthy();
+});
+
+const machine: Machine = {
+  id: 1, name: "marin-1", host: "marin-1", port: null, sshUser: "slaim", workDir: "slaim", labels: [], capCores: null, capMemoryMb: null, capGpus: null, preference: 0,
+  status: "ready", draining: true, error: null, os: "linux", arch: "arm64", cores: 8, memoryMb: 1024, gpus: 0, load1: null, freeMemoryMb: null,
+  freeDiskMb: null, measuredAt: null, createdAt: 1, capacity: { cores: 8, memoryMb: 1024, gpus: 0 }, runningTasks: 0, usedCores: 0, usedMemoryMb: 0,
+  scheduledMemoryMb: 0, usedGpus: 0,
+};
+const user = (isAdmin: boolean): User => ({ login: "me", isAdmin, quotaCores: null, createdAt: 0 });
+
+test("an admin changes a machine's SSH settings on the Machines page; the server's refusal is shown", async () => {
+  let refuse = true;
+  const writes = serve({
+    "GET /api/machines": () => json([machine]),
+    "GET /api/admin/join": () => json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", workDir: "slaim", command: "curl | sudo sh" }),
+    "POST /api/admin/machines/marin-1/ssh": () =>
+      refuse ? json({ error: "marin-1 still has 2 tasks running or waiting to be killed." }, 409) : json({ ...machine, sshUser: "runner", workDir: "work/slaim" }),
+  });
+  renderApp(<Machines me={user(true)} />, "/machines");
+  expect(await screen.findByText("slaim@marin-1:~/slaim")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "SSH settings of marin-1" }));
+  const dialog = await screen.findByRole("dialog");
+  await userEvent.clear(within(dialog).getByLabelText("SSH user"));
+  await userEvent.type(within(dialog).getByLabelText("SSH user"), "runner");
+  await userEvent.clear(within(dialog).getByLabelText("Work directory"));
+  await userEvent.type(within(dialog).getByLabelText("Work directory"), "work/slaim");
+  await userEvent.click(within(dialog).getByRole("button", { name: "Save and probe" }));
+  expect(await screen.findByText("marin-1 still has 2 tasks running or waiting to be killed.")).toBeTruthy();
+  expect(screen.getByRole("dialog")).toBeTruthy(); // still open, to try again
+
+  refuse = false;
+  await userEvent.click(within(dialog).getByRole("button", { name: "Save and probe" }));
+  expect(await screen.findByText("SSH settings of marin-1 saved; the probe passed")).toBeTruthy();
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(writes.at(-1)).toEqual({ path: "POST /api/admin/machines/marin-1/ssh", body: { sshUser: "runner", workDir: "work/slaim" } });
+});
+
+test("other users see no SSH settings button", async () => {
+  serve({ "GET /api/machines": () => json([machine]) });
+  renderApp(<Machines me={user(false)} />, "/machines");
+  expect(await screen.findByText("slaim@marin-1:~/slaim")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "SSH settings of marin-1" })).toBeNull();
+});
