@@ -1,17 +1,21 @@
-import { Badge, Button, Group, Modal, SimpleGrid, Stack, Text, TextInput } from "@mantine/core";
+import { ActionIcon, Button, Menu, Modal, SimpleGrid, Stack, Text, TextInput } from "@mantine/core";
+import { IconDots } from "@tabler/icons-react";
+import { Link, useSearchParams } from "wouter";
 import { useState } from "react";
 import { api, ApiError } from "../api/client.ts";
 import { POLL, useAction, useApiQuery } from "../api/hooks.ts";
-import type { JoinInfo, Machine, User } from "../api/types.ts";
-import { CopyBlock, NumberField, Page, Section, StateChip, Usage } from "../components/bits.tsx";
+import type { JoinInfo, Machine, MemoryGroup, Reservation, User } from "../api/types.ts";
+import { CopyBlock, NumberField, Page, Section, StateChip } from "../components/bits.tsx";
+import { SegmentBar } from "../components/marks.tsx";
+import { TONE_COLOR } from "../theme.ts";
 import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable, type Column } from "../components/DataTable.tsx";
-import { num, size } from "../format.ts";
+import { count, memory, num, size, when } from "../format.ts";
 
 const MACHINES = "/api/machines";
 const ADMIN = "/api/admin/machines";
-/** A machine's state shows on the overview, in the job lists and in the task lists. */
-const CHANGED = [MACHINES, "/api/jobs", "/api/tasks"];
+/** A machine's state shows on the Cluster page, in the job lists and in the task lists. */
+const CHANGED = [MACHINES, "/api/jobs", "/api/tasks", "/api/cluster"];
 
 const BLANK = { name: "", host: "", sshUser: "", workDir: "", labels: "", capCores: "", capMemoryGb: "", capGpus: "" };
 const optional = (text: string) => text.trim() || undefined;
@@ -138,34 +142,37 @@ function MachineActions({ machine: m }: { machine: Machine }) {
   const [editingSsh, setEditingSsh] = useState(false);
 
   return (
-    <Group gap={6} wrap="nowrap">
+    <>
       {editingSsh && <SshSettings machine={m} onClose={() => setEditingSsh(false)} />}
-      <Button variant="default" size="sm" disabled={busy} onClick={() => post.mutate({ action: "probe", done: `${m.name} probed` })}>Probe</Button>
-      <Button
-        variant="default"
-        size="sm"
-        disabled={busy}
-        onClick={() => post.mutate({ action: "drain", body: { draining: !m.draining }, done: m.draining ? `${m.name} takes tasks again` : `${m.name} is draining` })}
-      >
-        {m.draining ? "Undrain" : "Drain"}
-      </Button>
-      <Button variant="default" size="sm" disabled={busy} aria-label={`SSH settings of ${m.name}`} onClick={() => setEditingSsh(true)}>SSH</Button>
-      <Button
-        variant="default"
-        size="sm"
-        disabled={busy}
-        onClick={() =>
-          confirmDestructive({
-            title: `Remove ${m.name}?`,
-            message: "The machine leaves the cluster. A machine that is ready must be drained first, and its tasks must have finished.",
-            confirmLabel: "Remove",
-            onConfirm: () => remove.mutate({ force: false }),
-          })
-        }
-      >
-        Remove
-      </Button>
-    </Group>
+      <Menu position="bottom-end" withinPortal>
+        <Menu.Target>
+          <ActionIcon variant="subtle" size="sm" aria-label={`Actions for ${m.name}`} loading={busy}>
+            <IconDots size={16} />
+          </ActionIcon>
+        </Menu.Target>
+        <Menu.Dropdown>
+          <Menu.Label>{m.name}</Menu.Label>
+          <Menu.Item onClick={() => post.mutate({ action: "probe", done: `${m.name} probed` })}>Probe</Menu.Item>
+          <Menu.Item onClick={() => post.mutate({ action: "drain", body: { draining: !m.draining }, done: m.draining ? `${m.name} takes tasks again` : `${m.name} is draining` })}>
+            {m.draining ? "Undrain" : "Drain"}
+          </Menu.Item>
+          <Menu.Item onClick={() => setEditingSsh(true)}>SSH settings</Menu.Item>
+          <Menu.Divider />
+          <Menu.Item
+            onClick={() =>
+              confirmDestructive({
+                title: `Remove ${m.name}?`,
+                message: "The machine leaves the cluster. A machine that is ready must be drained first, and its tasks must have finished.",
+                confirmLabel: "Remove",
+                onConfirm: () => remove.mutate({ force: false }),
+              })
+            }
+          >
+            Remove
+          </Menu.Item>
+        </Menu.Dropdown>
+      </Menu>
+    </>
   );
 }
 
@@ -175,57 +182,128 @@ function Preference({ machine: m }: { machine: Machine }) {
     success: (_, preference) => `Preference of ${m.name} set to ${preference}`,
     invalidates: [MACHINES],
   });
-  return <NumberField label={`Preference of ${m.name}`} value={m.preference} width={80} onCommit={(preference) => set.mutate(preference)} />;
+  return <NumberField label={`Preference of ${m.name}`} value={m.preference} width={64} size="xs" onCommit={(preference) => set.mutate(preference)} />;
 }
+
+/** Used against available, with a thin bar under the numbers. */
+function Use({ used, total, format, warnWhenFull = false }: { used: number; total: number; format: (n: number) => string; warnWhenFull?: boolean }) {
+  if (!total) return <span className="muted">none</span>;
+  const share = Math.min(used / total, 1);
+  return (
+    <div style={{ minWidth: 92, whiteSpace: "nowrap" }}>
+      <span>{format(used)}</span> <span className="muted">/ {format(total)}</span>
+      <SegmentBar segments={[{ value: used, color: warnWhenFull && share >= 0.9 ? TONE_COLOR.bad : TONE_COLOR.active, label: "in use" }]} total={total} label={`${format(used)} of ${format(total)}`} />
+    </div>
+  );
+}
+
+const STATUS_ORDER = ["unreachable", "error", "unprobed", "draining", "ready"];
+const statusOf = (m: Machine) => (m.draining && m.status === "ready" ? "draining" : m.status);
+const byText = (of: (m: Machine) => string) => (a: Machine, b: Machine) => of(a).localeCompare(of(b), undefined, { numeric: true });
+const byNumber = (of: (m: Machine) => number) => (a: Machine, b: Machine) => of(a) - of(b);
 
 export function Machines({ me }: { me: User }) {
   const machines = useApiQuery<Machine[]>(MACHINES);
+  const reservations = useApiQuery<Reservation[]>("/api/reservations", { poll: POLL.slow });
+  const memoryGroups = useApiQuery<MemoryGroup[]>("/api/memory", { poll: POLL.slow });
+  const [params, setParams] = useSearchParams();
+  const q = params.get("q") ?? "";
+  const shown = machines.data?.filter((m) => !q || m.name.toLowerCase().includes(q.toLowerCase()) || m.labels.includes(q));
+  const mismatches = memoryGroups.data?.filter((g) => g.mismatch);
+
   const columns: Column<Machine>[] = [
-    {
-      header: "Machine",
-      title: true,
-      cell: (m) => (
-        <>
-          {m.name}
-          <Text size="xs" c="dimmed" fw={400}>{m.sshUser}@{m.host}{m.port ? `:${m.port}` : ""}:~/{m.workDir}</Text>
-        </>
-      ),
-    },
+    { header: "Machine", title: true, nowrap: true, sort: byText((m) => m.name), cell: (m) => <span title={`${m.sshUser}@${m.host}${m.port ? `:${m.port}` : ""}:~/${m.workDir}`}>{m.name}</span> },
+    { header: "Labels", nowrap: true, sort: byText((m) => m.labels.join(",")), cell: (m) => <span className="muted">{m.labels.join(", ")}</span> },
     {
       header: "Status",
+      sort: byNumber((m) => STATUS_ORDER.indexOf(statusOf(m))),
       cell: (m) => (
-        <Stack gap={4} align="flex-start">
-          <StateChip state={m.draining ? "draining" : m.status} />
-          {m.error && <Text size="xs" maw={280} style={{ overflowWrap: "anywhere" }}>{m.error}</Text>}
-        </Stack>
+        <span title={m.error ?? undefined}>
+          <StateChip state={statusOf(m)} />
+          {m.error && <Text size="xs" c="dimmed" maw={260} lineClamp={1}>{m.error}</Text>}
+        </span>
       ),
     },
-    { header: "System", nowrap: true, cell: (m) => m.os && `${m.os} ${m.arch}` },
-    {
-      header: "Use",
-      cell: (m) => (
-        <Stack gap={4} miw={150}>
-          <Usage label="Cores" used={m.usedCores} total={m.capacity.cores} format={num} />
-          <Usage label="Memory" used={m.scheduledMemoryMb} total={m.capacity.memoryMb} format={size} warnWhenFull />
-          {m.capacity.gpus > 0 && <Usage label="GPUs" used={m.usedGpus} total={m.capacity.gpus} />}
-        </Stack>
-      ),
-    },
-    { header: "Tasks", cell: (m) => m.runningTasks },
-    { header: "Labels", cell: (m) => m.labels.length > 0 && <Group gap={4} justify="flex-end">{m.labels.map((l) => <Badge key={l} variant="default" radius="sm" tt="none">{l}</Badge>)}</Group> },
-    { header: "Preference", cell: (m) => (me.isAdmin ? <Preference machine={m} /> : m.preference) },
-    ...(me.isAdmin ? [{ header: "", cell: (m: Machine) => <MachineActions machine={m} /> }] : []),
+    { header: "System", nowrap: true, sort: byText((m) => `${m.os} ${m.arch}`), cell: (m) => m.os && <span className="muted">{m.os} {m.arch}</span> },
+    { header: "Cores", sort: byNumber((m) => m.usedCores / (m.capacity.cores || 1)), cell: (m) => <Use used={m.usedCores} total={m.capacity.cores} format={num} /> },
+    { header: "Memory scheduled", sort: byNumber((m) => m.scheduledMemoryMb / (m.capacity.memoryMb || 1)), cell: (m) => <Use used={m.scheduledMemoryMb} total={m.capacity.memoryMb} format={memory} warnWhenFull /> },
+    { header: "GPUs", align: "right", sort: byNumber((m) => m.capacity.gpus), cell: (m) => (m.capacity.gpus ? `${m.usedGpus} / ${m.capacity.gpus}` : "") },
+    { header: "Tasks", align: "right", sort: byNumber((m) => m.runningTasks), cell: (m) => count(m.runningTasks) },
+    { header: "Load", align: "right", sort: byNumber((m) => m.load1 ?? -1), cell: (m) => m.load1?.toFixed(1) },
+    { header: "Free disk", align: "right", nowrap: true, sort: byNumber((m) => m.freeDiskMb ?? -1), cell: (m) => m.freeDiskMb != null && size(m.freeDiskMb) },
+    { header: "Preference", align: "right", sort: byNumber((m) => m.preference), cell: (m) => (me.isAdmin ? <Preference machine={m} /> : m.preference) },
+    ...(me.isAdmin ? [{ header: "", align: "right" as const, cell: (m: Machine) => <MachineActions machine={m} /> }] : []),
   ];
 
   return (
-    <Page title="Machines">
-      <DataTable rows={machines.data} error={machines.error} updatedAt={machines.dataUpdatedAt} rowKey={(m) => m.name} empty="No machines yet." columns={columns} />
-      <Text size="sm" c="dimmed">
-        Machines with a higher preference are used first. A machine in the error state could not start a task; it is probed again every few minutes
-        {me.isAdmin ? ", or at once with Probe. To remove a machine: drain it, wait for its tasks to finish, then remove it." : "."}
-      </Text>
+    <Page
+      title="Machines"
+      small={machines.data && `${count(machines.data.filter((m) => m.status === "ready" && !m.draining).length)} of ${count(machines.data.length)} in service`}
+    >
+      <div>
+        <div className="filters" style={{ marginTop: 0 }}>
+          <TextInput
+            aria-label="Filter machines"
+            placeholder="Filter by name or label"
+            w={240}
+            defaultValue={q}
+            key={q}
+            onBlur={(e) => setParams(e.currentTarget.value.trim() ? { q: e.currentTarget.value.trim() } : {}, { replace: true })}
+            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+          />
+          {q && <Button variant="subtle" size="compact-sm" onClick={() => setParams({}, { replace: true })}>Show all</Button>}
+        </div>
+        <DataTable
+          rows={shown}
+          error={machines.error} updatedAt={machines.dataUpdatedAt}
+          rowKey={(m) => m.name}
+          empty={q ? "No machine matches." : "No machines yet."}
+          columns={columns}
+          defaultSort={{ by: "Machine", descending: false }}
+        />
+        <p className="sub" style={{ marginTop: 10 }}>
+          Machines with a higher preference are used first. A machine in the error state could not start a task; it is probed again every few minutes
+          {me.isAdmin ? ", or at once with Probe. To remove a machine: drain it, wait for its tasks to finish, then remove it." : "."}
+        </p>
+      </div>
+
+      {!!reservations.data?.length && (
+        <Section title="Reservations" hint="While a reservation is open, only its user's tasks are placed on the machine.">
+          <DataTable
+            rows={reservations.data}
+            rowKey={(r) => r.id}
+            empty=""
+            columns={[
+              { header: "Machine", title: true, cell: (r) => r.machine },
+              { header: "Reserved for", cell: (r) => r.user },
+              { header: "From", nowrap: true, cell: (r) => when(r.startsAt) },
+              { header: "Until", nowrap: true, cell: (r) => when(r.endsAt) },
+              { header: "Reason", cell: (r) => r.reason },
+            ]}
+          />
+        </Section>
+      )}
+
+      {!!mismatches?.length && (
+        <Section title="Memory: declared and observed differ" hint="Jobs whose tasks use much more or much less memory than they declared. The scheduler books what it observed.">
+          <DataTable
+            rows={mismatches}
+            rowKey={(g) => `${g.jobId}:${g.fingerprint}`}
+            empty=""
+            columns={[
+              { header: "Job", title: true, nowrap: true, cell: (g) => <Link href={`/jobs/${g.jobId}`}>#{g.jobId}</Link> },
+              { header: "User", cell: (g) => g.user },
+              { header: "Command", ellipsis: "35%", cell: (g) => <span className="mono" title={g.fingerprint}>{g.fingerprint}</span> },
+              { header: "Declared", align: "right", nowrap: true, cell: (g) => size(g.declaredMb) },
+              { header: "Observed peak", align: "right", nowrap: true, cell: (g) => size(g.observedPeakMb) },
+              { header: "Scheduled now", align: "right", nowrap: true, cell: (g) => (g.scheduledMb == null ? "no tasks left" : size(g.scheduledMb)) },
+              { header: "Difference", cell: (g) => g.mismatch && <StateChip state={g.mismatch} /> },
+            ]}
+          />
+        </Section>
+      )}
+
       {me.isAdmin && <AddMachine />}
     </Page>
   );
 }
-

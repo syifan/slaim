@@ -1,78 +1,92 @@
-import { ActionIcon, AppShell, Box, Burger, Group, Menu, NavLink, ScrollArea, Text } from "@mantine/core";
+import { ActionIcon, Burger, Drawer, Group, Menu, Stack, Text } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
-import { IconBook, IconCpu, IconLayoutDashboard, IconListDetails, IconLogout, IconRobot, IconSettings, IconUser } from "@tabler/icons-react";
-import type { ReactNode } from "react";
+import { IconLogout, IconUser } from "@tabler/icons-react";
+import { useMemo, type ReactNode } from "react";
 import { Link, useLocation } from "wouter";
-import type { User } from "./api/types.ts";
+import { POLL, useApiQuery } from "./api/hooks.ts";
+import type { ClusterSummary, User } from "./api/types.ts";
 import { ColorSchemeMenu, HuscarlLockup } from "./components/brand.tsx";
+import { GoTo } from "./components/GoTo.tsx";
+import { userColor, UserColors } from "./components/marks.tsx";
+import { sameUser } from "./format.ts";
 
 const NAV = [
-  { href: "/", label: "Overview", icon: IconLayoutDashboard },
-  { href: "/jobs", label: "Jobs", icon: IconListDetails },
-  { href: "/machines", label: "Machines", icon: IconCpu },
-  { href: "/agent", label: "Policy agent", icon: IconRobot },
-  { href: "/docs", label: "Docs", icon: IconBook },
-  { href: "/admin", label: "Admin", icon: IconSettings, adminOnly: true },
+  { href: "/", label: "Cluster" },
+  { href: "/jobs", label: "Jobs" },
+  { href: "/machines", label: "Machines" },
+  { href: "/agent", label: "Policy agent" },
+  { href: "/docs", label: "Docs" },
+  { href: "/admin", label: "Admin", adminOnly: true },
 ];
 
 const isActive = (href: string, location: string) => (href === "/" ? location === "/" : location === href || location.startsWith(`${href}/`));
 
-/** The frame around every page: header, and a sidebar that becomes a drawer on small screens. */
-export function Shell({ me, onLogout, children }: { me: User; onLogout: () => void; children: ReactNode }) {
-  const [opened, { toggle, close }] = useDisclosure(false);
+function Nav({ me, className, onNavigate }: { me: User; className: string; onNavigate?: () => void }) {
   const [location] = useLocation();
   return (
-    <AppShell header={{ height: 56 }} navbar={{ width: 220, breakpoint: "sm", collapsed: { mobile: !opened } }} padding={{ base: "sm", sm: "lg" }}>
-      <AppShell.Header>
-        <Group h="100%" px="md" justify="space-between" wrap="nowrap">
-          <Group gap="sm" wrap="nowrap">
-            <Burger opened={opened} onClick={toggle} hiddenFrom="sm" size="sm" aria-label="Menu" />
-            <Link href="/" className="wordmark" onClick={close}>slaim</Link>
-          </Group>
-          <Group gap="xs" wrap="nowrap">
-            <ColorSchemeMenu />
-            <Menu position="bottom-end" withinPortal>
-              <Menu.Target>
-                <ActionIcon variant="default" size="lg" aria-label="Account menu">
-                  <IconUser size={18} />
-                </ActionIcon>
-              </Menu.Target>
-              <Menu.Dropdown>
-                <Menu.Label>{me.login}{me.isAdmin ? " (admin)" : ""}</Menu.Label>
-                <Menu.Item component={Link} href="/account" leftSection={<IconUser size={16} />}>Account and tokens</Menu.Item>
-                <Menu.Item leftSection={<IconLogout size={16} />} onClick={onLogout}>Log out</Menu.Item>
-              </Menu.Dropdown>
-            </Menu>
-          </Group>
+    <nav className={className} aria-label="Pages">
+      {NAV.filter((item) => !item.adminOnly || me.isAdmin).map(({ href, label }) => (
+        <Link key={href} href={href} aria-current={isActive(href, location) ? "page" : undefined} onClick={onNavigate}>{label}</Link>
+      ))}
+    </nav>
+  );
+}
+
+/**
+ * The colors of users, the same on every page: by who uses the most cores
+ * now, as on the Cluster page.
+ */
+function useUserColors(): (user: string) => string {
+  const summary = useApiQuery<ClusterSummary>("/api/cluster/summary", { poll: POLL.slow });
+  return useMemo(() => {
+    const ranks = summary.data?.users?.map((u) => u.user) ?? [];
+    return (user: string) => {
+      const rank = ranks.findIndex((u) => sameUser(u, user));
+      return userColor(rank === -1 ? Infinity : rank);
+    };
+  }, [summary.data]);
+}
+
+/** The frame around every page: a bar with the pages, the Go to box and the account; a drawer on small screens. */
+export function Shell({ me, onLogout, children }: { me: User; onLogout: () => void; children: ReactNode }) {
+  const [opened, { toggle, close }] = useDisclosure(false);
+  const colors = useUserColors();
+  return (
+    <UserColors value={colors}>
+      <header className="topbar">
+        <Burger opened={opened} onClick={toggle} hiddenFrom="md" size="sm" aria-label="Menu" />
+        <Link href="/" className="wordmark">slaim</Link>
+        <Group visibleFrom="md" gap={0}>
+          <Nav me={me} className="topnav" />
         </Group>
-      </AppShell.Header>
-
-      <AppShell.Navbar p="sm">
-        <AppShell.Section grow component={ScrollArea}>
-          {NAV.filter((item) => !item.adminOnly || me.isAdmin).map(({ href, label, icon: Icon }) => (
-            <NavLink
-              key={href}
-              component={Link}
-              href={href}
-              label={label}
-              leftSection={<Icon size={18} stroke={1.6} />}
-              active={isActive(href, location)}
-              onClick={close}
-              py="sm"
-            />
-          ))}
-        </AppShell.Section>
-        <AppShell.Section>
-          <Box p="sm">
-            <Text size="xs" c="dimmed" mb={8}>A project of</Text>
-            <HuscarlLockup />
-          </Box>
-        </AppShell.Section>
-      </AppShell.Navbar>
-
-      <AppShell.Main>
-        <Box maw={1280} mx="auto">{children}</Box>
-      </AppShell.Main>
-    </AppShell>
+        <Group gap="xs" wrap="nowrap" ml="auto">
+          <Group visibleFrom="sm"><GoTo /></Group>
+          <ColorSchemeMenu />
+          <Menu position="bottom-end" withinPortal>
+            <Menu.Target>
+              <ActionIcon variant="default" size="lg" aria-label="Account menu">
+                <IconUser size={18} />
+              </ActionIcon>
+            </Menu.Target>
+            <Menu.Dropdown>
+              <Menu.Label>{me.login}{me.isAdmin ? " (admin)" : ""}</Menu.Label>
+              <Menu.Item component={Link} href="/account" leftSection={<IconUser size={16} />}>Account and tokens</Menu.Item>
+              <Menu.Item leftSection={<IconLogout size={16} />} onClick={onLogout}>Log out</Menu.Item>
+            </Menu.Dropdown>
+          </Menu>
+        </Group>
+      </header>
+      <Drawer opened={opened} onClose={close} size="xs" title="slaim">
+        <Stack gap="md">
+          <GoTo onDone={close} />
+          <Nav me={me} className="drawer-nav" onNavigate={close} />
+        </Stack>
+      </Drawer>
+      <main className="page">{children}</main>
+      <footer className="footer">
+        <Text size="xs" c="dimmed">A project of</Text>
+        <HuscarlLockup height={16} />
+      </footer>
+    </UserColors>
   );
 }

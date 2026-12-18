@@ -1,0 +1,110 @@
+/** Small marks of the at-scale pages: segmented bars, user swatches, filter chips, a pager. */
+import { Button, Group } from "@mantine/core";
+import { createContext, useEffect, useContext, type ReactNode } from "react";
+import type { TaskState } from "../api/types.ts";
+import { count } from "../format.ts";
+import { TONE_COLOR, toneOf } from "../theme.ts";
+
+/** One segment of a bar: a share of the total, in a color. */
+export interface Segment {
+  value: number;
+  color: string;
+  label: string;
+}
+
+/** A horizontal bar of segments; the rest of the total is left empty. */
+export function SegmentBar({ segments, total, className = "", width, label }: { segments: Segment[]; total: number; className?: string; width?: number | string; label: string }) {
+  return (
+    <div className={`segbar ${className}`} style={{ width }} role="img" aria-label={label}>
+      {total > 0 &&
+        segments
+          .filter((s) => s.value > 0)
+          .map((s) => (
+            // A small share stays visible.
+            <i key={s.label} title={`${s.label}: ${count(s.value)}`} style={{ width: `max(${(s.value / total) * 100}%, 2px)`, background: s.color }} />
+          ))}
+    </div>
+  );
+}
+
+/** Tasks by state as bar segments: succeeded, failed, running; waiting ones are the empty rest. */
+export const taskSegments = (counts: Partial<Record<TaskState, number>>): Segment[] =>
+  (["succeeded", "failed", "running"] as const).map((state) => ({ value: counts[state] ?? 0, color: TONE_COLOR[toneOf(state)], label: state }));
+
+export const totalOf = (counts: Partial<Record<string, number>>): number => Object.values(counts).reduce<number>((n, c) => n + (c ?? 0), 0);
+
+/**
+ * The colors of users: the five or six who use the most cores now each have
+ * one, everyone else shares a pale one. Pages under one provider color a user
+ * the same everywhere.
+ */
+export const UserColors = createContext<(user: string) => string>(() => "var(--s-user-rest)");
+
+export const USER_COLOR_COUNT = 6;
+export const userColor = (rank: number): string => (rank < USER_COLOR_COUNT ? `var(--s-user-${rank + 1})` : "var(--s-user-rest)");
+
+/** A user with their color. */
+export function UserName({ user, children = user }: { user: string; children?: ReactNode }) {
+  const colorOf = useContext(UserColors);
+  return (
+    <span style={{ whiteSpace: "nowrap" }}>
+      <span className="swatch" style={{ background: colorOf(user), marginRight: 7 }} />
+      {children}
+    </span>
+  );
+}
+
+export interface ChipOption<V extends string> {
+  value: V;
+  label: string;
+  count?: number;
+}
+
+/** Mutually exclusive filters as a row of chips, each with its count. */
+export function FilterChips<V extends string>({ options, value, onChange, label }: { options: ChipOption<V>[]; value: V; onChange: (value: V) => void; label: string }) {
+  return (
+    <Group gap={8} role="group" aria-label={label}>
+      {options.map((o) => (
+        <button key={o.value} type="button" className="chip-filter" aria-pressed={o.value === value} onClick={() => onChange(o.value)}>
+          {o.label}
+          {o.count !== undefined && <> <b>{count(o.count)}</b></>}
+        </button>
+      ))}
+    </Group>
+  );
+}
+
+/**
+ * Moves to the last page when the list has shrunk below the page shown,
+ * e.g. when tasks finish while their filter is open.
+ */
+export function useLastPageAtMost(page: number, pageSize: number, total: number | undefined, setPage: (page: number) => void) {
+  const last = total === undefined ? page : Math.max(1, Math.ceil(total / pageSize));
+  useEffect(() => {
+    if (page > last) setPage(last);
+  }, [page, last]); // eslint-disable-line react-hooks/exhaustive-deps -- setPage changes with every render
+}
+
+/** "1–25 of 340", with Previous and Next. Pages count from 1. */
+export function Pager({ page, pageSize, total, onChange }: { page: number; pageSize: number; total: number; onChange: (page: number) => void }) {
+  if (total === 0) return null;
+  const first = (page - 1) * pageSize + 1;
+  const last = Math.min(page * pageSize, total);
+  const pages = Math.ceil(total / pageSize);
+  return (
+    <div className="pager">
+      <span>{count(first)}–{count(last)} of {count(total)}</span>
+      {pages > 1 && (
+        <Group gap={6}>
+          <Button variant="default" size="compact-sm" disabled={page <= 1} onClick={() => onChange(page - 1)}>Previous</Button>
+          <Button variant="default" size="compact-sm" disabled={page >= pages} onClick={() => onChange(page + 1)}>Next</Button>
+        </Group>
+      )}
+    </div>
+  );
+}
+
+/** A key figure: the value large, what it is below. */
+export const Kpi = ({ value, children }: { value: ReactNode; children: ReactNode }) => (
+  <div className="kpi"><b>{value}</b>{children}</div>
+);

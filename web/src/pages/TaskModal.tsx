@@ -9,6 +9,8 @@ import { DownloadButton, FileList } from "../components/FileList.tsx";
 import { size, when } from "../format.ts";
 
 const PREVIEW_BYTES = 64 * 1024;
+/** How much of stderr the head keeps (see the poll script). */
+const STDERR_TAIL = 500;
 
 /**
  * What a task's files belong to, beyond the task: the attempt that wrote
@@ -33,7 +35,7 @@ function Preview({ task, file, live }: { task: Task; file: FileEntry; live: bool
       {preview.data && (
         <>
           <ScrollArea.Autosize mah={320} type="auto">
-            <Code block className="mono">{preview.data.text}</Code>
+            <Code block className="mono mono-block">{preview.data.text}</Code>
           </ScrollArea.Autosize>
           {preview.data.truncated && <Text size="xs" c="dimmed" mt={4}>The first {PREVIEW_BYTES / 1024} kB. Download the file to see all of it.</Text>}
         </>
@@ -70,10 +72,17 @@ function Details({ task }: { task: Task }) {
         <Title order={5} mb={4}>Command</Title>
         <CopyBlock value={task.command} label="Copy command" />
       </div>
+      {task.stderrTail && (
+        <div>
+          <Title order={5} mb={4}>End of stderr</Title>
+          <Text size="xs" c="dimmed" mb={4}>The last {STDERR_TAIL} bytes, kept by the head when the task exited.</Text>
+          <Code block className="mono mono-block">{task.stderrTail}</Code>
+        </div>
+      )}
       {env.length > 0 && (
         <div>
           <Title order={5} mb={4}>Environment</Title>
-          <Code block className="mono">{env.map(([key, value]) => `${key}=${value}`).join("\n")}</Code>
+          <Code block className="mono mono-block">{env.map(([key, value]) => `${key}=${value}`).join("\n")}</Code>
         </div>
       )}
       {task.machine ? (

@@ -159,12 +159,13 @@ test("a refusal that arrives after its login is gone opens no dialog for the nex
   });
   setToken("token-alice");
   renderWholeApp(<App />, "/machines");
-  await userEvent.click(await screen.findByRole("button", { name: "Remove" }));
+  await userEvent.click(await screen.findByRole("button", { name: "Actions for marin-1" }));
+  await userEvent.click(await screen.findByRole("menuitem", { name: "Remove" }));
   await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Remove" }));
 
   act(() => setToken("token-bob"));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  await screen.findByRole("button", { name: "Remove" });
+  await screen.findByRole("button", { name: "Actions for marin-1" });
   await remove.release(json({ error: "2 cancelled or requeued tasks may still be running on the machine. Wait, or remove with ?force=true." }, 409));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.queryByText(/Force remove/)).toBeNull();

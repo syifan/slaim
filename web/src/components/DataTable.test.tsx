@@ -79,3 +79,20 @@ test("a failed refresh keeps the rows and says how old they are", () => {
   expect(screen.getByText("Nothing here.")).toBeTruthy();
   expect(screen.getByText("Could not refresh")).toBeTruthy();
 });
+
+test("a sortable column sorts when its header is selected: numbers largest first, then the other way", async () => {
+  const scored: Column<Row>[] = [
+    { header: "Name", title: true, cell: (r) => r.name, sort: (a, b) => a.name.localeCompare(b.name) },
+    { header: "Score", align: "right", cell: (r) => r.id * 10, sort: (a, b) => a.id - b.id },
+  ];
+  renderApp(<DataTable rows={[...rows, { id: 3, name: "gamma", note: "" }]} columns={scored} rowKey={(r) => r.id} empty="" defaultSort={{ by: "Name", descending: false }} />);
+  const names = () => screen.getAllByRole("row").slice(1).map((row) => within(row).getAllByRole("cell")[0]!.textContent);
+  expect(names()).toEqual(["alpha", "beta", "gamma"]);
+  expect(screen.getByRole("columnheader", { name: /Name/ }).getAttribute("aria-sort")).toBe("ascending");
+
+  await userEvent.click(screen.getByRole("button", { name: /Score/ }));
+  expect(names()).toEqual(["gamma", "beta", "alpha"]);
+  expect(screen.getByRole("columnheader", { name: /Score/ }).getAttribute("aria-sort")).toBe("descending");
+  await userEvent.click(screen.getByRole("button", { name: /Score/ }));
+  expect(names()).toEqual(["alpha", "beta", "gamma"]);
+});

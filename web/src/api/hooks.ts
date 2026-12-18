@@ -5,10 +5,10 @@
  * task lists.
  */
 import { notifications } from "@mantine/notifications";
-import { QueryClient, useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { keepPreviousData, QueryClient, useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { createContext, useContext } from "react";
 import { DANGER } from "../theme.ts";
-import { api, ApiError, getText } from "./client.ts";
+import { api, ApiError, apiPage, getText, type Paged } from "./client.ts";
 
 /**
  * The login an action was started under (see App.tsx). Once it has `ended`,
@@ -50,6 +50,20 @@ export function useApiQuery<T>(path: string, { poll = POLL.live, enabled = true,
     queryKey: [path, ...scope],
     queryFn: ({ signal }) => api<T>("GET", path, undefined, signal),
     refetchInterval: poll,
+    enabled,
+  });
+}
+
+/**
+ * One page of a list. While the next page (or another filter) loads, the
+ * previous one stays on screen, so that the table does not jump.
+ */
+export function usePagedQuery<T>(path: string, { poll = POLL.live, enabled = true }: QueryOptions = {}): UseQueryResult<Paged<T>, Error> {
+  return useQuery<Paged<T>, Error>({
+    queryKey: [path],
+    queryFn: ({ signal }) => apiPage<T>(path, signal),
+    refetchInterval: poll,
+    placeholderData: keepPreviousData,
     enabled,
   });
 }

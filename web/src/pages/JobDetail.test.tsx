@@ -1,66 +1,104 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
-import type { Job, Task, User } from "../api/types.ts";
+import type { Job, JobProgress, Task, User } from "../api/types.ts";
 import { renderApp } from "../test/render.tsx";
 import { JobDetail } from "./JobDetail.tsx";
 
 const me: User = { login: "me", isAdmin: false, quotaCores: null, createdAt: 0 };
-const job = (tasks: number, name = "sweep"): Job => ({
-  id: 1, user: "me", name, state: "pending", intent: "", priority: 0, cores: 1, memoryMb: 512, gpus: 0, diskMb: 0, os: null, arch: null, labels: [],
-  held: false, cancelled: false, longWaitNotifiedAt: null, createdAt: 1, taskCounts: { pending: tasks },
+const job = (counts: Job["taskCounts"], name = "sweep"): Job => ({
+  id: 1, user: "me", name, state: "running", intent: "", priority: 0, cores: 1, memoryMb: 512, gpus: 0, diskMb: 0, os: null, arch: null, labels: [],
+  held: false, cancelled: false, longWaitNotifiedAt: null, createdAt: 1, taskCounts: counts,
 });
-
-test("when the task list shrinks below the open page, the request and the pager fall back together", async () => {
-  let current = job(101);
-  const fetch = vi.fn(async (input: RequestInfo | URL) => new Response(JSON.stringify(String(input) === "/api/jobs/1" ? current : [])));
-  vi.stubGlobal("fetch", fetch);
-  const requested = () => fetch.mock.calls.map((call) => String(call[0])).filter((url) => url.includes("/tasks"));
-  const { queryClient } = renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
-
-  await userEvent.click(await screen.findByRole("button", { name: "2" }));
-  await waitFor(() => expect(requested().at(-1)).toBe("/api/jobs/1/tasks?limit=100&offset=100"));
-
-  current = job(99);
-  fetch.mockClear();
-  await act(() => queryClient.refetchQueries({ queryKey: ["/api/jobs/1"], exact: true }));
-  // One page is left: no pager, and the list falls back to the first page.
-  await waitFor(() => expect(screen.queryByRole("button", { name: "2" })).toBeNull());
-  await act(() => queryClient.refetchQueries({ type: "active", predicate: ({ queryKey }) => String(queryKey[0]).includes("/tasks") }));
-  expect(requested()).toEqual(["/api/jobs/1/tasks?limit=100"]);
-});
-
 const task = (id: number, change: Partial<Task>): Task => ({
   id, jobId: 1, idx: id, command: `./sim ${id}`, env: {}, fingerprint: "./sim", state: "pending", machine: null, attempt: 0,
   exitCode: null, peakMemoryMb: null, placedAt: null, startedAt: null, finishedAt: null, stderrTail: null, errorLine: null, ...change,
 });
+const progress = (change: Partial<JobProgress> = {}): JobProgress => ({
+  counts: {}, bucketMs: 600_000, finished: [], etaMs: null, failureGroups: [], machines: [], otherMachines: { machines: 0, running: 0, failed: 0 }, ...change,
+});
 
-test("attempts count from 0: a first attempt shows as 0, a task never placed shows none", async () => {
-  const tasks = [task(1, { state: "running", machine: "marin-1", placedAt: 5, startedAt: 6 }), task(2, {}), task(3, { state: "lost", attempt: 1 })];
-  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => new Response(JSON.stringify(String(input) === "/api/jobs/1" ? job(3) : String(input).includes("/tasks") ? tasks : [])));
+/** Answers the page's requests: the job, its summary, its inputs, and its tasks by the URL asked. */
+function serve(current: () => Job, tasks: (url: string) => { body: Task[]; total?: number }, summary = progress()) {
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === "/api/jobs/1") return new Response(JSON.stringify(current()));
+    if (url === "/api/jobs/1/summary") return new Response(JSON.stringify(summary));
+    if (url.startsWith("/api/jobs/1/tasks")) {
+      const { body, total = body.length } = tasks(url);
+      return new Response(JSON.stringify(body), { headers: { "x-total-count": String(total) } });
+    }
+    return new Response("[]");
+  });
+  vi.stubGlobal("fetch", fetch);
+  return { fetch, asked: () => fetch.mock.calls.map((call) => String(call[0])).filter((url) => url.includes("/tasks")) };
+}
+
+test("with failures, the task list shows the failed ones first; a failure group opens its tasks", async () => {
+  const failed = task(7, { state: "failed", machine: "epyc-001", exitCode: 139, errorLine: "Segmentation fault" });
+  const silent = task(8, { state: "failed", machine: "epyc-002", exitCode: 1 });
+  const { asked } = serve(
+    () => job({ succeeded: 10, failed: 2, running: 3 }),
+    (url) => ({ body: url.includes("error=Segmentation") ? [failed] : url.includes("error=&") || url.endsWith("error=") ? [silent] : [failed, silent] }),
+    progress({ failureGroups: [{ exitCode: 139, errorLine: "Segmentation fault", tasks: 1, lastAt: 5 }, { exitCode: 1, errorLine: null, tasks: 1, lastAt: 4 }] }),
+  );
   renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
-  const attempt = async (id: number) => {
-    const row = (await screen.findByText(`./sim ${id}`)).closest("tr")!;
-    const column = screen.getAllByRole("columnheader").findIndex((th) => th.textContent === "Attempt");
-    return within(row).getAllByRole("cell")[column]!.textContent;
-  };
-  expect(await attempt(1)).toBe("0");
-  expect(await attempt(2)).toBe("");
-  expect(await attempt(3)).toBe("1");
+
+  expect(await screen.findByText("./sim 8")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Failed 2" }).getAttribute("aria-pressed")).toBe("true");
+  expect(asked()).toContain("/api/jobs/1/tasks?state=failed&sort=recent&limit=25");
+
+  const groups = (await screen.findByText("Segmentation fault")).closest(".rule-list") as HTMLElement;
+  await userEvent.click(within(groups).getAllByRole("button", { name: "Show" })[0]!);
+  await waitFor(() => expect(screen.queryByText("./sim 8")).toBeNull());
+  expect(asked()).toContain("/api/jobs/1/tasks?state=failed&exitCode=139&sort=recent&limit=25&error=Segmentation%20fault");
+
+  // The group without a line on stderr is a filter too.
+  await userEvent.click(within(groups).getAllByRole("button", { name: "Show" })[1]!);
+  expect(await screen.findByText("./sim 8")).toBeTruthy();
+  expect(screen.queryByText("./sim 7")).toBeNull();
+  expect(asked()).toContain("/api/jobs/1/tasks?state=failed&exitCode=1&sort=recent&limit=25&error=");
+
+  await userEvent.click(screen.getByRole("button", { name: "Show all failures" }));
+  expect(await screen.findByText("./sim 7")).toBeTruthy();
+});
+
+test("without failures, all tasks show in order; the counts and the time left come from the job and its summary", async () => {
+  const { asked } = serve(() => job({ succeeded: 4, running: 2, pending: 5, lost: 1 }), () => ({ body: [task(1, { state: "running", machine: "m1", startedAt: 1 })] }), progress({ etaMs: 2 * 3_600_000 }));
+  renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
+  expect(await screen.findByText("./sim 1")).toBeTruthy();
+  expect(asked()[0]).toBe("/api/jobs/1/tasks?limit=25");
+  expect(screen.getByRole("button", { name: "All 12" }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByRole("button", { name: "Waiting 6" })).toBeTruthy();
+  expect(await screen.findByText("≈ 2 h")).toBeTruthy();
+  expect(screen.getByText("left at the current rate")).toBeTruthy();
+});
+
+test("when the task list shrinks below the open page, the list goes back to the last page", async () => {
+  let total = 60;
+  const { asked } = serve(() => job({ pending: total }), (url) => ({ body: url.includes("offset=50") && total <= 50 ? [] : [task(1, {})], total }));
+  const { queryClient } = renderApp(<JobDetail id="1" me={me} />, "/jobs/1?page=3");
+  await waitFor(() => expect(asked()).toContain("/api/jobs/1/tasks?limit=25&offset=50"));
+  expect(await screen.findByText("51–60 of 60")).toBeTruthy();
+
+  total = 40;
+  await act(() => queryClient.refetchQueries());
+  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?limit=25&offset=25"));
+  expect(await screen.findByText("26–40 of 40")).toBeTruthy();
 });
 
 test("a job whose refresh fails stays on screen, marked as old", async () => {
   let down = false;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     if (down) return new Response(JSON.stringify({ error: "the head says no" }), { status: 403 });
-    return new Response(JSON.stringify(String(input) === "/api/jobs/1" ? job(3, "kept") : []));
+    return new Response(JSON.stringify(String(input) === "/api/jobs/1" ? job({ pending: 3 }, "kept") : String(input) === "/api/jobs/1/summary" ? progress() : []));
   });
   const { queryClient } = renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
-  await screen.findByRole("heading", { name: "Job #1 kept" });
+  await screen.findByRole("heading", { name: "kept" });
   down = true;
   await act(() => queryClient.refetchQueries({ queryKey: ["/api/jobs/1"], exact: true }));
   expect(await screen.findByText("Could not refresh")).toBeTruthy();
-  expect(screen.getByRole("heading", { name: "Job #1 kept" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "kept" })).toBeTruthy();
   down = false;
   await act(() => queryClient.refetchQueries({ queryKey: ["/api/jobs/1"], exact: true }));
   await waitFor(() => expect(screen.queryByText("Could not refresh")).toBeNull());

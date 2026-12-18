@@ -71,8 +71,9 @@ export function clusterSummary(store: Store, now = Date.now()): ClusterSummary {
   if (down.length) {
     attention.push({ kind: "machines", machines: down.map((m) => ({ name: m.name, status: m.status, error: m.error, lastSeen: m.measuredAt })) });
   }
-  for (const job of store.failingJobs(now - DAY, 5)) attention.push({ kind: "failures", ...job });
-  for (const job of store.waitingJobs(5)) attention.push({ kind: "waiting", ...job });
+  // A few of each kind: the list is for what to look at first, the pages behind it have the rest.
+  for (const job of store.failingJobs(now - DAY, 3)) attention.push({ kind: "failures", ...job });
+  for (const job of store.waitingJobs(3)) attention.push({ kind: "waiting", ...job });
   for (const entry of store.agentActions(now - DAY, 3)) attention.push({ kind: "agent", ...entry });
 
   return {

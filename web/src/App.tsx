@@ -11,12 +11,12 @@ import { Notice } from "./components/bits.tsx";
 import { Account } from "./pages/Account.tsx";
 import { Admin } from "./pages/Admin.tsx";
 import { Agent } from "./pages/Agent.tsx";
+import { Cluster } from "./pages/Cluster.tsx";
 import { Docs } from "./pages/Docs.tsx";
 import { JobDetail } from "./pages/JobDetail.tsx";
 import { Jobs } from "./pages/Jobs.tsx";
 import { Login } from "./pages/Login.tsx";
 import { Machines } from "./pages/Machines.tsx";
-import { Overview } from "./pages/Overview.tsx";
 import { Shell } from "./Shell.tsx";
 
 const Message = ({ title, children }: { title: string; children?: React.ReactNode }) => (
@@ -30,7 +30,7 @@ function Pages({ me, info }: { me: User; info: Info }) {
   return (
     <Shell me={me} onLogout={() => setToken(null)}>
       <Switch>
-        <Route path="/"><Overview /></Route>
+        <Route path="/"><Cluster /></Route>
         <Route path="/jobs"><Jobs me={me} /></Route>
         <Route path="/jobs/:id">{({ id }) => <JobDetail key={id} id={id} me={me} />}</Route>
         <Route path="/machines"><Machines me={me} /></Route>

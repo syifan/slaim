@@ -1,6 +1,6 @@
-import { Box, Group, Loader, Paper, Stack, Table, Text } from "@mantine/core";
+import { Box, Group, Loader, Stack, Text } from "@mantine/core";
 import { useMediaQuery } from "@mantine/hooks";
-import type { Key, ReactNode } from "react";
+import { useState, type Key, type ReactNode } from "react";
 import { QueryError } from "./bits.tsx";
 
 export interface Column<T> {
@@ -11,6 +11,18 @@ export interface Column<T> {
   title?: boolean;
   /** Keeps the cell on one line in the table. */
   nowrap?: boolean;
+  /** Numbers: right-aligned. */
+  align?: "right";
+  /** One line, cut off with an ellipsis; takes this share of the table's width, e.g. "40%". */
+  ellipsis?: string;
+  /** Makes the column sortable: compares two rows for ascending order. */
+  sort?: (a: T, b: T) => number;
+}
+
+export interface Sorting {
+  /** The heading of the column sorted by. */
+  by: string;
+  descending: boolean;
 }
 
 interface Props<T> {
@@ -24,6 +36,10 @@ interface Props<T> {
   /** When `rows` were loaded; with an `error`, they are then shown as old data. */
   updatedAt?: number;
   onRowClick?: (row: T) => void;
+  /** The order before the user picks a column, for a table with sortable columns. */
+  defaultSort?: Sorting;
+  /** Shown under the table, e.g. a pager. */
+  footer?: ReactNode;
 }
 
 /** Below this width a table is shown as a list of cards. */
@@ -31,23 +47,25 @@ export const NARROW = "(max-width: 62em)";
 
 export const useIsNarrow = (): boolean => useMediaQuery(NARROW, false, { getInitialValueInEffect: false });
 
-/** A title is a user's text, e.g. a job name: it breaks anywhere rather than widening the table, but keeps a readable width. */
-const TITLE_CELL = { overflowWrap: "anywhere", minWidth: 140 } as const;
-
 const isBlank = (node: ReactNode) => node === null || node === undefined || node === false || node === "";
 
 /**
- * A table on wide screens and a list of cards on narrow ones, from the same
- * column definitions.
+ * A dense table on wide screens and a list of cards on narrow ones, from the
+ * same column definitions. Columns with a `sort` sort the rows on a click of
+ * their heading; the table pages and filters nothing itself.
  */
-export function DataTable<T>({ rows, columns, rowKey, empty, error = null, updatedAt, onRowClick }: Props<T>) {
+export function DataTable<T>({ rows, columns, rowKey, empty, error = null, updatedAt, onRowClick, defaultSort, footer }: Props<T>) {
   const narrow = useIsNarrow();
+  const [sorting, setSorting] = useState<Sorting | undefined>(defaultSort);
   if (!rows) {
     return error ? <QueryError error={error} /> : <Loader size="sm" aria-label="Loading" />;
   }
   // A refresh that failed: the rows are still shown, with a warning.
   const stale = <QueryError error={error} updatedAt={updatedAt} />;
-  if (rows.length === 0) return <Stack gap="xs">{stale}<Text c="dimmed" size="sm">{empty}</Text></Stack>;
+  if (rows.length === 0) return <Stack gap="xs">{stale}<Text c="dimmed" size="sm">{empty}</Text>{footer}</Stack>;
+
+  const sortColumn = sorting && columns.find((c) => c.header === sorting.by && c.sort);
+  const shown = sortColumn ? [...rows].sort((a, b) => sortColumn.sort!(a, b) * (sorting!.descending ? -1 : 1)) : rows;
 
   // A row with an action is also reachable by keyboard.
   const rowProps = (row: T) =>
@@ -60,51 +78,69 @@ export function DataTable<T>({ rows, columns, rowKey, empty, error = null, updat
 
   if (narrow) {
     return (
-      <Stack gap="xs" data-testid="card-list">
+      <Stack gap={0}>
         {stale}
-        {rows.map((row) => (
-          <Paper key={rowKey(row)} withBorder p="sm" {...rowProps(row)}>
-            <Stack gap={6}>
-              {columns.map((column, i) => {
-                const value = column.cell(row);
-                if (isBlank(value)) return null;
-                if (column.title) return <Box key={i} fw={600} miw={0} style={{ overflowWrap: "anywhere" }}>{value}</Box>;
-                if (!column.header) return <Box key={i} mt={4}>{value}</Box>;
-                return (
-                  <Group key={i} justify="space-between" align="flex-start" wrap="nowrap" gap="md">
-                    <Text size="sm" c="dimmed" style={{ flexShrink: 0 }}>{column.header}</Text>
-                    <Box fz="sm" ta="right" miw={0} style={{ overflowWrap: "anywhere" }}>{value}</Box>
-                  </Group>
-                );
-              })}
-            </Stack>
-          </Paper>
-        ))}
+        <div data-testid="card-list" className="rule-list">
+          {shown.map((row) => (
+            <Box key={rowKey(row)} py="sm" {...rowProps(row)}>
+              <Stack gap={6}>
+                {columns.map((column, i) => {
+                  const value = column.cell(row);
+                  if (isBlank(value)) return null;
+                  if (column.title) return <Box key={i} fw={600} miw={0} style={{ overflowWrap: "anywhere" }}>{value}</Box>;
+                  if (!column.header) return <Box key={i} mt={4}>{value}</Box>;
+                  return (
+                    <Group key={i} justify="space-between" align="flex-start" wrap="nowrap" gap="md">
+                      <Text size="sm" c="dimmed" style={{ flexShrink: 0 }}>{column.header}</Text>
+                      <Box fz="sm" ta="right" miw={0} style={{ overflowWrap: "anywhere" }}>{value}</Box>
+                    </Group>
+                  );
+                })}
+              </Stack>
+            </Box>
+          ))}
+        </div>
+        {footer}
       </Stack>
     );
   }
 
+  const heading = (column: Column<T>, i: number) => {
+    const sorted = sorting?.by === column.header && !!column.sort;
+    const ariaSort = sorted ? (sorting!.descending ? "descending" : "ascending") : undefined;
+    const className = column.align === "right" ? "r" : undefined;
+    if (!column.sort) return <th key={i} className={className}>{column.header}</th>;
+    // A first click sorts numbers from the largest, text from A.
+    const toggle = () => setSorting(sorted ? { by: column.header, descending: !sorting!.descending } : { by: column.header, descending: column.align === "right" });
+    return (
+      <th key={i} className={className} aria-sort={ariaSort}>
+        <button type="button" onClick={toggle}>{column.header}{sorted ? (sorting!.descending ? " ↓" : " ↑") : ""}</button>
+      </th>
+    );
+  };
+  const cellClass = (column: Column<T>) =>
+    [column.align === "right" ? "r" : "", column.ellipsis ? "ellipsis" : column.nowrap ? "nowrap" : column.title ? "title" : ""].filter(Boolean).join(" ") || undefined;
+
   return (
     <Stack gap="xs">
       {stale}
-      <Table.ScrollContainer minWidth={0}>
-        <Table verticalSpacing="xs" highlightOnHover={!!onRowClick}>
-          <Table.Thead>
-            <Table.Tr>
-              {columns.map((column, i) => <Table.Th key={i} style={{ whiteSpace: "nowrap" }}>{column.header}</Table.Th>)}
-            </Table.Tr>
-          </Table.Thead>
-          <Table.Tbody>
-            {rows.map((row) => (
-              <Table.Tr key={rowKey(row)} {...rowProps(row)}>
+      <Box style={{ overflowX: "auto" }}>
+        <table className="dense">
+          <thead>
+            <tr>{columns.map(heading)}</tr>
+          </thead>
+          <tbody>
+            {shown.map((row) => (
+              <tr key={rowKey(row)} {...rowProps(row)}>
                 {columns.map((column, i) => (
-                  <Table.Td key={i} style={column.nowrap ? { whiteSpace: "nowrap" } : column.title ? TITLE_CELL : undefined}>{column.cell(row)}</Table.Td>
+                  <td key={i} className={cellClass(column)} style={column.ellipsis ? { width: column.ellipsis } : undefined}>{column.cell(row)}</td>
                 ))}
-              </Table.Tr>
+              </tr>
             ))}
-          </Table.Tbody>
-        </Table>
-      </Table.ScrollContainer>
+          </tbody>
+        </table>
+      </Box>
+      {footer}
     </Stack>
   );
 }

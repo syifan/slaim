@@ -59,28 +59,26 @@ function rule(selector: string): Record<string, string> {
   return Object.fromEntries([...body.matchAll(/([\w-]+):\s*([^;]+);/g)].map((m) => [m[1]!, m[2]!.trim()]));
 }
 
-test("every state chip is styled, with text that reads on its background, on both themes", () => {
-  // What the stylesheet assigns: each tone's background, and its text color or the chips' common one.
-  const neutral = { light: rule(":root"), dark: rule(':root[data-mantine-color-scheme="dark"]') };
-  const tones: Tone[] = ["active", "good", "neutral", "warning", "bad"];
-  for (const tone of tones) {
-    for (const scheme of ["light", "dark"] as const) {
-      const styles = { ...rule(".chip"), ...rule(`.chip[data-tone="${tone}"]`) };
-      const value = (v: string) => /^var\((--[\w-]+)\)$/.exec(v)?.[1];
-      const resolve = (v: string) => (value(v) ? neutral[scheme][value(v)!]! : v);
-      const [text, background] = [resolve(styles.color!), resolve(styles.background!)];
-      expect(contrast(text, background), `${tone}, ${scheme}: ${text} on ${background}`).toBeGreaterThanOrEqual(4.5);
-      // Bars and message edges use the same color for the tone as the chip does.
-      expect(styles.background).toBe(TONE_COLOR[tone]);
-    }
+test("every state has a mark: a dot in its tone's color, by a label in the page's text color", () => {
+  const vars = { light: rule(":root"), dark: rule(':root[data-mantine-color-scheme="dark"]') };
+  const variable = (v: string) => /^var\((--[\w-]+)\)$/.exec(v)?.[1];
+  for (const scheme of ["light", "dark"] as const) {
+    const at = (name: string) => vars[scheme][name]!;
+    // The label is plain text, so it reads as well as the page's text does.
+    expect(rule(".state").color).toBeUndefined();
+    expect(contrast(at("--s-text"), at("--s-paper")), scheme).toBeGreaterThanOrEqual(4.5);
+    // Every tone has its color on both themes; the colors that alone tell states apart in bars stand out from the page.
+    for (const tone of ["active", "good", "neutral", "warning", "bad"] as const) expect(at(variable(TONE_COLOR[tone])!), `${tone}, ${scheme}`).toMatch(/^#[0-9a-f]{6}$/);
+    for (const name of ["--s-run", "--s-ok", "--s-fail"]) expect(contrast(at(name), at("--s-paper")), `${name}, ${scheme}`).toBeGreaterThanOrEqual(2.9);
   }
+  expect(rule(".state::before").background).toBe("var(--tone)");
 
-  // And each state gets its tone's chip.
   const states = ["running", "succeeded", "pending", "held", "lost", "failed", "cancelled", "ready", "unprobed", "draining", "unreachable", "error", "open", "done", "declined", "enabled", "disabled", "over", "under"];
   renderApp(<>{states.map((state) => <StateChip key={state} state={state} />)}</>);
   for (const state of states) {
-    const chip = screen.getByText(state).closest(".chip") as HTMLElement;
-    expect(chip.dataset.tone, state).toBe(toneOf(state));
+    const mark = screen.getByText(state);
+    expect(mark.dataset.tone, state).toBe(toneOf(state));
+    expect(mark.style.getPropertyValue("--tone"), state).toBe(TONE_COLOR[toneOf(state)]);
   }
-  expect(new Set(states.map(toneOf))).toEqual(new Set(tones));
+  expect(new Set(states.map(toneOf))).toEqual(new Set(["active", "good", "neutral", "warning", "bad"] satisfies Tone[]));
 });
