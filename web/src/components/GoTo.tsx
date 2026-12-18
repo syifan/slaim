@@ -52,15 +52,21 @@ export function GoTo({ onDone }: { onDone?: () => void }) {
     const token = getToken();
     const current = () => mine === choice.current && getToken() === token;
     setText("");
-    onDone?.();
-    if (target.kind === "job") navigate(`/jobs/${target.id}`);
-    else if (target.kind === "machine") navigate(withQuery("/machines", { q: target.name }));
-    else if (target.kind === "search") navigate(withQuery("/jobs", { state: "all", q: target.text }));
+    // `onDone` (e.g. closing the drawer the box is in, which ends the box) only
+    // once the box has led somewhere: not while a task is looked up, nor after
+    // the lookup failed.
+    const lead = (to: string) => {
+      navigate(to);
+      onDone?.();
+    };
+    if (target.kind === "job") lead(`/jobs/${target.id}`);
+    else if (target.kind === "machine") lead(withQuery("/machines", { q: target.name }));
+    else if (target.kind === "search") lead(withQuery("/jobs", { state: "all", q: target.text }));
     else {
       // A task is shown on its job's page.
       try {
         const task = await api<Task>("GET", `/api/tasks/${target.id}`);
-        if (current()) navigate(`/jobs/${task.jobId}?task=${task.id}`);
+        if (current()) lead(`/jobs/${task.jobId}?task=${task.id}`);
       } catch (error) {
         if (current()) notifyError(error);
       }

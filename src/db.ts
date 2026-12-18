@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmodSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DEFAULT_PARAMS, type SchedulerParams } from "./scheduler.ts";
@@ -70,7 +71,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   startedAt INTEGER,               -- the worker confirmed the start
   finishedAt INTEGER,
   stderrTail TEXT,                 -- the end of stderr, read when the task exited
-  errorLine TEXT                   -- the last line of that, which groups failures
+  errorLine TEXT,                  -- the last line of that
+  failureKey TEXT                  -- of a failed task: names its group, by exit code and that line
 );
 -- Also covers the peaks learned per command group (Store.memoryHistory).
 CREATE INDEX IF NOT EXISTS tasks_job_state ON tasks(jobId, state, fingerprint, peakMemoryMb);
@@ -247,6 +249,8 @@ export interface Task {
   stderrTail: string | null;
   /** The last non-empty line of `stderrTail`: failures with the same exit code and line are grouped. */
   errorLine: string | null;
+  /** Of a failed task: its failure group's key (see `failureKey`). */
+  failureKey: string | null;
 }
 
 export interface Request {
@@ -359,15 +363,14 @@ export type JobCounts = Record<"unfinished" | "running" | "pending" | "held" | "
 
 /**
  * What a task list can be narrowed to. `waiting` is pending or lost.
- * `exitCode` and `errorLine` pick out one group of failures; an empty
- * `errorLine` is the group without one. `q` is text in the command, or a
+ * `failure` is a failure group's key. `q` is text in the command, or in a
  * machine's name.
  */
 export interface TaskFilter {
   jobId?: number;
   state?: TaskState | "waiting";
   exitCode?: number;
-  errorLine?: string;
+  failure?: string;
   /** Tasks placed on this machine, now or last. */
   machine?: string;
   q?: string;
@@ -378,6 +381,8 @@ export type TaskOrder = "index" | "newest" | "recent";
 
 /** Failed tasks of a job that exited the same way. */
 export interface FailureGroup {
+  /** Names the group in a task filter, without its line: lines may hold anything a task printed. */
+  key: string;
   exitCode: number | null;
   errorLine: string | null;
   tasks: number;
@@ -443,6 +448,15 @@ export interface WaitingJob {
   waiting: number;
   /** When a task of it was last placed, or else when it was submitted. */
   since: number;
+}
+
+/**
+ * Names a group of failures: those with the same exit code and the same
+ * whole last line of stderr. A hash, so that a filter by group puts no task
+ * output in addresses or logs.
+ */
+export function failureKey(exitCode: number, line: string | null): string {
+  return createHash("sha256").update(`${exitCode}\n${line ?? ""}`).digest("base64url").slice(0, 16);
 }
 
 /** The last non-empty line of a text; what groups failures. */
@@ -843,9 +857,9 @@ export class Store {
       where.push("exitCode = ?");
       args.push(filter.exitCode);
     }
-    if (filter.errorLine !== undefined) {
-      where.push("coalesce(errorLine, '') = ?");
-      args.push(filter.errorLine);
+    if (filter.failure !== undefined) {
+      where.push("failureKey = ?");
+      args.push(filter.failure);
     }
     if (filter.machine !== undefined) {
       where.push("machine = ?");
@@ -853,8 +867,8 @@ export class Store {
     }
     const q = filter.q?.trim();
     if (q) {
-      where.push("(command LIKE ? ESCAPE '\\' OR machine = ?)");
-      args.push(contains(q), q);
+      where.push("(command LIKE ? ESCAPE '\\' OR machine LIKE ? ESCAPE '\\')");
+      args.push(contains(q), contains(q));
     }
     return { where: where.join(" AND "), args };
   }
@@ -920,8 +934,9 @@ export class Store {
   /** The task exited; `stderrTail` is the end of what it wrote to stderr. */
   finishTask(id: number, exitCode: number, stderrTail: string | null = null): void {
     this.run(
-      "UPDATE tasks SET state = ?, exitCode = ?, finishedAt = ?, stderrTail = ?, errorLine = ? WHERE id = ? AND state = 'running'",
-      exitCode === 0 ? "succeeded" : "failed", exitCode, Date.now(), stderrTail, lastLine(stderrTail), id,
+      "UPDATE tasks SET state = ?, exitCode = ?, finishedAt = ?, stderrTail = ?, errorLine = ?, failureKey = ? WHERE id = ? AND state = 'running'",
+      exitCode === 0 ? "succeeded" : "failed", exitCode, Date.now(), stderrTail, lastLine(stderrTail),
+      exitCode === 0 ? null : failureKey(exitCode, lastLine(stderrTail)), id,
     );
   }
 
@@ -1015,12 +1030,12 @@ export class Store {
     const etaMs = job.cancelled || left === 0 ? 0 : recent > 0 ? Math.round((left / recent) * window) : null;
 
     const failureGroups = this.all<FailureGroup>(
-      `SELECT exitCode, errorLine, count(*) AS tasks, max(finishedAt) AS lastAt FROM tasks
-       WHERE jobId = ? AND state = 'failed' GROUP BY exitCode, errorLine ORDER BY tasks DESC, lastAt DESC LIMIT ?`,
+      `SELECT failureKey AS key, min(exitCode) AS exitCode, min(errorLine) AS errorLine, count(*) AS tasks, max(finishedAt) AS lastAt FROM tasks
+       WHERE jobId = ? AND state = 'failed' GROUP BY failureKey ORDER BY tasks DESC, lastAt DESC LIMIT ?`,
       jobId, FAILURE_GROUPS,
     );
     const allGroups = this.get<{ n: number }>(
-      "SELECT count(*) AS n FROM (SELECT 1 FROM tasks WHERE jobId = ? AND state = 'failed' GROUP BY exitCode, errorLine)",
+      "SELECT count(DISTINCT failureKey) AS n FROM tasks WHERE jobId = ? AND state = 'failed'",
       jobId,
     )!.n;
     const otherFailures = {

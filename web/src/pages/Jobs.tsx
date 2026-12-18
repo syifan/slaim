@@ -1,4 +1,4 @@
-import { Autocomplete, Select } from "@mantine/core";
+import { Autocomplete } from "@mantine/core";
 import { IconSearch } from "@tabler/icons-react";
 import { Link, useSearchParams } from "wouter";
 import { withQuery } from "../api/client.ts";
@@ -121,14 +121,18 @@ export function Jobs({ me }: { me: User }) {
             onBlur={(e) => set({ user: e.currentTarget.value.trim() })}
             onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
           />
-          <Select
+          {/* Any label may be typed: jobs may ask for one no machine has (yet); the machines' labels are suggestions. */}
+          <Autocomplete
             aria-label="Label"
             placeholder="Any label"
             w={110}
             data={labels}
-            value={label || null}
-            onChange={(value) => set({ label: value ?? "" })}
-            clearable
+            defaultValue={label}
+            key={`label:${label}`}
+            autoCapitalize="none"
+            onOptionSubmit={(value) => set({ label: value })}
+            onBlur={(e) => set({ label: e.currentTarget.value.trim() })}
+            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
           />
         </div>
         <DataTable

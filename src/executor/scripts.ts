@@ -194,7 +194,11 @@ for t in ${watch.map(sq).join(" ")}; do
   fi
   echo "task $t $st $(cat "$s/peak_kb" 2>/dev/null || echo -)"
   case "$st" in
-    exited*) echo "stderr $t $(tail -c ${STDERR_TAIL_BYTES} "$t/stderr" 2>/dev/null | od -An -v -tx1 | tr -d ' \\n')" ;;
+    # Only from a regular file: a task may have made its stderr a FIFO or a
+    # link, and reading that could block the poll of the whole machine.
+    exited*) if [ -f "$t/stderr" ] && [ ! -L "$t/stderr" ]; then
+        echo "stderr $t $(tail -c ${STDERR_TAIL_BYTES} "$t/stderr" 2>/dev/null | od -An -v -tx1 | tr -d ' \\n')"
+      fi ;;
   esac
 done
 ${METRICS}

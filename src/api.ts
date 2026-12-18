@@ -137,15 +137,15 @@ const jobQuery = z.object({
 });
 
 /**
- * The filters of task lists. `error` is the last line of stderr that groups
- * failures; empty for none. `machine` is exact; `q` is free text.
+ * The filters of task lists. `failure` is a failure group's key, from the
+ * job's summary. `machine` is exact; `q` is free text.
  */
 const taskQuery = z.object({
   state: z.enum([...TASK_STATES, "waiting"]).optional(),
   machine: z.string().min(1).optional(),
   q: z.string().optional(),
   exitCode: z.coerce.number().int().optional(),
-  error: z.string().optional(),
+  failure: z.string().min(1).optional(),
   sort: z.enum(["index", "newest", "recent"]).optional(),
   offset: z.coerce.number().int().min(0).default(0),
 });
@@ -291,9 +291,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   });
   /** In submission order unless `sort` says otherwise. `X-Total-Count` says how many tasks match. */
   app.get("/api/jobs/:id/tasks", (c) => {
-    const { sort, error, ...filter } = { ...query(c, taskQuery), jobId: id(c) };
-    c.header("X-Total-Count", String(store.countTasks({ ...filter, errorLine: error })));
-    return c.json(store.listTasks({ ...filter, errorLine: error, order: sort, limit: limit(c, 1000) }));
+    const { sort, ...filter } = { ...query(c, taskQuery), jobId: id(c) };
+    c.header("X-Total-Count", String(store.countTasks(filter)));
+    return c.json(store.listTasks({ ...filter, order: sort, limit: limit(c, 1000) }));
   });
   /** Releases a job that was submitted with `hold`. */
   app.post("/api/jobs/:id/start", (c) => {
@@ -343,9 +343,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
 
   /** Tasks of all jobs, newest first unless `sort` says otherwise. `X-Total-Count` says how many match. */
   app.get("/api/tasks", (c) => {
-    const { sort, error, ...filter } = query(c, taskQuery);
-    c.header("X-Total-Count", String(store.countTasks({ ...filter, errorLine: error })));
-    return c.json(store.listTasks({ ...filter, errorLine: error, order: sort, limit: limit(c, 200) }));
+    const { sort, ...filter } = query(c, taskQuery);
+    c.header("X-Total-Count", String(store.countTasks(filter)));
+    return c.json(store.listTasks({ ...filter, order: sort, limit: limit(c, 200) }));
   });
   app.get("/api/tasks/:id", (c) => {
     const task = store.getTask(id(c));

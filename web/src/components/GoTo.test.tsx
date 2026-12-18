@@ -1,6 +1,7 @@
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
+import { useState } from "react";
 import { useLocation } from "wouter";
 import { renderApp } from "../test/render.tsx";
 import { GoTo, targetsFor } from "./GoTo.tsx";
@@ -34,4 +35,30 @@ test("a task's lookup that answers after a newer choice is dropped", async () =>
   await act(async () => answer(new Response(JSON.stringify({ id: 12, jobId: 3 }))));
   await new Promise((r) => setTimeout(r, 50));
   expect(screen.getByRole("status").textContent).toBe("/jobs/5");
+});
+
+test("in the drawer, the box stays until a task's lookup has led to its job; a failed lookup keeps it open", async () => {
+  Element.prototype.scrollIntoView ??= () => {};
+  let answer: (r: Response) => void = () => {};
+  vi.stubGlobal("fetch", (input: RequestInfo | URL) =>
+    String(input).startsWith("/api/tasks/") ? new Promise<Response>((resolve) => (answer = resolve)) : Promise.resolve(new Response("[]")),
+  );
+  // As the drawer does: closing it ends the box.
+  function Drawer() {
+    const [open, setOpen] = useState(true);
+    return open ? <GoTo onDone={() => setOpen(false)} /> : <p>closed</p>;
+  }
+  const Where = () => <output>{useLocation()[0]}</output>;
+  renderApp(<><Drawer /><Where /></>, "/");
+  const box = () => screen.getByPlaceholderText("Go to job, task or machine…");
+
+  await userEvent.type(box(), "t99{Enter}");
+  await act(async () => answer(new Response(JSON.stringify({ error: "no such task" }), { status: 404 })));
+  expect(box()).toBeTruthy(); // still open, to try again
+
+  await userEvent.type(box(), "t12{Enter}");
+  expect(box()).toBeTruthy(); // open while the task is looked up
+  await act(async () => answer(new Response(JSON.stringify({ id: 12, jobId: 3 }))));
+  await waitFor(() => expect(screen.getByRole("status").textContent).toBe("/jobs/3"));
+  expect(screen.getByText("closed")).toBeTruthy();
 });

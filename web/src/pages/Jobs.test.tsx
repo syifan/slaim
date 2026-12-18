@@ -135,3 +135,19 @@ test("going back to a later page of a longer list keeps that page, though the li
   expect(screen.getByText("26–30 of 30")).toBeTruthy();
   expect(asked(fetch)).not.toContain("/api/jobs?state=unfinished&limit=25");
 });
+
+test("a label no machine has can be asked for, from the address or typed", async () => {
+  const fetch = serve({
+    "GET /api/machines": { body: [] },
+    "GET /api/jobs?label=fpga&state=unfinished&limit=25": { body: [mine] },
+    "GET /api/jobs/counts?label=fpga&days=7": { body: counts },
+    "GET /api/jobs?label=tpu&state=unfinished&limit=25": { body: [] },
+  });
+  renderApp(<Jobs me={me} />, "/jobs?label=fpga");
+  expect(await screen.findByRole("link", { name: "fir sweep" })).toBeTruthy();
+  const box = screen.getByPlaceholderText("Any label") as HTMLInputElement;
+  expect(box.value).toBe("fpga");
+  await userEvent.clear(box);
+  await userEvent.type(box, "tpu{Enter}");
+  await waitFor(() => expect(asked(fetch)).toContain("/api/jobs?label=tpu&state=unfinished&limit=25"));
+});

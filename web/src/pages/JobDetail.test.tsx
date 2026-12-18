@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import type { Job, JobProgress, Task, User } from "../api/types.ts";
 import { renderApp } from "../test/render.tsx";
+import { useSearch } from "wouter";
 import { JobDetail } from "./JobDetail.tsx";
 
 const me: User = { login: "me", isAdmin: false, quotaCores: null, createdAt: 0 };
@@ -12,7 +13,7 @@ const job = (counts: Job["taskCounts"], name = "sweep"): Job => ({
 });
 const task = (id: number, change: Partial<Task>): Task => ({
   id, jobId: 1, idx: id, command: `./sim ${id}`, env: {}, fingerprint: "./sim", state: "pending", machine: null, attempt: 0,
-  exitCode: null, peakMemoryMb: null, placedAt: null, startedAt: null, finishedAt: null, stderrTail: null, errorLine: null, ...change,
+  exitCode: null, peakMemoryMb: null, placedAt: null, startedAt: null, finishedAt: null, stderrTail: null, errorLine: null, failureKey: null, ...change,
 });
 const progress = (change: Partial<JobProgress> = {}): JobProgress => ({
   counts: {}, bucketMs: 600_000, finished: [], etaMs: null, failureGroups: [], otherFailures: { groups: 0, tasks: 0 }, machines: [], otherMachines: { machines: 0, running: 0, failed: 0 }, ...change,
@@ -39,8 +40,8 @@ test("with failures, the task list shows the failed ones first; a failure group 
   const silent = task(8, { state: "failed", machine: "epyc-002", exitCode: 1 });
   const { asked } = serve(
     () => job({ succeeded: 10, failed: 2, running: 3 }),
-    (url) => ({ body: url.includes("error=Segmentation") ? [failed] : url.includes("error=&") || url.endsWith("error=") ? [silent] : [failed, silent] }),
-    progress({ failureGroups: [{ exitCode: 139, errorLine: "Segmentation fault", tasks: 1, lastAt: 5 }, { exitCode: 1, errorLine: null, tasks: 1, lastAt: 4 }] }),
+    (url) => ({ body: url.includes("failure=k139") ? [failed] : url.includes("failure=k1") ? [silent] : [failed, silent] }),
+    progress({ failureGroups: [{ key: "k139", exitCode: 139, errorLine: "Segmentation fault", tasks: 1, lastAt: 5 }, { key: "k1", exitCode: 1, errorLine: null, tasks: 1, lastAt: 4 }] }),
   );
   renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
 
@@ -51,13 +52,13 @@ test("with failures, the task list shows the failed ones first; a failure group 
   const groups = (await screen.findByText("Segmentation fault")).closest(".rule-list") as HTMLElement;
   await userEvent.click(within(groups).getAllByRole("button", { name: "Show" })[0]!);
   await waitFor(() => expect(screen.queryByText("./sim 8")).toBeNull());
-  expect(asked()).toContain("/api/jobs/1/tasks?state=failed&exitCode=139&sort=recent&limit=25&error=Segmentation%20fault");
+  expect(asked()).toContain("/api/jobs/1/tasks?state=failed&failure=k139&sort=recent&limit=25");
 
   // The group without a line on stderr is a filter too.
   await userEvent.click(within(groups).getAllByRole("button", { name: "Show" })[1]!);
   expect(await screen.findByText("./sim 8")).toBeTruthy();
   expect(screen.queryByText("./sim 7")).toBeNull();
-  expect(asked()).toContain("/api/jobs/1/tasks?state=failed&exitCode=1&sort=recent&limit=25&error=");
+  expect(asked()).toContain("/api/jobs/1/tasks?state=failed&failure=k1&sort=recent&limit=25");
 
   await userEvent.click(screen.getByRole("button", { name: "Show all failures" }));
   expect(await screen.findByText("./sim 7")).toBeTruthy();
@@ -105,18 +106,18 @@ test("a job whose refresh fails stays on screen, marked as old", async () => {
 });
 
 const groups = progress({
-  failureGroups: [{ exitCode: 139, errorLine: "Segmentation fault", tasks: 1, lastAt: 5 }],
+  failureGroups: [{ key: "k139", exitCode: 139, errorLine: "Segmentation fault", tasks: 1, lastAt: 5 }],
   machines: [{ machine: "epyc-7", running: 2, failed: 1 }],
 });
 const failing = () => job({ succeeded: 1, failed: 1, running: 2, lost: 1 });
 
 test("a machine's link drops the failure group, and a failure group's or the lost tasks' link drops the search", async () => {
   const { asked } = serve(failing, () => ({ body: [] }), groups);
-  const { queryClient } = renderApp(<JobDetail id="1" me={me} />, "/jobs/1?tasks=failed&exit=139&error=Segmentation%20fault");
+  const { queryClient } = renderApp(<JobDetail id="1" me={me} />, "/jobs/1?tasks=failed&failure=k139");
   // Each list asked again, so that the last request is the one shown.
   const forgetLists = () => queryClient.removeQueries({ predicate: ({ queryKey }) => String(queryKey[0]).includes("/tasks") });
   const box = (await screen.findByRole("textbox", { name: "Filter tasks" })) as HTMLInputElement;
-  await waitFor(() => expect(asked()).toContain("/api/jobs/1/tasks?state=failed&exitCode=139&sort=recent&limit=25&error=Segmentation%20fault"));
+  await waitFor(() => expect(asked()).toContain("/api/jobs/1/tasks?state=failed&failure=k139&sort=recent&limit=25"));
 
   // The machine is an exact filter, shown and clearable; the search box stays for free text.
   await userEvent.click(await screen.findByRole("button", { name: "epyc-7" }));
@@ -132,7 +133,7 @@ test("a machine's link drops the failure group, and a failure group's or the los
   const list = screen.getByText("Segmentation fault").closest(".rule-list") as HTMLElement;
   forgetLists();
   await userEvent.click(within(list).getAllByRole("button", { name: "Show" })[0]!);
-  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=failed&exitCode=139&sort=recent&limit=25&error=Segmentation%20fault"));
+  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=failed&failure=k139&sort=recent&limit=25"));
   expect(box.value).toBe("");
 
   await userEvent.type(box, "fft");
@@ -170,7 +171,7 @@ test("the input files are read only when asked for, and not polled", async () =>
 
 test("the remaining failure groups are counted, with a link to all failed tasks", async () => {
   const { asked } = serve(() => job({ failed: 30 }), () => ({ body: [] }), progress({ ...groups, otherFailures: { groups: 4, tasks: 9 } }));
-  renderApp(<JobDetail id="1" me={me} />, "/jobs/1?tasks=failed&exit=139&error=Segmentation%20fault");
+  renderApp(<JobDetail id="1" me={me} />, "/jobs/1?tasks=failed&failure=k139");
   expect(await screen.findByText("9 more failed tasks in 4 other groups")).toBeTruthy();
   await userEvent.click(screen.getByRole("button", { name: "Show all failed" }));
   await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=failed&sort=recent&limit=25"));
@@ -186,5 +187,19 @@ test("a drill-down drops a search still being typed, also when the address had n
   expect(box.value).toBe("");
   await new Promise((r) => setTimeout(r, 400));
   expect(asked().some((url) => url.includes("q=abc"))).toBe(false);
-  expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=failed&exitCode=139&sort=recent&limit=25&error=Segmentation%20fault");
+  expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=failed&failure=k139&sort=recent&limit=25");
+});
+
+test("a failure group's drill-down puts no task output in the address or the requests", async () => {
+  const secret = "token=hunter2 leaked";
+  const { fetch } = serve(failing, () => ({ body: [] }), progress({ failureGroups: [{ key: "kX", exitCode: 2, errorLine: secret, tasks: 3, lastAt: 5 }] }));
+  const Address = () => <output>{useSearch()}</output>;
+  renderApp(<><JobDetail id="1" me={me} /><Address /></>, "/jobs/1");
+  const list = (await screen.findByText(secret)).closest(".rule-list") as HTMLElement;
+  await userEvent.click(within(list).getAllByRole("button", { name: "Show" })[0]!);
+  expect(await screen.findByText(/Failures with exit 2/)).toBeTruthy();
+  const urls = fetch.mock.calls.map((call) => decodeURIComponent(String(call[0])));
+  expect(urls).toContain("/api/jobs/1/tasks?state=failed&failure=kX&sort=recent&limit=25");
+  expect(urls.some((url) => url.includes("hunter2"))).toBe(false);
+  expect(screen.getByRole("status").textContent).toBe("tasks=failed&failure=kX");
 });

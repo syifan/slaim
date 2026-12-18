@@ -137,16 +137,17 @@ have only standard tools: sh, curl, tar and the like.
   failed, cancelled) and \`taskCounts\` by task state.
 - \`GET /api/jobs/<id>/summary\`: counts by task state, finished tasks per
   10 minutes, an estimate of the time left, and failures grouped by exit code
-  and the last line of stderr: the 20 largest groups, and \`otherFailures\`
-  counting the groups and failed tasks past those.
+  and the last line of stderr: the 20 largest groups, each with a \`key\`,
+  and \`otherFailures\` counting the groups and failed tasks past those.
 - \`GET /api/jobs/<id>/tasks?state=failed&limit=1000&offset=0\`: the tasks.
   Task states: pending, running, succeeded, failed (non-zero exit), lost
   (the worker became unreachable; the task is run again automatically),
   cancelled. Failed tasks are not retried; submit them again if you want.
   A finished task has \`stderrTail\` (the last 500 bytes of its stderr) and
-  \`errorLine\` (the last line of that). More filters: \`exitCode=<n>\`,
-  \`error=<errorLine>\` (one failure group), \`machine=<name>\` (tasks placed
-  on that machine), \`q=<text in the command>\`.
+  \`errorLine\` (the last line of that); a failed one has \`failureKey\`.
+  More filters: \`exitCode=<n>\`, \`failure=<key>\` (one failure group, by
+  its key from the summary), \`machine=<name>\` (tasks placed on that
+  machine), \`q=<text in the command or a machine's name>\`.
 - \`GET /api/jobs?user=<login>&state=unfinished\`: jobs, newest first.
   \`state\` is a job state, or \`unfinished\`, \`finished\` or
   \`failures\` (has failed tasks). Also \`label=<label>\`, \`q=<id, or
@@ -162,7 +163,8 @@ Poll at a calm pace (every 30 seconds or slower). slaim sends no messages.
 
 Outputs stay on the worker, in the task's directory. \`stdout\` and
 \`stderr\` are captured there. The head reads files from the worker when you
-ask and keeps no copy, so fetch what you need soon after the job finishes.
+ask; of the outputs it keeps only the last 500 bytes of each exited task's
+stderr (\`stderrTail\`). Fetch what you need soon after the job finishes.
 
 - \`GET /api/tasks/<taskId>/files\`: list of \`{path, size}\`
 - \`GET /api/tasks/<taskId>/files/<path>\`: one file, e.g. \`.../files/stdout\`

@@ -129,6 +129,8 @@ export interface Task {
   stderrTail: string | null;
   /** The last non-empty line of `stderrTail`: failures with the same exit code and line are grouped. */
   errorLine: string | null;
+  /** Of a failed task: its failure group's key. */
+  failureKey: string | null;
 }
 
 /** The groups the job list offers as filters, with how many jobs each holds. */
@@ -136,6 +138,8 @@ export type JobCounts = Record<"unfinished" | "running" | "pending" | "held" | "
 
 /** Failed tasks of a job that exited the same way. */
 export interface FailureGroup {
+  /** Names the group in a task filter (`failure=`), without its line. */
+  key: string;
   exitCode: number | null;
   errorLine: string | null;
   tasks: number;

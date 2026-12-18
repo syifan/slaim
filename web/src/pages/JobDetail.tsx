@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Link, useSearchParams } from "wouter";
 import { api, withQuery } from "../api/client.ts";
 import { POLL, useAction, useApiQuery, usePagedQuery } from "../api/hooks.ts";
-import type { FileEntry, Job, JobProgress, Task, TaskState, User } from "../api/types.ts";
+import type { FailureGroup, FileEntry, Job, JobProgress, Task, TaskState, User } from "../api/types.ts";
 import { QueryError, Section, StateChip } from "../components/bits.tsx";
 import { FinishedBars } from "../components/charts.tsx";
 import { confirmDestructive } from "../components/confirm.tsx";
@@ -34,14 +34,13 @@ const TASK_FILTERS: { value: TaskFilter; label: string; of: TaskState[] }[] = [
 
 /**
  * Address parameters of the task list: `tasks` (the filter), `machine`, `q`,
- * `exit` and `error` (one failure group), `page`; and the search being typed.
+ * `failure` (one failure group, by its key), `page`; and the search being typed.
  */
 function useTaskParams(counts: Job["taskCounts"]) {
   const [params, setParams] = useSearchParams();
   const asked = params.get("tasks");
   // With failures, the failed tasks are what one wants to see first.
   const filter: TaskFilter = TASK_FILTERS.some((f) => f.value === asked) ? (asked as TaskFilter) : counts.failed ? "failed" : "all";
-  const exit = params.get("exit");
   const q = params.get("q") ?? "";
   const apply = (changes: Record<string, string | null>) =>
     setParams((old) => {
@@ -59,9 +58,8 @@ function useTaskParams(counts: Job["taskCounts"]) {
     q,
     search,
     machine: params.get("machine") || undefined,
-    exitCode: exit !== null && exit !== "" && Number.isFinite(Number(exit)) ? Number(exit) : undefined,
-    /** The failure group's last line; "" for the group without one. */
-    error: params.get("error") ?? undefined,
+    /** A failure group's key: the address holds no task output. */
+    failure: params.get("failure") || undefined,
     page: Math.max(1, Number(params.get("page")) || 1),
     openTask: Number(params.get("task")) || null,
     /**
@@ -78,33 +76,32 @@ function useTaskParams(counts: Job["taskCounts"]) {
 
 type Params = ReturnType<typeof useTaskParams>;
 
-function Tasks({ job, p }: { job: Job; p: Params }) {
+function Tasks({ job, p, groups }: { job: Job; p: Params; groups: FailureGroup[] }) {
   const filter = TASK_FILTERS.find((f) => f.value === p.filter)!;
   const finishedOnly = p.filter === "failed" || p.filter === "succeeded" || p.filter === "cancelled";
   const path = withQuery(`/api/jobs/${job.id}/tasks`, {
     state: p.filter === "all" ? undefined : p.filter,
     machine: p.machine,
     q: p.q,
-    exitCode: p.exitCode,
+    failure: p.failure,
     // Finished tasks, the most recent first; the others in submission order.
     sort: finishedOnly ? "recent" : undefined,
     limit: PAGE_SIZE,
     offset: (p.page - 1) * PAGE_SIZE || undefined,
   });
-  // An empty `error` is the group of failures with nothing on stderr, so it is sent too.
-  const tasks = usePagedQuery<Task>(p.error === undefined ? path : `${path}&error=${encodeURIComponent(p.error)}`);
+  const tasks = usePagedQuery<Task>(path);
   useLastPageAtMost(p.page, PAGE_SIZE, tasks, (page) => p.set({ page: page > 1 ? String(page) : null }));
   const options: ChipOption<TaskFilter>[] = TASK_FILTERS
     .filter((f) => f.value === "all" || f.value === "running" || f.value === "waiting" || f.value === "failed" || f.value === "succeeded" || f.of.some((s) => job.taskCounts[s]) || f.value === p.filter)
     .map((f) => ({ value: f.value, label: f.label, count: f.value === "all" ? totalOf(job.taskCounts) : f.of.reduce((n, s) => n + (job.taskCounts[s] ?? 0), 0) }));
 
-  const group = p.exitCode !== undefined || p.error !== undefined;
+  const group = p.failure === undefined ? undefined : groups.find((g) => g.key === p.failure);
 
   return (
     <section className="section">
       <h2>Tasks</h2>
       <div className="filters">
-        <FilterChips label="Tasks to show" options={options} value={filter.value} onChange={(value) => p.set({ tasks: value, exit: null, error: null })} />
+        <FilterChips label="Tasks to show" options={options} value={filter.value} onChange={(value) => p.set({ tasks: value, failure: null })} />
         <span className="spacer" />
         <SearchBox
           aria-label="Filter tasks"
@@ -119,13 +116,19 @@ function Tasks({ job, p }: { job: Job; p: Params }) {
           <CloseButton size="sm" aria-label="Show tasks on any machine" onClick={() => p.set({ machine: null })} />
         </Group>
       )}
-      {group && (
+      {p.failure !== undefined && (
         <Group gap={6} mb={8} className="sub">
           <span>
-            Failures with {p.exitCode !== undefined ? `exit ${p.exitCode}` : "any exit"}
-            {p.error !== undefined && <> and last line <span className="mono" title={p.error}>{p.error ? shorten(p.error) : "(none)"}</span></>}
+            {group ? (
+              <>
+                Failures with exit {group.exitCode} and{" "}
+                {group.errorLine === null ? "nothing on stderr" : <>last line <span className="mono" title={group.errorLine}>{shorten(group.errorLine)}</span></>}
+              </>
+            ) : (
+              "One group of failures"
+            )}
           </span>
-          <CloseButton size="sm" aria-label="Show all failures" onClick={() => p.set({ exit: null, error: null })} />
+          <CloseButton size="sm" aria-label="Show all failures" onClick={() => p.set({ failure: null })} />
         </Group>
       )}
       <DataTable
@@ -159,14 +162,14 @@ function Failures({ progress, counts, p }: { progress: JobProgress; counts: Job[
       <p className="sub">By exit code and last line of stderr.</p>
       <div className="rule-list">
         {progress.failureGroups.map((g) => (
-          <div key={`${g.exitCode}:${g.errorLine}`} className="group-row">
+          <div key={g.key} className="group-row">
             <span className="n">{count(g.tasks)}</span>
             <span style={{ minWidth: 0 }}>
               exit {g.exitCode}
               <br />
               <span className="mono muted" style={{ overflowWrap: "anywhere" }} title={g.errorLine ?? undefined}>{g.errorLine === null ? "no output on stderr" : shorten(g.errorLine)}</span>
             </span>
-            <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "failed", exit: String(g.exitCode), error: g.errorLine ?? "", q: null, machine: null })}>Show</Anchor>
+            <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "failed", failure: g.key, q: null, machine: null })}>Show</Anchor>
           </div>
         ))}
         {progress.otherFailures.groups > 0 && (
@@ -175,14 +178,14 @@ function Failures({ progress, counts, p }: { progress: JobProgress; counts: Job[
             <span className="muted">
               {count(progress.otherFailures.tasks)} more failed {progress.otherFailures.tasks === 1 ? "task" : "tasks"} in {plural(progress.otherFailures.groups, "other group")}
             </span>
-            <Anchor component="button" type="button" fz="sm" aria-label="Show all failed" onClick={() => p.set({ tasks: "failed", exit: null, error: null, q: null, machine: null })}>Show</Anchor>
+            <Anchor component="button" type="button" fz="sm" aria-label="Show all failed" onClick={() => p.set({ tasks: "failed", failure: null, q: null, machine: null })}>Show</Anchor>
           </div>
         )}
         {lost > 0 && (
           <div className="group-row">
             <span className="n" style={{ color: "var(--s-text)" }}>{count(lost)}</span>
             <span>lost<br /><span className="muted">Their machine became unreachable; they run again.</span></span>
-            <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "lost", exit: null, error: null, q: null, machine: null })}>Show</Anchor>
+            <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "lost", failure: null, q: null, machine: null })}>Show</Anchor>
           </div>
         )}
       </div>
@@ -208,7 +211,7 @@ function WhereItRuns({ progress, p }: { progress: JobProgress; p: Params }) {
           {
             header: "Machine",
             title: true,
-            cell: (m) => (m.machine ? <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "all", machine: m.machine, exit: null, error: null, q: null })}>{m.machine}</Anchor> : <span className="muted">{plural(rest.machines, "more")}</span>),
+            cell: (m) => (m.machine ? <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "all", machine: m.machine, failure: null, q: null })}>{m.machine}</Anchor> : <span className="muted">{plural(rest.machines, "more")}</span>),
           },
           { header: "Running", align: "right", cell: (m) => <span className={m.machine ? undefined : "muted"}>{count(m.running)}</span> },
           { header: "Failed here", align: "right", cell: (m) => <span className={m.failed && m.machine ? "fail-text" : "muted"}>{count(m.failed)}</span> },
@@ -321,7 +324,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
             <QueryError error={progress.error} updatedAt={progress.data && progress.dataUpdatedAt} />
             {progress.data && <FinishedBars buckets={progress.data.finished} bucketMs={progress.data.bucketMs} />}
           </section>
-          <Tasks job={j} p={p} />
+          <Tasks job={j} p={p} groups={progress.data?.failureGroups ?? []} />
         </div>
         <div>
           {progress.data && <Failures progress={progress.data} counts={c} p={p} />}

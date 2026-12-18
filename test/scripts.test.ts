@@ -116,6 +116,23 @@ describe("worker scripts on this machine", () => {
     expect(await until(executor, "15-0", (s) => s.state === "exited")).toMatchObject({ stderrTail: null });
   });
 
+  it("does not read a stderr that is a FIFO or a link: the poll of the other tasks and the machine comes back", async () => {
+    const executor = new LocalExecutor();
+    await executor.startTask(here, { runDir: "16-0", command: `rm stderr && mkfifo stderr; exit 4`, env: {} });
+    await executor.startTask(here, { runDir: "17-0", command: `rm stderr && ln -s /etc/passwd stderr; exit 5`, env: {} });
+    await executor.startTask(here, { runDir: "18-0", command: "echo fine >&2; exit 1", env: {} });
+    await until(executor, "18-0", (s) => s.state === "exited");
+    await until(executor, "16-0", (s) => s.state === "exited");
+    const poll = await Promise.race([
+      executor.poll(here, ["16-0", "17-0", "18-0"], []),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the poll hung")), 5000)),
+    ]);
+    expect(poll.tasks.get("16-0")).toMatchObject({ state: "exited", exitCode: 4, stderrTail: null });
+    expect(poll.tasks.get("17-0")).toMatchObject({ state: "exited", exitCode: 5, stderrTail: null });
+    expect(poll.tasks.get("18-0")).toMatchObject({ state: "exited", exitCode: 1, stderrTail: "fine\n" });
+    expect(poll.freeDiskMb).toBeGreaterThan(0);
+  });
+
   it("reports a running task and measures its peak memory", async () => {
     const executor = new LocalExecutor();
     // Holds about 40 MB in a shell variable for a few seconds.

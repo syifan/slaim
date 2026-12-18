@@ -67,6 +67,13 @@ describe("paged and filtered lists", () => {
     const ids = async (query: string) => (await c.api("alice", "GET", `/api/jobs/${id}/tasks?${query}`)).body.map((t: any) => t.id);
     expect(await ids("machine=m1")).toEqual([b!.id]);
     expect(await ids("q=m1")).toEqual([a!.id, b!.id]); // free text: the command, or the machine
+    // Free text matches part of a machine's name, on both routes; `machine` only the whole.
+    const other = store.createJob({ ...newJob(), tasks: [{ command: "./x", env: {}, fingerprint: "./x" }] });
+    const [x] = store.listTasks({ jobId: other, limit: 1 });
+    store.placeTask(x!.id, "epyc-031");
+    expect((await c.api("alice", "GET", `/api/jobs/${other}/tasks?q=PYC-03`)).body.map((t: any) => t.id)).toEqual([x!.id]);
+    expect((await c.api("alice", "GET", "/api/tasks?q=pyc-03")).body.map((t: any) => t.id)).toEqual([x!.id]);
+    expect((await c.api("alice", "GET", "/api/tasks?machine=pyc-03")).body).toEqual([]);
     expect((await c.api("alice", "GET", `/api/tasks?machine=m2`)).body.map((t: any) => t.id)).toEqual([a!.id]);
   });
 
@@ -80,7 +87,8 @@ describe("paged and filtered lists", () => {
     });
     const groups = store.jobProgress(id)!.failureGroups;
     expect(groups.map((g) => [g.errorLine, g.tasks])).toEqual([[`${shared} a`, 2], [`${shared} b`, 1]]);
-    expect(store.countTasks({ jobId: id, errorLine: `${shared} b` })).toBe(1);
+    expect(groups[0]!.key).not.toBe(groups[1]!.key);
+    expect(store.countTasks({ jobId: id, failure: groups[1]!.key })).toBe(1);
   });
 
   it("pages all tasks in submission order across jobs without repeats", () => {
@@ -140,11 +148,17 @@ describe("paged and filtered lists", () => {
     expect(failed.body.map((t: any) => t.idx)).toEqual([0, 1]);
     expect(failed.body[0]).toMatchObject({ stderrTail: "loading\nSegmentation fault\n", errorLine: "Segmentation fault" });
 
-    const group = await c.api("alice", "GET", "/api/jobs/1/tasks?exitCode=2&error=Segmentation%20fault");
+    // A failure group is named by its key, not its line: task output stays out of the address.
+    const { failureGroups } = (await c.api("alice", "GET", "/api/jobs/1/summary")).body;
+    expect(failureGroups.map((g: any) => [g.exitCode, g.errorLine, g.tasks])).toEqual([[2, "Segmentation fault", 2], [1, "out of memory", 1]]);
+    expect(failureGroups[0].key).toMatch(/^[\w-]{16}$/);
+    const group = await c.api("alice", "GET", `/api/jobs/1/tasks?failure=${failureGroups[0].key}`);
     expect(group.body.map((t: any) => t.idx)).toEqual([0, 1]);
+    expect(group.body[0].failureKey).toBe(failureGroups[0].key);
     expect((await c.api("alice", "GET", "/api/jobs/1/tasks?state=waiting")).body).toHaveLength(0);
     expect((await c.api("alice", "GET", "/api/jobs/1/tasks?q=seed%204")).body.map((t: any) => t.idx)).toEqual([4]);
     expect((await c.api("alice", "GET", "/api/jobs/1/tasks?q=m1&state=running")).body).toHaveLength(2);
+
     // Old parameters still work.
     expect((await c.api("alice", "GET", "/api/jobs/1/tasks?limit=1&offset=4")).body.map((t: any) => t.idx)).toEqual([4]);
 
