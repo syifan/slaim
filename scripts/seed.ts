@@ -149,6 +149,8 @@ const BIG: Project = {
 };
 
 export const BIG_TASKS = 100_000;
+/** The cores its owner may hold, set by the policy agent. */
+const BIG_QUOTA = 16_384;
 
 export function machineSpecs(now: number): MachineSpec[] {
   const specs: MachineSpec[] = [];
@@ -174,27 +176,35 @@ export function machineSpecs(now: number): MachineSpec[] {
   return specs;
 }
 
-/** Where tasks can go: free resources per machine, filled first-fit. */
+/** Where tasks can go: free resources per machine. Tasks are spread at random, as a scheduler with many jobs ends up doing. */
 class Ledger {
   free = new Map<string, { cores: number; memoryMb: number; gpus: number }>();
   private order: MachineSpec[];
-  constructor(machines: MachineSpec[]) {
+  private r: ReturnType<typeof random>;
+  constructor(machines: MachineSpec[], r: ReturnType<typeof random>) {
+    this.r = r;
     this.order = machines.filter((m) => m.state === "ready");
     for (const m of this.order) this.free.set(m.name, { cores: m.cores, memoryMb: m.memoryMb, gpus: m.gpus });
   }
   place(p: Project): string | null {
-    for (const m of this.order) {
-      if (p.label && m.label !== p.label) continue;
-      if (!p.label && m.label === "grace") continue; // x86 binaries
+    const fits = (m: MachineSpec) => {
+      if (p.label ? m.label !== p.label : m.label === "grace") return false; // x86 binaries stay off the Grace nodes
       const f = this.free.get(m.name)!;
-      if (f.cores >= p.cores && f.memoryMb >= p.memoryMb && f.gpus >= (p.gpus ?? 0)) {
-        f.cores -= p.cores;
-        f.memoryMb -= p.memoryMb;
-        f.gpus -= p.gpus ?? 0;
-        return m.name;
-      }
+      return f.cores >= p.cores && f.memoryMb >= p.memoryMb && f.gpus >= (p.gpus ?? 0);
+    };
+    // A few random tries, then the first that fits.
+    let machine: MachineSpec | undefined;
+    for (let i = 0; i < 4 && !machine; i++) {
+      const m = this.r.pick(this.order);
+      if (fits(m)) machine = m;
     }
-    return null;
+    machine ??= this.order.find(fits);
+    if (!machine) return null;
+    const f = this.free.get(machine.name)!;
+    f.cores -= p.cores;
+    f.memoryMb -= p.memoryMb;
+    f.gpus -= p.gpus ?? 0;
+    return machine.name;
   }
 }
 
@@ -241,7 +251,7 @@ export function seed(store: Store, now = Date.now()): Seeded {
           load1: 0, freeMemoryMb: m.memoryMb, freeDiskMb: r.int(400_000, 3_500_000), measuredAt: seen,
         });
       }
-      const ledger = new Ledger(machines);
+      const ledger = new Ledger(machines, r);
       const pools = new Map(["epyc", "gpu", "grace"].map((label) => [label, machines.filter((m) => m.label === label).map((m) => m.name)]));
       const users = USERS.map((u, i) => [u, 1 / (i + 1) ** 0.9] as const);
 
@@ -275,9 +285,10 @@ export function seed(store: Store, now = Date.now()): Seeded {
           held: r.next() < 0.012, cancelled: r.next() < 0.02, failRate, width,
         });
       }
+      // The big sweep runs within its owner's quota (see the agent's actions below).
       plans.push({
         project: BIG, user: "syifan", createdAt: now - 15 * HOUR - 20 * MINUTE, tasks: BIG_TASKS, doneAt: now + 26 * HOUR,
-        priority: 0, held: false, cancelled: false, failRate: 0.008, width: Infinity,
+        priority: 0, held: false, cancelled: false, failRate: 0.008, width: BIG_QUOTA - 400,
       });
       plans.sort((a, b) => a.createdAt - b.createdAt);
 
@@ -371,7 +382,8 @@ export function seed(store: Store, now = Date.now()): Seeded {
       const jleeJob = someJob("jlee");
       store.setJobPriority(jleeJob, 20);
       store.setJobPriority(bigJobId, -5);
-      agent(now - 22 * HOUR, [["set_user_quota", { user: "agarcia", maxCores: 2560, before: null }, "agarcia asked to cap their sweep so that others can run during the week"]], "Capped agarcia at 2,560 cores, as asked.");
+      store.setUserQuota("syifan", BIG_QUOTA);
+      agent(now - 15 * HOUR, [["set_user_quota", { user: "syifan", maxCores: BIG_QUOTA, before: null }, "The 100,000-task sweep would take the whole cluster for two days; its intent allows others to go first"]], "Capped syifan at 16,384 cores.");
       agent(now - 9 * HOUR, [["create_reservation", { reservationId: 1, machine: "gpu-05", user: "kzhou", startsAt: now - 9 * HOUR, endsAt: now + 39 * HOUR }, "kzhou needs gpu-05 alone for timing measurements until Friday"]], "Reserved gpu-05 for kzhou.");
       agent(now - 2 * HOUR - 5 * MINUTE, [["set_job_priority", { jobId: jleeJob, priority: 20, before: 0 }, "jlee's job has waited over an hour and its intent mentions tomorrow's deadline"]], "Raised one job's priority.");
       agent(now - 25 * MINUTE, [["set_job_priority", { jobId: bigJobId, priority: -5, before: 0 }, "Its intent says other people's short jobs may go first; three users have been waiting for over an hour"]], "Lowered the big sweep slightly.");
@@ -383,9 +395,9 @@ export function seed(store: Store, now = Date.now()): Seeded {
         const ago = (now - t) / HOUR;
         // Busier in the afternoon, and the big sweep started 15 hours ago.
         const daily = 0.82 + 0.12 * Math.sin(((t / HOUR) % 24 - 9) / 24 * 2 * Math.PI);
-        const samples = current.map((u) => {
+        const samples = current.map((u, k) => {
           const share = u.user === "syifan" ? (ago > 15.3 ? 0.15 : Math.min(1, (15.3 - ago) / 1.5)) : daily * (0.75 + 0.5 * r.next() ** 2);
-          const waitingShare = u.user === "syifan" ? (ago > 15.3 ? 0 : 1) : r.next() < 0.5 ? 0 : r.next();
+          const waitingShare = u.user === "syifan" ? (ago > 15.3 ? 0 : 1) : Math.max(0, 0.5 + 0.5 * Math.sin(t / (5 * HOUR) + k));
           return { user: u.user, cores: Math.round(u.cores * share), running: Math.round(u.running * share), waiting: Math.round(u.waiting * waitingShare) };
         });
         store.addUsageSample(t, samples.filter((s) => s.cores > 0 || s.waiting > 0));

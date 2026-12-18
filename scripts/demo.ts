@@ -63,7 +63,7 @@ let n = 0;
 const churn = setInterval(() => {
   for (const worker of executor.workers.values()) {
     for (const [dir, task] of worker.tasks) {
-      if (task.status.state !== "running" || Math.random() > 0.0004) continue;
+      if (task.status.state !== "running" || Math.random() > 0.00015) continue; // about the rate the seed finishes tasks at
       const failed = Math.random() < 0.01;
       const stderr = failed ? `${FAILURES[n++ % FAILURES.length]}\n` : "";
       executor.finish(dir, failed ? (stderr.startsWith("Seg") ? 139 : 1) : 0, 800 + Math.random() * 1500, { stderr });
