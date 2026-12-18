@@ -1,0 +1,399 @@
+/**
+ * Fills a Store with a cluster at the scale the website is built for: 200
+ * machines, about 40 users, about 2,500 jobs over the last month (one of
+ * 100,000 tasks), what the policy agent did, and a day of use history. Only
+ * the Store's own methods write; a fake clock stands in for the time each
+ * step happened. Deterministic: the same `now` gives the same data.
+ */
+import { fingerprint } from "../src/scheduler.ts";
+import { USAGE_SAMPLE_MS, type Store } from "../src/db.ts";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+/** A small deterministic random number generator (mulberry32). */
+function random(seed: number) {
+  let a = seed;
+  const next = () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return {
+    next,
+    int: (lo: number, hi: number) => lo + Math.floor(next() * (hi - lo + 1)),
+    pick: <T>(list: readonly T[]) => list[Math.floor(next() * list.length)]!,
+    /** Log-uniform between lo and hi. */
+    log: (lo: number, hi: number) => Math.exp(Math.log(lo) + next() * (Math.log(hi) - Math.log(lo))),
+    weighted: <T>(list: readonly (readonly [T, number])[]) => {
+      let r = next() * list.reduce((n, [, w]) => n + w, 0);
+      for (const [x, w] of list) if ((r -= w) < 0) return x;
+      return list.at(-1)![0];
+    },
+  };
+}
+
+export interface MachineSpec {
+  name: string;
+  label: "epyc" | "gpu" | "grace";
+  arch: "x86_64" | "arm64";
+  cores: number;
+  memoryMb: number;
+  gpus: number;
+  state: "ready" | "draining" | "unreachable" | "error";
+  /** For a machine that is down: since when. */
+  downSince?: number;
+}
+
+export const USERS = [
+  "syifan", "jlee", "rpatel", "kzhou", "agarcia", "mchen", "tnguyen", "lmartin", "oadeyemi", "hsato",
+  "pli", "dkowalski", "fzhang", "nkim", "sgupta", "bwalker", "erossi", "qhuang", "vpetrov", "wliu",
+  "cdiaz", "gnovak", "iyer-r", "jwong", "kpatel", "mrossi", "ubrown", "xwang", "ytanaka", "zali",
+  "amoreau", "bsingh", "cjohansson", "dmurphy", "eokafor", "fschmidt", "gsilva", "hberg", "ilarsen", "jortiz",
+] as const;
+
+interface Project {
+  name: string;
+  intent: (r: ReturnType<typeof random>) => string;
+  command: (i: number, r: ReturnType<typeof random>) => string;
+  cores: number;
+  memoryMb: number;
+  gpus?: number;
+  label?: "gpu" | "grace";
+  arch?: "arm64";
+  /** Each task's run time, in minutes. */
+  minutes: [number, number];
+  /** How a failure looks: exit code and the end of stderr. */
+  failures: [number, string][];
+}
+
+const BENCHES = ["fir", "aes", "kmeans", "matmul", "spmv", "bfs", "conv2d", "pagerank", "stencil2d", "fft"];
+const TRACES = ["mcf", "lbm", "omnetpp", "xalancbmk", "gcc", "deepsjeng", "nab", "fotonik3d", "roms", "x264"];
+
+const PROJECTS: Project[] = [
+  {
+    name: "l2-sweep",
+    intent: (r) => `Sweep L2 size for the MI300X calibration on ${r.pick(BENCHES)}; needed for the ISPASS figures, deadline Dec 18`,
+    command: (i, r) => `./sim --bench ${BENCHES[i % BENCHES.length]} --l2 ${2 ** r.int(8, 13)}K --cu ${r.pick([64, 128, 304])} --seed ${i}`,
+    cores: 1, memoryMb: 3000, minutes: [8, 90],
+    failures: [[139, "loading kernel\nlaunching 304 CUs\nSegmentation fault (core dumped)"], [1, "Error: config mi300x-l2-96.json not found"]],
+  },
+  {
+    name: "cache-policy",
+    intent: () => "Compare replacement policies (LRU, SRRIP, SHiP) on SPEC-like traces for the cache paper",
+    command: (i, r) => `./akita-cache --policy ${r.pick(["lru", "srrip", "ship"])} --trace traces/${TRACES[i % TRACES.length]}.zst --warmup 1e8`,
+    cores: 2, memoryMb: 6000, minutes: [20, 240],
+    failures: [[1, "Error: trace file traces/omnetpp.zst is truncated"], [137, "Killed"]],
+  },
+  {
+    name: "vit-hparam",
+    intent: () => "Hyper-parameter search for the small ViT baseline, learning rate × weight decay; low priority, can wait for GPUs",
+    command: (i, r) => `python3 train.py --model vit-s16 --lr ${r.pick(["1e-4", "3e-4", "1e-3"])} --wd ${r.pick(["0.01", "0.05", "0.1"])} --seed ${i}`,
+    cores: 16, memoryMb: 64000, gpus: 1, label: "gpu", minutes: [60, 600],
+    failures: [[1, "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"], [134, "terminate called after throwing an instance of 'c10::Error'"]],
+  },
+  {
+    name: "llm-eval",
+    intent: () => "Evaluate checkpoints of the 7B run on the reasoning suite before the group meeting",
+    command: (i) => `python3 eval.py --ckpt ckpt-${(i + 1) * 500} --suite reasoning --batch 32`,
+    cores: 64, memoryMb: 512000, gpus: 8, label: "gpu", minutes: [90, 360],
+    failures: [[1, "RuntimeError: NCCL error: unhandled system error"]],
+  },
+  {
+    name: "rtl-regress",
+    intent: () => "Nightly regression of the cache RTL; any failure should block the merge",
+    command: (i) => `make -C rtl test TEST=t${String(i).padStart(4, "0")}`,
+    cores: 4, memoryMb: 8000, minutes: [5, 45],
+    failures: [[2, "make: *** [Makefile:88: test] Error 1"], [1, "ASSERTION FAILED: mshr_full && !stall at cycle 1830442"]],
+  },
+  {
+    name: "mc-errorbars",
+    intent: () => "Monte-Carlo error bars for Figure 7, 10^7 paths per seed",
+    command: (i) => `./mc --paths 1e7 --seed ${i}`,
+    cores: 1, memoryMb: 500, minutes: [3, 30],
+    failures: [[1, "nan in accumulator after 4194304 paths"]],
+  },
+  {
+    name: "arm-build",
+    intent: () => "Rebuild the arm64 toolchain packages for the Grace nodes",
+    command: (i, r) => `./build.sh ${r.pick(["llvm", "gcc", "openblas", "fftw", "hdf5", "openmpi"])} --arch aarch64 --jobs 8 --variant ${i}`,
+    cores: 8, memoryMb: 16000, label: "grace", arch: "arm64", minutes: [15, 120],
+    failures: [[2, "collect2: error: ld returned 1 exit status"]],
+  },
+  {
+    name: "gem5-o3",
+    intent: () => "Checkpoints of SPEC-like workloads for the O3 core study; restart from the last checkpoint if lost",
+    command: (i) => `./gem5.opt configs/se.py --cpu-type O3CPU --bench ${TRACES[i % TRACES.length]} --checkpoint ${i}`,
+    cores: 1, memoryMb: 4000, minutes: [30, 300],
+    failures: [[1, "fatal: Could not mmap 8589934592 bytes for physical memory"], [139, "Segmentation fault (core dumped)"]],
+  },
+  {
+    name: "trace-reprocess",
+    intent: () => "Reprocess the 2026 trace shards after the parser fix",
+    command: (i) => `python3 process.py shards/${String(i).padStart(5, "0")}.parquet --out stats/`,
+    cores: 2, memoryMb: 8000, minutes: [2, 25],
+    failures: [[1, "pyarrow.lib.ArrowInvalid: Parquet magic bytes not found in footer"]],
+  },
+];
+
+/** The one big job: 100,000 simulations. */
+const BIG: Project = {
+  name: "mi300x-full-sweep",
+  intent: () =>
+    "Full design-space sweep of the MI300X model, 100,000 configurations; this is the main result of the ISPASS paper, so keep it moving, but other people's short jobs may go first",
+  command: (i) => `./sim --bench ${BENCHES[i % BENCHES.length]} --config configs/mi300x-${String(i % 1000).padStart(3, "0")}.json --seed ${Math.floor(i / 1000)}`,
+  cores: 1, memoryMb: 2000, minutes: [20, 40],
+  failures: [[139, "loading kernel\nlaunching 304 CUs\nSegmentation fault (core dumped)"], [1, "Error: config configs/mi300x-096.json not found"]],
+};
+
+export const BIG_TASKS = 100_000;
+
+export function machineSpecs(now: number): MachineSpec[] {
+  const specs: MachineSpec[] = [];
+  for (let i = 1; i <= 168; i++) {
+    specs.push({ name: `epyc-${String(i).padStart(3, "0")}`, label: "epyc", arch: "x86_64", cores: 256, memoryMb: 1_048_576, gpus: 0, state: "ready" });
+  }
+  for (let i = 1; i <= 24; i++) {
+    specs.push({ name: `gpu-${String(i).padStart(2, "0")}`, label: "gpu", arch: "x86_64", cores: 256, memoryMb: 2_097_152, gpus: 8, state: "ready" });
+  }
+  for (let i = 1; i <= 8; i++) {
+    specs.push({ name: `grace-${i}`, label: "grace", arch: "arm64", cores: 144, memoryMb: 491_520, gpus: 0, state: "ready" });
+  }
+  const set = (name: string, state: MachineSpec["state"], downFor?: number) => {
+    const m = specs.find((s) => s.name === name)!;
+    m.state = state;
+    if (downFor !== undefined) m.downSince = now - downFor;
+  };
+  set("epyc-112", "unreachable", 3 * HOUR + 12 * MINUTE);
+  set("epyc-037", "unreachable", 26 * HOUR);
+  set("gpu-17", "unreachable", 40 * MINUTE);
+  set("grace-6", "error", 5 * HOUR);
+  for (const name of ["epyc-012", "epyc-013", "epyc-099", "gpu-03"]) set(name, "draining");
+  return specs;
+}
+
+/** Where tasks can go: free resources per machine, filled first-fit. */
+class Ledger {
+  free = new Map<string, { cores: number; memoryMb: number; gpus: number }>();
+  private order: MachineSpec[];
+  constructor(machines: MachineSpec[]) {
+    this.order = machines.filter((m) => m.state === "ready");
+    for (const m of this.order) this.free.set(m.name, { cores: m.cores, memoryMb: m.memoryMb, gpus: m.gpus });
+  }
+  place(p: Project): string | null {
+    for (const m of this.order) {
+      if (p.label && m.label !== p.label) continue;
+      if (!p.label && m.label === "grace") continue; // x86 binaries
+      const f = this.free.get(m.name)!;
+      if (f.cores >= p.cores && f.memoryMb >= p.memoryMb && f.gpus >= (p.gpus ?? 0)) {
+        f.cores -= p.cores;
+        f.memoryMb -= p.memoryMb;
+        f.gpus -= p.gpus ?? 0;
+        return m.name;
+      }
+    }
+    return null;
+  }
+}
+
+export interface Seeded {
+  machines: MachineSpec[];
+  bigJobId: number;
+  jobs: number;
+  tasks: number;
+}
+
+/**
+ * Seeds `store`, which must be new, as the cluster looks at `now`. Writes
+ * the machines' rows only; the caller adds matching (fake) workers.
+ */
+export function seed(store: Store, now = Date.now()): Seeded {
+  const r = random(20261217);
+  const realNow = Date.now;
+  let clock = now;
+  Date.now = () => clock;
+  const at = <T>(t: number, fn: () => T): T => {
+    clock = Math.min(Math.round(t), now);
+    return fn();
+  };
+  let taskCount = 0;
+  try {
+    return store.transaction(() => {
+      // ---- users and machines
+      at(now - 60 * DAY, () => {
+        for (const u of USERS) store.upsertUser(u, u === "syifan");
+      });
+      const machines = machineSpecs(now);
+      for (const m of machines) {
+        at(now - 30 * DAY, () => {
+          store.addMachine({ name: m.name, host: m.name, port: null, sshUser: "slaim", workDir: "slaim", labels: [m.label], preference: 0, capCores: null, capMemoryMb: null, capGpus: null });
+        });
+        const seen = m.downSince ?? now - r.int(2, 9) * 1000;
+        store.updateMachine(m.name, {
+          status: m.state === "unreachable" || m.state === "error" ? m.state : "ready",
+          error:
+            m.state === "unreachable" ? `ssh: connect to host ${m.name} port 22: Connection timed out`
+            : m.state === "error" ? "missing tools: od" : null,
+          draining: m.state === "draining",
+          os: "linux", arch: m.arch, cores: m.cores, memoryMb: m.memoryMb, gpus: m.gpus,
+          load1: 0, freeMemoryMb: m.memoryMb, freeDiskMb: r.int(400_000, 3_500_000), measuredAt: seen,
+        });
+      }
+      const ledger = new Ledger(machines);
+      const pools = new Map(["epyc", "gpu", "grace"].map((label) => [label, machines.filter((m) => m.label === label).map((m) => m.name)]));
+      const users = USERS.map((u, i) => [u, 1 / (i + 1) ** 0.9] as const);
+
+      // ---- jobs: when they came, how far they got
+      interface Plan {
+        project: Project;
+        user: string;
+        createdAt: number;
+        tasks: number;
+        /** When all tasks would be done at the job's pace. */
+        doneAt: number;
+        priority: number;
+        held: boolean;
+        cancelled: boolean;
+        failRate: number;
+        /** How many tasks may run at once. */
+        width: number;
+      }
+      const plans: Plan[] = [];
+      for (let j = 0; j < 2_500; j++) {
+        const project = r.weighted(PROJECTS.map((p) => [p, p.gpus === 8 ? 0.4 : p.gpus ? 0.8 : 1.5] as const));
+        const age = Math.min(-Math.log(1 - r.next()) * 2.4 * DAY, 30 * DAY);
+        const tasks = Math.max(1, Math.round(r.weighted([[r.log(1, 20), 6], [r.log(20, 200), 3.5], [r.log(200, 2000), 0.5]] as const) / (project.gpus === 8 ? 20 : 1)));
+        const width = Math.max(1, Math.round(tasks * r.log(0.05, 1)));
+        const meanMinutes = (project.minutes[0] + project.minutes[1]) / 2;
+        const span = (Math.ceil(tasks / width) * meanMinutes * MINUTE) * r.log(0.6, 1.6);
+        const failRate = r.weighted([[0, 70], [r.log(0.002, 0.05), 22], [r.log(0.2, 1), 8]] as const);
+        plans.push({
+          project, user: r.weighted(users), createdAt: now - age, tasks, doneAt: now - age + span,
+          priority: r.weighted([[0, 85], [r.pick([10, 20, 50]), 10], [r.pick([-10, -50]), 5]] as const),
+          held: r.next() < 0.012, cancelled: r.next() < 0.02, failRate, width,
+        });
+      }
+      plans.push({
+        project: BIG, user: "syifan", createdAt: now - 15 * HOUR - 20 * MINUTE, tasks: BIG_TASKS, doneAt: now + 26 * HOUR,
+        priority: 0, held: false, cancelled: false, failRate: 0.008, width: Infinity,
+      });
+      plans.sort((a, b) => a.createdAt - b.createdAt);
+
+      let bigJobId = 0;
+      const live: { plan: Plan; jobId: number; waiting: { id: number; idx: number }[] }[] = [];
+      for (const plan of plans) {
+        const p = plan.project;
+        const commands = Array.from({ length: plan.tasks }, (_, i) => p.command(i, r));
+        const jobId = at(plan.createdAt, () =>
+          store.createJob({
+            user: plan.user, name: `${p.name}-${r.int(100, 999)}`, intent: p.intent(r), priority: plan.priority,
+            cores: p.cores, memoryMb: p.memoryMb, gpus: p.gpus ?? 0, diskMb: 0, os: "linux", arch: p.arch ?? null,
+            labels: p.label ? [p.label] : [], token: `slaim_job_demo_${plans.indexOf(plan)}`, held: plan.held,
+            tasks: commands.map((command) => ({ command, env: {}, fingerprint: fingerprint(command) })),
+          }),
+        );
+        if (p === BIG) bigJobId = jobId;
+        taskCount += plan.tasks;
+        const ids = store.listTasks({ jobId, limit: plan.tasks }).map((t) => ({ id: t.id, idx: t.idx }));
+        if (plan.held) {
+          live.push({ plan, jobId, waiting: ids });
+          continue;
+        }
+
+        // Tasks finished so far, spread evenly over the job's life up to now (or its cancellation).
+        const cancelAt = plan.cancelled ? plan.createdAt + (Math.min(plan.doneAt, now) - plan.createdAt) * r.log(0.1, 0.9) : Infinity;
+        const stopAt = Math.min(plan.doneAt, now, cancelAt);
+        const finished = Math.min(plan.tasks, Math.floor((plan.tasks * (stopAt - plan.createdAt)) / (plan.doneAt - plan.createdAt)));
+        const failing = r.pick(p.failures);
+        const pool = pools.get(p.label ?? "epyc")!;
+        for (const t of ids.slice(0, finished)) {
+          const doneAt = plan.createdAt + ((t.idx + r.next()) / Math.max(finished, 1)) * (stopAt - plan.createdAt);
+          const ranFor = r.log(p.minutes[0], p.minutes[1]) * MINUTE;
+          at(Math.max(plan.createdAt, doneAt - ranFor), () => {
+            store.placeTask(t.id, r.pick(pool));
+            store.confirmTaskStart(t.id);
+          });
+          at(doneAt, () => {
+            store.recordTaskPeak(t.id, p.memoryMb * r.log(0.3, 0.9));
+            const fails = r.next() < plan.failRate;
+            const [code, tail] = fails ? (r.next() < 0.85 ? failing : r.pick(p.failures)) : [0, ""];
+            store.finishTask(t.id, code, tail ? `${tail}\n` : null);
+          });
+        }
+        if (plan.cancelled) {
+          at(cancelAt, () => store.cancelJob(jobId));
+          continue;
+        }
+        if (finished < plan.tasks) live.push({ plan, jobId, waiting: ids.slice(finished) });
+      }
+
+      // ---- what runs now: the oldest unfinished jobs first, the big one last
+      live.sort((a, b) => (a.plan.project === BIG ? 1 : 0) - (b.plan.project === BIG ? 1 : 0) || b.plan.priority - a.plan.priority || a.plan.createdAt - b.plan.createdAt);
+      for (const { plan, waiting } of live) {
+        if (plan.held) continue;
+        const p = plan.project;
+        let running = 0;
+        for (const t of waiting) {
+          if (running >= plan.width) break;
+          const machine = ledger.place(p);
+          if (!machine) break;
+          const startedAt = now - r.next() * Math.min(p.minutes[1] * MINUTE, now - plan.createdAt);
+          at(startedAt, () => {
+            store.placeTask(t.id, machine);
+            store.confirmTaskStart(t.id);
+          });
+          if (r.next() < 0.7) store.recordTaskPeak(t.id, p.memoryMb * r.log(0.3, 0.9));
+          running++;
+        }
+      }
+
+      // A few tasks of the big job were lost with epyc-112 and wait to run again.
+      const lost = store.listTasks({ jobId: bigJobId, state: "pending", limit: 2, order: "index" });
+      for (const t of lost) {
+        at(now - 3 * HOUR - 20 * MINUTE, () => store.placeTask(t.id, "epyc-112"));
+        at(now - 3 * HOUR - 12 * MINUTE, () => store.loseTask(t, { kill: false }));
+      }
+
+      // Jobs that waited long are reported as the monitor does, an hour after they came.
+      at(now - 2 * HOUR, () => store.takeLongWaitingJobs(HOUR));
+      store.takeLongWaitingJobs(HOUR);
+
+      // ---- what the policy agent did lately
+      const agent = (t: number, actions: [string, unknown, string][], summary: string) =>
+        at(t, () => {
+          const run = store.startAgentRun([{ type: "request" }]);
+          for (const [action, detail, reason] of actions) store.logAgentAction(run, action, detail, reason);
+          store.finishAgentRun(run, { summary });
+        });
+      const someJob = (user: string) => live.find((l) => l.plan.user === user && !l.plan.held)?.jobId ?? bigJobId;
+      const jleeJob = someJob("jlee");
+      store.setJobPriority(jleeJob, 20);
+      store.setJobPriority(bigJobId, -5);
+      agent(now - 22 * HOUR, [["set_user_quota", { user: "agarcia", maxCores: 2560, before: null }, "agarcia asked to cap their sweep so that others can run during the week"]], "Capped agarcia at 2,560 cores, as asked.");
+      agent(now - 9 * HOUR, [["create_reservation", { reservationId: 1, machine: "gpu-05", user: "kzhou", startsAt: now - 9 * HOUR, endsAt: now + 39 * HOUR }, "kzhou needs gpu-05 alone for timing measurements until Friday"]], "Reserved gpu-05 for kzhou.");
+      agent(now - 2 * HOUR - 5 * MINUTE, [["set_job_priority", { jobId: jleeJob, priority: 20, before: 0 }, "jlee's job has waited over an hour and its intent mentions tomorrow's deadline"]], "Raised one job's priority.");
+      agent(now - 25 * MINUTE, [["set_job_priority", { jobId: bigJobId, priority: -5, before: 0 }, "Its intent says other people's short jobs may go first; three users have been waiting for over an hour"]], "Lowered the big sweep slightly.");
+
+      // ---- a day of use, every five minutes, ending at what runs now
+      const current = store.usageByUser();
+      const first = Math.ceil((now - DAY) / USAGE_SAMPLE_MS) * USAGE_SAMPLE_MS;
+      for (let t = first; t <= now; t += USAGE_SAMPLE_MS) {
+        const ago = (now - t) / HOUR;
+        // Busier in the afternoon, and the big sweep started 15 hours ago.
+        const daily = 0.82 + 0.12 * Math.sin(((t / HOUR) % 24 - 9) / 24 * 2 * Math.PI);
+        const samples = current.map((u) => {
+          const share = u.user === "syifan" ? (ago > 15.3 ? 0.15 : Math.min(1, (15.3 - ago) / 1.5)) : daily * (0.75 + 0.5 * r.next() ** 2);
+          const waitingShare = u.user === "syifan" ? (ago > 15.3 ? 0 : 1) : r.next() < 0.5 ? 0 : r.next();
+          return { user: u.user, cores: Math.round(u.cores * share), running: Math.round(u.running * share), waiting: Math.round(u.waiting * waitingShare) };
+        });
+        store.addUsageSample(t, samples.filter((s) => s.cores > 0 || s.waiting > 0));
+      }
+      clock = now;
+      return { machines, bigJobId, jobs: plans.length, tasks: taskCount };
+    });
+  } finally {
+    Date.now = realNow;
+  }
+}

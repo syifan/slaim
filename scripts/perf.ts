@@ -1,0 +1,103 @@
+/**
+ * Times the API calls of the website's pages on a seeded cluster at scale
+ * (see seed.ts):
+ *
+ *     npm run perf
+ *
+ * Reports p50, p95 and the slowest of each call; the goal is a p95 under
+ * 200 ms. Also times one pass of the scheduler over the seeded state, which
+ * is not a page's call but runs on every monitor tick. Not part of `npm test`.
+ */
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createSlaim } from "../src/app.ts";
+import { parseConfig } from "../src/config.ts";
+import { schedulerInput } from "../src/dispatcher.ts";
+import { FakeExecutor } from "../src/executor/fake.ts";
+import { schedule } from "../src/scheduler.ts";
+import { machineViews } from "../src/views.ts";
+import { seed } from "./seed.ts";
+
+const RUNS = Number(process.env.RUNS ?? 30);
+const TARGET_MS = 200;
+
+const dataDir = mkdtempSync(join(tmpdir(), "slaim-perf-"));
+const raw = { auth: { admins: ["admin"], devMode: true } };
+writeFileSync(join(dataDir, "config.json"), JSON.stringify(raw));
+const slaim = createSlaim(parseConfig(raw), { dataDir, executor: new FakeExecutor(), headPublicKey: "ssh-ed25519 AAAAPERF perf" });
+
+let t = performance.now();
+const seeded = seed(slaim.store);
+console.log(`Seeded ${seeded.jobs.toLocaleString()} jobs, ${seeded.tasks.toLocaleString()} tasks in ${((performance.now() - t) / 1000).toFixed(1)} s; big job #${seeded.bigJobId}.\n`);
+
+const login = await slaim.app.request("/api/auth/dev-login", { method: "POST", body: JSON.stringify({ login: "syifan" }) });
+const { token } = (await login.json()) as { token: string };
+
+const big = seeded.bigJobId;
+const pages: Record<string, string[]> = {
+  "Shell": ["/api/me", "/api/info"],
+  "Cluster": ["/api/cluster/summary", "/api/cluster/history?hours=24", "/api/machines"],
+  "Jobs": [
+    "/api/jobs?state=unfinished&limit=25",
+    "/api/jobs/counts",
+    "/api/jobs?state=unfinished&limit=25&offset=300",
+    "/api/jobs?state=finished&days=7&limit=25",
+    "/api/jobs?state=failures&days=7&limit=25",
+    "/api/jobs?user=jlee&state=unfinished&limit=25",
+    "/api/jobs/counts?user=jlee",
+    "/api/jobs?q=sweep&limit=25",
+    "/api/jobs?label=gpu&state=unfinished&limit=25",
+  ],
+  "Job (100k tasks)": [
+    `/api/jobs/${big}`,
+    `/api/jobs/${big}/summary`,
+    `/api/jobs/${big}/tasks?state=failed&limit=25`,
+    `/api/jobs/${big}/tasks?state=running&limit=25&offset=10000`,
+    `/api/jobs/${big}/tasks?limit=25&offset=90000`,
+    `/api/jobs/${big}/tasks?state=failed&exitCode=139&error=Segmentation%20fault%20(core%20dumped)&limit=25`,
+    `/api/jobs/${big}/tasks?q=fft&limit=25`,
+    `/api/jobs/${big}/tasks?q=epyc-031&state=running&limit=25`,
+  ],
+  "Task": ["/api/tasks/5000", "/api/tasks?state=failed&limit=25"],
+};
+
+const quantile = (sorted: number[], q: number) => sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)]!;
+const rows: [string, number, number, number][] = [];
+for (const [page, paths] of Object.entries(pages)) {
+  for (const path of paths) {
+    const times: number[] = [];
+    for (let i = 0; i < RUNS + 3; i++) {
+      t = performance.now();
+      const res = await slaim.app.request(path, { headers: { authorization: `Bearer ${token}` } });
+      await res.arrayBuffer();
+      if (res.status !== 200) throw new Error(`${path}: ${res.status}`);
+      if (i >= 3) times.push(performance.now() - t);
+    }
+    times.sort((a, b) => a - b);
+    rows.push([`${page.padEnd(17)} ${path}`, quantile(times, 0.5), quantile(times, 0.95), times.at(-1)!]);
+  }
+}
+
+const ms = (x: number) => x.toFixed(1).padStart(7);
+console.log(`${"call".padEnd(100)}     p50     p95     max  (ms, ${RUNS} runs)`);
+for (const [name, p50, p95, max] of rows) console.log(`${name.padEnd(100)} ${ms(p50)} ${ms(p95)} ${ms(max)}${p95 > TARGET_MS ? "  SLOW" : ""}`);
+const slow = rows.filter((r) => r[2] > TARGET_MS);
+console.log(slow.length ? `\n${slow.length} calls over the ${TARGET_MS} ms target.` : `\nAll calls under the ${TARGET_MS} ms target at p95.`);
+
+// The scheduler and the views over the same state.
+const time = <T>(fn: () => T) => {
+  const start = performance.now();
+  const result = fn();
+  return [result, performance.now() - start] as const;
+};
+const [input, readMs] = time(() => schedulerInput(slaim.store, Date.now()));
+const [placements, scheduleMs] = time(() => schedule(input));
+const [, viewsMs] = time(() => machineViews(slaim.store));
+console.log(
+  `\nScheduler, not a page's call: reading its input (${input.pending.length.toLocaleString()} waiting, ${input.running.length.toLocaleString()} running tasks) ${readMs.toFixed(0)} ms, ` +
+    `one pass ${scheduleMs.toFixed(0)} ms (${placements.length} placements). Machine views ${viewsMs.toFixed(0)} ms.`,
+);
+
+slaim.store.close();
+rmSync(dataDir, { recursive: true, force: true });

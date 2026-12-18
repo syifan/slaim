@@ -20,7 +20,9 @@
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit && tsc --noEmit -p web",
     "test": "vitest run",
-    "test:integration": "vitest run --config vitest.integration.config.ts"
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "demo": "node scripts/demo.ts",
+    "perf": "node scripts/perf.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.120",
