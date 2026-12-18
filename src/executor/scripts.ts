@@ -162,6 +162,9 @@ fi
 echo "freedisk_kb $(df -Pk "$HOME" | awk 'NR == 2 { print $4 }')"
 `.trim();
 
+/** How much of an exited task's stderr the poll brings back (as hex, so that any bytes fit on one line). */
+export const STDERR_TAIL_BYTES = 500;
+
 /**
  * Kills are sent to a task's process group, and only while `owns` holds: a
  * record left from before a reboot, whose pid and group now belong to
@@ -190,6 +193,9 @@ for t in ${watch.map(sq).join(" ")}; do
     st="gone -"
   fi
   echo "task $t $st $(cat "$s/peak_kb" 2>/dev/null || echo -)"
+  case "$st" in
+    exited*) echo "stderr $t $(tail -c ${STDERR_TAIL_BYTES} "$t/stderr" 2>/dev/null | od -An -v -tx1 | tr -d ' \\n')" ;;
+  esac
 done
 ${METRICS}
 echo done
@@ -217,12 +223,23 @@ export function parsePoll(output: string): PollResult {
   const lines = output.trim().split("\n");
   if (lines.at(-1) !== "done") throw new Error("incomplete poll output");
   const tasks = new Map<string, TaskStatus>();
+  const stderr = new Map<string, string>();
   for (const line of lines) {
     const [kind, dir, state, code, peak] = line.split(" ");
+    if (kind === "stderr" && dir) {
+      // Cut at an arbitrary byte, so the first character may be broken: it decodes as a replacement character.
+      const text = Buffer.from(state ?? "", "hex").toString("utf8");
+      if (text) stderr.set(dir, text);
+      continue;
+    }
     if (kind !== "task" || !dir) continue;
     const peakMemoryMb = peak === undefined || peak === "-" ? null : Number(peak) / 1024;
-    if (state === "exited") tasks.set(dir, { state, exitCode: Number(code), peakMemoryMb });
+    if (state === "exited") tasks.set(dir, { state, exitCode: Number(code), peakMemoryMb, stderrTail: null });
     else if (state === "running" || state === "gone") tasks.set(dir, { state, peakMemoryMb });
+  }
+  for (const [dir, text] of stderr) {
+    const status = tasks.get(dir);
+    if (status?.state === "exited") status.stderrTail = text;
   }
   const f = fields(output);
   return {
@@ -233,7 +250,7 @@ export function parsePoll(output: string): PollResult {
   };
 }
 
-const REQUIRED_TOOLS = ["curl", "ps", "awk", "nohup", "df", "find", "tar"];
+const REQUIRED_TOOLS = ["curl", "ps", "awk", "nohup", "df", "find", "tar", "tail", "od"];
 
 export function probeScript(workDir: string): string {
   return `

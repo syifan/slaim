@@ -27,15 +27,20 @@ function machineState(m: Machine): MachineState {
   };
 }
 
-/** Reads the scheduler's input from the database. */
-export function schedulerInput(store: Store, now: number): SchedulerInput {
-  const base = (t: Task & { job: Job }) => ({
-    id: t.id,
-    jobId: t.jobId,
-    user: userKey(t.job.user),
-    fingerprint: t.fingerprint,
-    declared: declared(t.job),
-  });
+const base = (t: Task & { job: Job }) => ({
+  id: t.id,
+  jobId: t.jobId,
+  user: userKey(t.job.user),
+  fingerprint: t.fingerprint,
+  declared: declared(t.job),
+});
+
+/**
+ * The scheduler's input without the waiting tasks: enough to work out what
+ * the running tasks hold (`runningUsage`), and much cheaper to read when
+ * many tasks wait.
+ */
+export function usageInput(store: Store, now: number): SchedulerInput {
   return {
     now,
     machines: store.listMachines().map(machineState),
@@ -45,15 +50,23 @@ export function schedulerInput(store: Store, now: number): SchedulerInput {
       startedAt: t.startedAt,
       peakMemoryMb: t.peakMemoryMb,
     })),
+    pending: [],
+    reservations: store.activeReservations().map((r) => ({ ...r, user: userKey(r.user) })),
+    quotaCores: new Map(store.listUsers().flatMap((u) => (u.quotaCores === null ? [] : [[userKey(u.login), u.quotaCores]]))),
+    history: store.memoryHistory(),
+    params: store.getParams(),
+  };
+}
+
+/** Reads the scheduler's input from the database. */
+export function schedulerInput(store: Store, now: number): SchedulerInput {
+  return {
+    ...usageInput(store, now),
     pending: store.waitingTasks().map((t) => ({
       ...base(t),
       priority: t.job.priority,
       constraints: { os: t.job.os, arch: t.job.arch, labels: t.job.labels },
     })),
-    reservations: store.activeReservations().map((r) => ({ ...r, user: userKey(r.user) })),
-    quotaCores: new Map(store.listUsers().flatMap((u) => (u.quotaCores === null ? [] : [[userKey(u.login), u.quotaCores]]))),
-    history: store.memoryHistory(),
-    params: store.getParams(),
   };
 }
 

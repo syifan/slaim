@@ -125,6 +125,101 @@ export interface Task {
   placedAt: number | null;
   startedAt: number | null;
   finishedAt: number | null;
+  /** The last bytes of the task's stderr, read when it exited; null before that. */
+  stderrTail: string | null;
+  /** The last non-empty line of `stderrTail`: failures with the same exit code and line are grouped. */
+  errorLine: string | null;
+}
+
+/** The groups the job list offers as filters, with how many jobs each holds. */
+export type JobCounts = Record<"unfinished" | "running" | "pending" | "held" | "failures" | "finished", number>;
+
+/** Failed tasks of a job that exited the same way. */
+export interface FailureGroup {
+  exitCode: number | null;
+  errorLine: string | null;
+  tasks: number;
+  lastAt: number;
+}
+
+/** How a job is getting on: `GET /api/jobs/<id>/summary`. */
+export interface JobProgress {
+  counts: Partial<Record<TaskState, number>>;
+  bucketMs: number;
+  finished: { at: number; succeeded: number; failed: number }[];
+  /** Time left at the rate of the last hour; null if nothing finished in it. */
+  etaMs: number | null;
+  failureGroups: FailureGroup[];
+  machines: { machine: string; running: number; failed: number }[];
+  otherMachines: { machines: number; running: number; failed: number };
+}
+
+/** What a user has in the cluster now. */
+export interface UserUsage {
+  user: string;
+  cores: number;
+  gpus: number;
+  running: number;
+  waiting: number;
+  jobs: number;
+}
+
+/** The cluster's use at one time: `GET /api/cluster/history`. */
+export interface UsageSample {
+  at: number;
+  running: number;
+  waiting: number;
+  /** Cores in use, by user. */
+  cores: Record<string, number>;
+}
+
+export interface AttentionMachine {
+  name: string;
+  status: "unreachable" | "error";
+  error: string | null;
+  lastSeen: number | null;
+}
+
+/** A job with failed tasks lately. */
+export interface FailingJob {
+  jobId: number;
+  user: string;
+  name: string;
+  intent: string;
+  failed: number;
+  lastAt: number;
+}
+
+/** A job that was reported for waiting long, and still waits with nothing running. */
+export interface WaitingJob {
+  jobId: number;
+  user: string;
+  name: string;
+  intent: string;
+  cores: number;
+  memoryMb: number;
+  gpus: number;
+  waiting: number;
+  /** When a task of it was last placed, or else when it was submitted. */
+  since: number;
+}
+
+/** Something on the Cluster page's list of what needs attention. */
+export type Attention =
+  | { kind: "machines"; machines: AttentionMachine[] }
+  | ({ kind: "failures" } & FailingJob)
+  | ({ kind: "waiting" } & WaitingJob)
+  | ({ kind: "agent" } & AgentChange);
+
+/** `GET /api/cluster/summary`. */
+export interface ClusterSummary {
+  cores: { capacity: number; used: number };
+  memoryMb: { capacity: number; scheduled: number };
+  gpus: { capacity: number; used: number };
+  machines: { total: number; ready: number; draining: number; down: number };
+  tasks: { running: number; waiting: number };
+  users: UserUsage[];
+  attention: Attention[];
 }
 
 /** A job input or a task output file. */

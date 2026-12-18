@@ -32,7 +32,7 @@ test("when the task list shrinks below the open page, the request and the pager 
 
 const task = (id: number, change: Partial<Task>): Task => ({
   id, jobId: 1, idx: id, command: `./sim ${id}`, env: {}, fingerprint: "./sim", state: "pending", machine: null, attempt: 0,
-  exitCode: null, peakMemoryMb: null, placedAt: null, startedAt: null, finishedAt: null, ...change,
+  exitCode: null, peakMemoryMb: null, placedAt: null, startedAt: null, finishedAt: null, stderrTail: null, errorLine: null, ...change,
 });
 
 test("attempts count from 0: a first attempt shows as 0, a task never placed shows none", async () => {

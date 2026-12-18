@@ -135,11 +135,23 @@ have only standard tools: sh, curl, tar and the like.
 
 - \`GET /api/jobs/<id>\`: \`state\` (held, pending, running, succeeded,
   failed, cancelled) and \`taskCounts\` by task state.
+- \`GET /api/jobs/<id>/summary\`: counts by task state, finished tasks per
+  10 minutes, an estimate of the time left, and failures grouped by exit code
+  and the last line of stderr.
 - \`GET /api/jobs/<id>/tasks?state=failed&limit=1000&offset=0\`: the tasks.
   Task states: pending, running, succeeded, failed (non-zero exit), lost
   (the worker became unreachable; the task is run again automatically),
   cancelled. Failed tasks are not retried; submit them again if you want.
-- \`GET /api/jobs?user=<login>&active=true\`: jobs.
+  A finished task has \`stderrTail\` (the last 500 bytes of its stderr) and
+  \`errorLine\` (the last line of that). More filters: \`exitCode=<n>\`,
+  \`error=<errorLine>\` (one failure group), \`q=<text in the command>\`.
+- \`GET /api/jobs?user=<login>&state=unfinished\`: jobs, newest first.
+  \`state\` is a job state, or \`unfinished\`, \`finished\` or
+  \`failures\` (has failed tasks). Also \`label=<label>\`, \`q=<id, or
+  text in name or intent>\`, \`days=<n>\` (active within n days).
+  \`active=true\` is the same as \`state=unfinished\`.
+- Lists return at most \`limit\` items from \`offset\` on; the
+  \`X-Total-Count\` response header says how many match in all.
 - \`POST /api/jobs/<id>/cancel\`: stops the job and kills its running tasks.
 
 Poll at a calm pace (every 30 seconds or slower). slaim sends no messages.
@@ -174,7 +186,9 @@ changed, each with a reason). If \`GET /api/info\` says
 ## Other endpoints
 
 - \`GET /api/machines\`: machines with OS, arch, labels, size and current use
-- \`GET /api/tasks?state=running\`: tasks across all jobs
+- \`GET /api/tasks?state=running\`: tasks across all jobs, newest first
+- \`GET /api/cluster/summary\`: capacity and use, per-user use, and what
+  needs attention; \`GET /api/cluster/history?hours=24\`: use every 5 minutes
 - \`GET /api/reservations\`, \`GET /api/agent/runs\`, \`GET /api/memory\`
 - \`GET /api/tokens\`, \`DELETE /api/tokens/<id>\`
 `;

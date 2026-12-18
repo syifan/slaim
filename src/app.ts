@@ -3,7 +3,7 @@ import type { LanguageModel } from "ai";
 import { createApi } from "./api.ts";
 import { Auth } from "./auth.ts";
 import type { Config } from "./config.ts";
-import { Store } from "./db.ts";
+import { Store, USAGE_SAMPLE_MS } from "./db.ts";
 import { Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { Monitor } from "./monitor.ts";
@@ -55,6 +55,15 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
   );
   const monitor = new Monitor(store, executor, dispatcher, (e) => policy.emit(e), () => settings.get("monitor"));
   const auth = new Auth(store, config.auth, deps.fetch);
+  // The cluster's use is recorded every few minutes, for the history on the Cluster page.
+  let sampler: NodeJS.Timeout | null = null;
+  const sample = () => {
+    try {
+      store.sampleUsage();
+    } catch (e) {
+      console.error("recording the cluster's use failed:", e);
+    }
+  };
   const app = createApi({
     config,
     dataDir: deps.dataDir,
@@ -81,9 +90,12 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
       // Requests that were open when the head last stopped still need an answer.
       emitOpenRequests(store, policy);
       monitor.start();
+      sample();
+      sampler = setInterval(sample, USAGE_SAMPLE_MS);
     },
     /** Call after the HTTP server has closed, so that no request starts new work. */
     async stop() {
+      if (sampler) clearInterval(sampler);
       dispatcher.pause();
       await monitor.stop();
       // The agent may still change things; the starts under way are waited for.

@@ -74,7 +74,7 @@ describe("worker scripts on this machine", () => {
       env: { GREETING: `hello 'world' "quoted" $HOME`, SLAIM_TASK_ID: "7" },
     });
     const status = await until(executor, nested, (s) => s.state === "exited");
-    expect(status).toMatchObject({ state: "exited", exitCode: 3 });
+    expect(status).toMatchObject({ state: "exited", exitCode: 3, stderrTail: "oops\n" });
 
     const read = async (path: string) => {
       const stream = await executor.readFile(here, nested, path);
@@ -102,6 +102,18 @@ describe("worker scripts on this machine", () => {
     const listing = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" });
     expect(listing).toContain("out/result.csv");
     expect(listing).not.toContain(".slaim");
+  });
+
+  it("brings back only the end of a long stderr, any bytes intact", async () => {
+    const executor = new LocalExecutor();
+    await executor.startTask(here, { runDir: "14-0", command: `i=0; while [ $i -lt 200 ]; do echo "line $i" >&2; i=$((i+1)); done; printf 'ünïcode end\\n' >&2; exit 2`, env: {} });
+    const status = await until(executor, "14-0", (s) => s.state === "exited");
+    if (status.state !== "exited") throw new Error("not exited");
+    expect(Buffer.byteLength(status.stderrTail!)).toBeLessThanOrEqual(500 + 3);
+    expect(status.stderrTail!.endsWith("line 199\nünïcode end\n")).toBe(true);
+    // A task that wrote nothing to stderr has no tail.
+    await executor.startTask(here, { runDir: "15-0", command: "true", env: {} });
+    expect(await until(executor, "15-0", (s) => s.state === "exited")).toMatchObject({ stderrTail: null });
   });
 
   it("reports a running task and measures its peak memory", async () => {

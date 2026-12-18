@@ -104,7 +104,7 @@ describe("files", () => {
     const jobToken = c.executor.task(dir("1-0"))!.spec.env.SLAIM_JOB_TOKEN!;
     const pull = (path: string, token: string | null, jobId = j.id) =>
       c.api(null, "GET", `/api/jobs/${jobId}/inputs/${path}`, undefined, token ? { authorization: `Bearer ${token}` } : {});
-    expect(await pull("bin/sim-linux-x86_64", jobToken)).toEqual({ status: 200, body: "BINARY\n" });
+    expect(await pull("bin/sim-linux-x86_64", jobToken)).toMatchObject({ status: 200, body: "BINARY\n" });
     expect((await pull("config.json", null)).status).toBe(401);
     expect((await pull("config.json", "slaim_job_wrong")).status).toBe(401);
     expect((await pull("missing", jobToken)).status).toBe(404);
@@ -158,7 +158,7 @@ describe("files", () => {
       { path: "stdout", size: 6 },
       { path: "out/result.csv", size: 8 },
     ]);
-    expect(await c.api("alice", "GET", "/api/tasks/1/files/out/result.csv")).toEqual({ status: 200, body: "a,b\n1,2\n" });
+    expect(await c.api("alice", "GET", "/api/tasks/1/files/out/result.csv")).toMatchObject({ status: 200, body: "a,b\n1,2\n" });
     expect((await c.api("alice", "GET", "/api/tasks/1/files/nope")).status).toBe(404);
     expect((await c.api("alice", "GET", "/api/tasks/1/files/../../etc/passwd")).status).not.toBe(200);
     expect((await c.api("alice", "GET", "/api/tasks/1/archive")).body).toBe(`archive of ${dir("1-0")} on m1`);

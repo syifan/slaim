@@ -1,5 +1,5 @@
 import { chmodSync } from "node:fs";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DEFAULT_PARAMS, type SchedulerParams } from "./scheduler.ts";
 
 /**
@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   longWaitNotifiedAt INTEGER,
   createdAt INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS jobs_user ON jobs(user COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   jobId INTEGER NOT NULL REFERENCES jobs(id),
@@ -67,10 +68,14 @@ CREATE TABLE IF NOT EXISTS tasks (
   peakMemoryMb REAL,
   placedAt INTEGER,                -- the scheduler chose a machine
   startedAt INTEGER,               -- the worker confirmed the start
-  finishedAt INTEGER
+  finishedAt INTEGER,
+  stderrTail TEXT,                 -- the end of stderr, read when the task exited
+  errorLine TEXT                   -- the last line of that, which groups failures
 );
-CREATE INDEX IF NOT EXISTS tasks_job ON tasks(jobId);
-CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
+CREATE INDEX IF NOT EXISTS tasks_job_state ON tasks(jobId, state);
+CREATE INDEX IF NOT EXISTS tasks_job_finished ON tasks(jobId, finishedAt);
+CREATE INDEX IF NOT EXISTS tasks_state_finished ON tasks(state, finishedAt);
+CREATE INDEX IF NOT EXISTS tasks_machine_state ON tasks(machine, state);
 CREATE INDEX IF NOT EXISTS tasks_fingerprint ON tasks(fingerprint, finishedAt);
 CREATE TABLE IF NOT EXISTS pending_kills (
   machine TEXT NOT NULL,
@@ -130,6 +135,20 @@ CREATE TABLE IF NOT EXISTS agent_log (
   action TEXT NOT NULL,
   detail TEXT NOT NULL,
   reason TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_log_at ON agent_log(at);
+CREATE TABLE IF NOT EXISTS usage_samples (  -- the cluster's use every few minutes, for the history chart
+  at INTEGER PRIMARY KEY,
+  running INTEGER NOT NULL,
+  waiting INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage_by_user (
+  at INTEGER NOT NULL REFERENCES usage_samples(at) ON DELETE CASCADE,
+  user TEXT NOT NULL,
+  cores REAL NOT NULL,
+  running INTEGER NOT NULL,
+  waiting INTEGER NOT NULL,
+  PRIMARY KEY (at, user)
 );
 `;
 
@@ -223,6 +242,10 @@ export interface Task {
   placedAt: number | null;
   startedAt: number | null;
   finishedAt: number | null;
+  /** The last bytes of the task's stderr, read when it exited; null before that. */
+  stderrTail: string | null;
+  /** The last non-empty line of `stderrTail`: failures with the same exit code and line are grouped. */
+  errorLine: string | null;
 }
 
 export interface Request {
@@ -312,6 +335,117 @@ export interface MemoryGroup {
   liveTasks: number;
 }
 
+/**
+ * What a job list can be narrowed to. `state` is a job's state, or a group of
+ * them: `unfinished` (held, pending or running), `finished` (the others) and
+ * `failures` (any state, with at least one failed task). `days` keeps jobs
+ * active within that many days: submitted, or with a task finished, since.
+ * `q` is a job id ("#12" or "12"), or text in the name or intent.
+ */
+export interface JobFilter {
+  user?: string;
+  state?: JobFilterState;
+  label?: string;
+  q?: string;
+  days?: number;
+}
+
+export const JOB_FILTER_STATES = ["held", "pending", "running", "succeeded", "failed", "cancelled", "unfinished", "finished", "failures"] as const;
+export type JobFilterState = (typeof JOB_FILTER_STATES)[number];
+
+/** The groups the job list offers as filters, with how many jobs each holds. */
+export type JobCounts = Record<"unfinished" | "running" | "pending" | "held" | "failures" | "finished", number>;
+
+/**
+ * What a task list can be narrowed to. `waiting` is pending or lost.
+ * `exitCode` and `errorLine` pick out one group of failures; an empty
+ * `errorLine` is the group without one. `q` is text in the command, or a
+ * machine's name.
+ */
+export interface TaskFilter {
+  jobId?: number;
+  state?: TaskState | "waiting";
+  exitCode?: number;
+  errorLine?: string;
+  q?: string;
+}
+
+/** `index`: in submission order; `newest`: most recently submitted first; `recent`: most recently finished, or placed, first. */
+export type TaskOrder = "index" | "newest" | "recent";
+
+/** Failed tasks of a job that exited the same way. */
+export interface FailureGroup {
+  exitCode: number | null;
+  errorLine: string | null;
+  tasks: number;
+  /** When the last of them finished. */
+  lastAt: number;
+}
+
+/** How a job is getting on: what `GET /api/jobs/<id>/summary` returns. */
+export interface JobProgress {
+  counts: Partial<Record<TaskState, number>>;
+  /** Tasks finished per `bucketMs`, oldest first, over the job's last day at most. */
+  bucketMs: number;
+  finished: { at: number; succeeded: number; failed: number }[];
+  /** Time left for the unfinished tasks at the rate of the last hour; null if nothing finished in it. */
+  etaMs: number | null;
+  /** Most frequent first. */
+  failureGroups: FailureGroup[];
+  /** Machines with the most running and failed tasks of the job, and the rest summed up. */
+  machines: { machine: string; running: number; failed: number }[];
+  otherMachines: { machines: number; running: number; failed: number };
+}
+
+/** What a user has in the cluster now. Waiting tasks of held jobs are not counted. */
+export interface UserUsage {
+  user: string;
+  cores: number;
+  gpus: number;
+  running: number;
+  waiting: number;
+  jobs: number;
+}
+
+/** The cluster's use at one time, from `usage_samples`. */
+export interface UsageSample {
+  at: number;
+  running: number;
+  waiting: number;
+  /** Cores in use, by user. */
+  cores: Record<string, number>;
+}
+
+/** A job with failed tasks lately. */
+export interface FailingJob {
+  jobId: number;
+  user: string;
+  name: string;
+  intent: string;
+  failed: number;
+  lastAt: number;
+}
+
+/** A job that was reported for waiting long, and still waits with nothing running. */
+export interface WaitingJob {
+  jobId: number;
+  user: string;
+  name: string;
+  intent: string;
+  cores: number;
+  memoryMb: number;
+  gpus: number;
+  waiting: number;
+  /** When a task of it was last placed, or else when it was submitted. */
+  since: number;
+}
+
+/** The last non-empty line of a text, shortened; what groups failures. */
+export function lastLine(text: string | null): string | null {
+  const lines = (text ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.length ? lines.at(-1)!.slice(0, 300) : null;
+}
+
 type Row = Record<string, unknown>;
 
 /** What slaim may use of a machine: its probed size, limited by the admin's caps. */
@@ -336,6 +470,31 @@ export const jobDir = (job: Pick<Job, "id" | "user">) => `users/${userKey(job.us
 export const runDir = (job: Pick<Job, "id" | "user">, t: { id: number; attempt: number }) => `${jobDir(job)}/${t.id}-${t.attempt}`;
 
 const WAITING = "('pending', 'lost')";
+const LIVE = "('pending', 'lost', 'running')";
+
+/** A job (`jobs` in the query) has a task in one of these states. */
+const has = (states: string) => `EXISTS (SELECT 1 FROM tasks WHERE jobId = jobs.id AND state IN ${states})`;
+
+/** Each job state, and group of them, in SQL; the same rules as `Store.summarize`. */
+const JOB_STATE_SQL: Record<JobFilterState, string> = {
+  cancelled: "cancelled = 1",
+  running: `cancelled = 0 AND ${has("('running')")}`,
+  held: `cancelled = 0 AND held = 1 AND NOT ${has("('running')")} AND ${has(WAITING)}`,
+  pending: `cancelled = 0 AND held = 0 AND NOT ${has("('running')")} AND ${has(WAITING)}`,
+  failed: `cancelled = 0 AND NOT ${has(LIVE)} AND ${has("('failed')")}`,
+  succeeded: `cancelled = 0 AND NOT ${has(LIVE)} AND NOT ${has("('failed')")}`,
+  unfinished: `cancelled = 0 AND ${has(LIVE)}`,
+  finished: `NOT (cancelled = 0 AND ${has(LIVE)})`,
+  failures: has("('failed')"),
+};
+
+/** `text` for a LIKE pattern that matches it anywhere. */
+const contains = (text: string) => `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+
+const DAY = 86_400_000;
+/** How often the cluster's use is recorded, and for how long it is kept. */
+export const USAGE_SAMPLE_MS = 5 * 60_000;
+export const USAGE_KEEP_MS = 7 * DAY;
 
 /**
  * Logins are case-insensitive, and the spelling stored with a job or a
@@ -358,16 +517,29 @@ export class Store {
     this.db.close();
   }
 
+  /** Prepared statements by their SQL; the queries are few and fixed, apart from the filters' combinations. */
+  private statements = new Map<string, StatementSync>();
+
+  private prepare(sql: string): StatementSync {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      if (this.statements.size >= 500) this.statements.clear();
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
+
   private all<T>(sql: string, ...args: SQLInputValue[]): T[] {
-    return this.db.prepare(sql).all(...args) as T[];
+    return this.prepare(sql).all(...args) as T[];
   }
 
   private get<T>(sql: string, ...args: SQLInputValue[]): T | undefined {
-    return this.db.prepare(sql).get(...args) as T | undefined;
+    return this.prepare(sql).get(...args) as T | undefined;
   }
 
   private run(sql: string, ...args: SQLInputValue[]): { changes: number; id: number } {
-    const r = this.db.prepare(sql).run(...args);
+    const r = this.prepare(sql).run(...args);
     return { changes: Number(r.changes), id: Number(r.lastInsertRowid) };
   }
 
@@ -515,7 +687,8 @@ export class Store {
     cancelled: !!r.cancelled,
   });
 
-  private toTask = (r: Row): Task => ({ ...(r as unknown as Task), env: JSON.parse(r.env as string) });
+  // Rows are fresh objects: parsing in place saves copying tens of thousands of them.
+  private toTask = (r: Row): Task => Object.assign(r, { env: JSON.parse(r.env as string) }) as unknown as Task;
 
   createJob(j: NewJob): number {
     return this.transaction(() => {
@@ -525,7 +698,7 @@ export class Store {
         j.user, j.name, j.intent, j.priority, j.cores, j.memoryMb, j.gpus, j.diskMb, j.os, j.arch,
         JSON.stringify(j.labels), j.token, j.held ? 1 : 0, Date.now(),
       ).id;
-      const insert = this.db.prepare("INSERT INTO tasks (jobId, idx, command, env, fingerprint) VALUES (?, ?, ?, ?, ?)");
+      const insert = this.prepare("INSERT INTO tasks (jobId, idx, command, env, fingerprint) VALUES (?, ?, ?, ?, ?)");
       j.tasks.forEach((t, idx) => insert.run(jobId, idx, t.command, JSON.stringify(t.env), t.fingerprint));
       return jobId;
     });
@@ -559,20 +732,60 @@ export class Store {
     return job && this.summarize(job);
   }
 
-  /** Newest first. `active` keeps only jobs that still have unfinished tasks. */
-  listJobs(filter: { user?: string; active?: boolean; limit: number }): JobSummary[] {
+  private jobWhere(filter: JobFilter, now: number): { where: string; args: SQLInputValue[] } {
     const where = ["1 = 1"];
     const args: SQLInputValue[] = [];
     if (filter.user) {
       where.push("user = ? COLLATE NOCASE");
       args.push(filter.user);
     }
-    if (filter.active) {
-      where.push("cancelled = 0 AND EXISTS (SELECT 1 FROM tasks WHERE jobId = jobs.id AND state IN ('pending', 'lost', 'running'))");
+    if (filter.state) where.push(JOB_STATE_SQL[filter.state]);
+    if (filter.label) {
+      where.push("EXISTS (SELECT 1 FROM json_each(jobs.labels) WHERE value = ?)");
+      args.push(filter.label);
     }
-    return this.all<Row>(`SELECT * FROM jobs WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`, ...args, filter.limit)
+    const q = filter.q?.trim();
+    if (q) {
+      const id = /^#?(\d+)$/.exec(q);
+      if (id) {
+        where.push("id = ?");
+        args.push(Number(id[1]));
+      } else {
+        where.push("(name LIKE ? ESCAPE '\\' OR intent LIKE ? ESCAPE '\\')");
+        args.push(contains(q), contains(q));
+      }
+    }
+    if (filter.days !== undefined) {
+      where.push("max(createdAt, coalesce((SELECT max(finishedAt) FROM tasks WHERE jobId = jobs.id), 0)) >= ?");
+      args.push(now - filter.days * DAY);
+    }
+    return { where: where.join(" AND "), args };
+  }
+
+  /** Newest first. */
+  listJobs(filter: JobFilter & { limit: number; offset?: number }, now = Date.now()): JobSummary[] {
+    const { where, args } = this.jobWhere(filter, now);
+    return this.all<Row>(`SELECT * FROM jobs WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`, ...args, filter.limit, filter.offset ?? 0)
       .map(this.toJob)
       .map((j) => this.summarize(j));
+  }
+
+  countJobs(filter: JobFilter, now = Date.now()): number {
+    const { where, args } = this.jobWhere(filter, now);
+    return this.get<{ n: number }>(`SELECT count(*) AS n FROM jobs WHERE ${where}`, ...args)!.n;
+  }
+
+  /** How many jobs each filter group of the job list holds; finished jobs and jobs with failures within `days`. */
+  jobCounts(filter: Omit<JobFilter, "state" | "days">, days: number, now = Date.now()): JobCounts {
+    const count = (state: JobFilterState, within?: number) => this.countJobs({ ...filter, state, days: within }, now);
+    return {
+      unfinished: count("unfinished"),
+      running: count("running"),
+      pending: count("pending"),
+      held: count("held"),
+      failures: count("failures", days),
+      finished: count("finished", days),
+    };
   }
 
   setJobPriority(id: number, priority: number): boolean {
@@ -606,23 +819,48 @@ export class Store {
     return r && this.toTask(r);
   }
 
-  listTasks(filter: { jobId?: number; state?: TaskState; limit: number; offset?: number }): Task[] {
+  private taskWhere(filter: TaskFilter): { where: string; args: SQLInputValue[] } {
     const where = ["1 = 1"];
     const args: SQLInputValue[] = [];
     if (filter.jobId !== undefined) {
       where.push("jobId = ?");
       args.push(filter.jobId);
     }
-    if (filter.state) {
+    if (filter.state === "waiting") where.push(`state IN ${WAITING}`);
+    else if (filter.state) {
       where.push("state = ?");
       args.push(filter.state);
     }
-    // Within a job, in submission order; across jobs, newest first.
-    const order = filter.jobId !== undefined ? "idx" : "id DESC";
+    if (filter.exitCode !== undefined) {
+      where.push("exitCode = ?");
+      args.push(filter.exitCode);
+    }
+    if (filter.errorLine !== undefined) {
+      where.push("coalesce(errorLine, '') = ?");
+      args.push(filter.errorLine);
+    }
+    const q = filter.q?.trim();
+    if (q) {
+      where.push("(command LIKE ? ESCAPE '\\' OR machine = ?)");
+      args.push(contains(q), q);
+    }
+    return { where: where.join(" AND "), args };
+  }
+
+  /** By default in submission order within a job, and newest first across jobs. */
+  listTasks(filter: TaskFilter & { limit: number; offset?: number; order?: TaskOrder }): Task[] {
+    const { where, args } = this.taskWhere(filter);
+    const order = filter.order ?? (filter.jobId !== undefined ? "index" : "newest");
+    const by = { index: "idx", newest: "id DESC", recent: "coalesce(finishedAt, placedAt) DESC NULLS LAST, id DESC" }[order];
     return this.all<Row>(
-      `SELECT * FROM tasks WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ? OFFSET ?`,
+      `SELECT * FROM tasks WHERE ${where} ORDER BY ${by} LIMIT ? OFFSET ?`,
       ...args, filter.limit, filter.offset ?? 0,
     ).map(this.toTask);
+  }
+
+  countTasks(filter: TaskFilter): number {
+    const { where, args } = this.taskWhere(filter);
+    return this.get<{ n: number }>(`SELECT count(*) AS n FROM tasks WHERE ${where}`, ...args)!.n;
   }
 
   /** Running tasks, optionally of one machine, each with its job's declaration. */
@@ -643,7 +881,7 @@ export class Store {
     ).map((r) => {
       const task = this.toTask(r);
       if (!jobs.has(task.jobId)) jobs.set(task.jobId, this.getJob(task.jobId)!);
-      return { ...task, job: jobs.get(task.jobId)! };
+      return Object.assign(task, { job: jobs.get(task.jobId)! });
     });
   }
 
@@ -666,10 +904,11 @@ export class Store {
     this.run("UPDATE tasks SET peakMemoryMb = max(coalesce(peakMemoryMb, 0), ?) WHERE id = ?", peakMemoryMb, id);
   }
 
-  finishTask(id: number, exitCode: number): void {
+  /** The task exited; `stderrTail` is the end of what it wrote to stderr. */
+  finishTask(id: number, exitCode: number, stderrTail: string | null = null): void {
     this.run(
-      "UPDATE tasks SET state = ?, exitCode = ?, finishedAt = ? WHERE id = ? AND state = 'running'",
-      exitCode === 0 ? "succeeded" : "failed", exitCode, Date.now(), id,
+      "UPDATE tasks SET state = ?, exitCode = ?, finishedAt = ?, stderrTail = ?, errorLine = ? WHERE id = ? AND state = 'running'",
+      exitCode === 0 ? "succeeded" : "failed", exitCode, Date.now(), stderrTail, lastLine(stderrTail), id,
     );
   }
 
@@ -731,6 +970,149 @@ export class Store {
     return ids;
   }
 
+  // ---- how a job is getting on
+
+  jobProgress(jobId: number, now = Date.now()): JobProgress | undefined {
+    const job = this.getJob(jobId);
+    if (!job) return undefined;
+    const counts: JobProgress["counts"] = {};
+    for (const r of this.all<{ state: TaskState; n: number }>("SELECT state, count(*) AS n FROM tasks WHERE jobId = ? GROUP BY state", jobId)) {
+      counts[r.state] = r.n;
+    }
+
+    const bucketMs = 10 * 60_000;
+    const from = Math.floor(Math.max(job.createdAt, now - DAY) / bucketMs) * bucketMs;
+    const byBucket = new Map(
+      this.all<{ at: number; succeeded: number; failed: number }>(
+        `SELECT finishedAt - finishedAt % ?1 AS at, sum(state = 'succeeded') AS succeeded, sum(state = 'failed') AS failed
+         FROM tasks WHERE jobId = ?2 AND finishedAt >= ?3 AND state IN ('succeeded', 'failed') GROUP BY at`,
+        bucketMs, jobId, from,
+      ).map((r) => [r.at, r]),
+    );
+    const finished = [];
+    for (let at = from; at <= now; at += bucketMs) finished.push(byBucket.get(at) ?? { at, succeeded: 0, failed: 0 });
+
+    // The rate of the last hour, or of the job's life if it is younger.
+    const window = Math.min(60 * 60_000, Math.max(now - job.createdAt, 1));
+    const recent = this.get<{ n: number }>(
+      "SELECT count(*) AS n FROM tasks WHERE jobId = ? AND finishedAt >= ? AND state IN ('succeeded', 'failed')",
+      jobId, now - window,
+    )!.n;
+    const left = (counts.pending ?? 0) + (counts.lost ?? 0) + (counts.running ?? 0);
+    const etaMs = job.cancelled || left === 0 ? 0 : recent > 0 ? Math.round((left / recent) * window) : null;
+
+    const failureGroups = this.all<FailureGroup>(
+      `SELECT exitCode, errorLine, count(*) AS tasks, max(finishedAt) AS lastAt FROM tasks
+       WHERE jobId = ? AND state = 'failed' GROUP BY exitCode, errorLine ORDER BY tasks DESC, lastAt DESC LIMIT 20`,
+      jobId,
+    );
+
+    const SHOWN = 8;
+    const byMachine = this.all<{ machine: string; running: number; failed: number }>(
+      `SELECT machine, sum(state = 'running') AS running, sum(state = 'failed') AS failed FROM tasks
+       WHERE jobId = ? AND machine IS NOT NULL AND state IN ('running', 'failed') GROUP BY machine
+       ORDER BY running + failed DESC, machine`,
+      jobId,
+    );
+    const rest = byMachine.slice(SHOWN);
+    return {
+      counts,
+      bucketMs,
+      finished,
+      etaMs,
+      failureGroups,
+      machines: byMachine.slice(0, SHOWN),
+      otherMachines: {
+        machines: rest.length,
+        running: rest.reduce((n, m) => n + m.running, 0),
+        failed: rest.reduce((n, m) => n + m.failed, 0),
+      },
+    };
+  }
+
+  // ---- the cluster's use: now, in the past, and what needs attention
+
+  /** Users with running or waiting tasks, those using the most cores first. */
+  usageByUser(): UserUsage[] {
+    return this.all<UserUsage>(
+      `SELECT min(j.user) AS user,
+         total(CASE WHEN t.state = 'running' THEN j.cores END) AS cores,
+         total(CASE WHEN t.state = 'running' THEN j.gpus END) AS gpus,
+         sum(t.state = 'running') AS running,
+         sum(t.state IN ${WAITING}) AS waiting,
+         count(DISTINCT t.jobId) AS jobs
+       FROM tasks t JOIN jobs j ON j.id = t.jobId
+       WHERE t.state IN ${LIVE} AND NOT (j.held = 1 AND t.state IN ${WAITING})
+       GROUP BY lower(j.user) ORDER BY cores DESC, waiting DESC, user`,
+    );
+  }
+
+  /**
+   * Records the cluster's use now, unless that was done less than
+   * `USAGE_SAMPLE_MS` ago, and forgets samples older than `USAGE_KEEP_MS`.
+   */
+  sampleUsage(now = Date.now()): void {
+    this.transaction(() => {
+      const last = this.get<{ at: number | null }>("SELECT max(at) AS at FROM usage_samples")!.at;
+      // A little early is fine: a timer set to the interval fires a little late or early.
+      if (last !== null && now - last < USAGE_SAMPLE_MS * 0.9) return;
+      this.addUsageSample(now, this.usageByUser());
+      this.run("DELETE FROM usage_samples WHERE at < ?", now - USAGE_KEEP_MS);
+    });
+  }
+
+  /** Records the use of each user at `at`. */
+  addUsageSample(at: number, users: Pick<UserUsage, "user" | "cores" | "running" | "waiting">[]): void {
+    this.transaction(() => {
+      const sum = (of: (u: (typeof users)[number]) => number) => users.reduce((n, u) => n + of(u), 0);
+      this.run("INSERT INTO usage_samples (at, running, waiting) VALUES (?, ?, ?)", at, sum((u) => u.running), sum((u) => u.waiting));
+      const insert = this.prepare("INSERT INTO usage_by_user (at, user, cores, running, waiting) VALUES (?, ?, ?, ?, ?)");
+      for (const u of users) insert.run(at, u.user, u.cores, u.running, u.waiting);
+    });
+  }
+
+  /** Samples since `since`, oldest first. */
+  usageHistory(since: number): UsageSample[] {
+    const samples = this.all<{ at: number; running: number; waiting: number }>(
+      "SELECT * FROM usage_samples WHERE at >= ? ORDER BY at",
+      since,
+    ).map((s) => ({ ...s, cores: {} as Record<string, number> }));
+    const byAt = new Map(samples.map((s) => [s.at, s]));
+    for (const r of this.all<{ at: number; user: string; cores: number }>("SELECT at, user, cores FROM usage_by_user WHERE at >= ?", since)) {
+      byAt.get(r.at)!.cores[r.user] = r.cores;
+    }
+    return samples;
+  }
+
+  /** Jobs with tasks that failed since `since`, those with the most failures first. */
+  failingJobs(since: number, limit: number): FailingJob[] {
+    return this.all<FailingJob>(
+      `SELECT t.jobId, j.user, j.name, j.intent, count(*) AS failed, max(t.finishedAt) AS lastAt
+       FROM tasks t JOIN jobs j ON j.id = t.jobId
+       WHERE t.state = 'failed' AND t.finishedAt >= ? GROUP BY t.jobId ORDER BY failed DESC, lastAt DESC LIMIT ?`,
+      since, limit,
+    );
+  }
+
+  /** Jobs reported for waiting long (see `takeLongWaitingJobs`) that still wait, with nothing running. */
+  waitingJobs(limit: number): WaitingJob[] {
+    return this.all<WaitingJob>(
+      `SELECT jobs.id AS jobId, user, name, intent, cores, memoryMb, gpus,
+         (SELECT count(*) FROM tasks WHERE jobId = jobs.id AND state IN ${WAITING}) AS waiting,
+         coalesce((SELECT max(placedAt) FROM tasks WHERE jobId = jobs.id), createdAt) AS since
+       FROM jobs WHERE longWaitNotifiedAt IS NOT NULL AND ${JOB_STATE_SQL.pending} ORDER BY since LIMIT ?`,
+      limit,
+    );
+  }
+
+  /** What the policy agent changed since `since`, newest first. */
+  agentActions(since: number, limit: number): AgentLogEntry[] {
+    return this.all<Row>("SELECT * FROM agent_log WHERE at >= ? ORDER BY id DESC LIMIT ?", since, limit).map((r) => ({
+      ...(r as unknown as AgentLogEntry),
+      detail: JSON.parse(r.detail as string),
+    }));
+  }
+
   // ---- memory history
 
   /**
@@ -739,24 +1121,28 @@ export class Store {
    * `recent` finished tasks in any job.
    */
   memoryHistory(recent = 20): { sameJob: Map<string, number>; anyJob: Map<string, number> } {
-    const live = "SELECT DISTINCT fingerprint FROM tasks WHERE state IN ('pending', 'lost', 'running')";
+    // Each query starts from the few command groups that still have work and
+    // looks up their finished tasks through an index, rather than reading
+    // every finished task: there may be hundreds of thousands.
     const done = "state IN ('succeeded', 'failed') AND peakMemoryMb IS NOT NULL";
     const sameJob = new Map<string, number>();
-    for (const r of this.all<{ jobId: number; fingerprint: string; peak: number }>(
-      `SELECT jobId, fingerprint, max(peakMemoryMb) AS peak FROM tasks
-       WHERE ${done} AND fingerprint IN (${live}) GROUP BY jobId, fingerprint`,
+    for (const r of this.all<{ jobId: number; fingerprint: string; peak: number | null }>(
+      `SELECT l.jobId, l.fingerprint,
+         (SELECT max(peakMemoryMb) FROM tasks INDEXED BY tasks_job_state WHERE jobId = l.jobId AND fingerprint = l.fingerprint AND ${done}) AS peak
+       FROM (SELECT DISTINCT jobId, fingerprint FROM tasks WHERE state IN ${LIVE}) l`,
     )) {
-      sameJob.set(`${r.jobId}|${r.fingerprint}`, r.peak);
+      if (r.peak !== null) sameJob.set(`${r.jobId}|${r.fingerprint}`, r.peak);
     }
     const anyJob = new Map<string, number>();
-    for (const r of this.all<{ fingerprint: string; peak: number }>(
-      `SELECT fingerprint, max(peakMemoryMb) AS peak FROM (
-         SELECT fingerprint, peakMemoryMb, row_number() OVER (PARTITION BY fingerprint ORDER BY finishedAt DESC) AS rn
-         FROM tasks WHERE ${done} AND fingerprint IN (${live})
-       ) WHERE rn <= ? GROUP BY fingerprint`,
+    for (const r of this.all<{ fingerprint: string; peak: number | null }>(
+      `SELECT l.fingerprint,
+         (SELECT max(peakMemoryMb) FROM (
+            SELECT peakMemoryMb FROM tasks WHERE fingerprint = l.fingerprint AND ${done} ORDER BY finishedAt DESC LIMIT ?
+         )) AS peak
+       FROM (SELECT DISTINCT fingerprint FROM tasks WHERE state IN ${LIVE}) l`,
       recent,
     )) {
-      anyJob.set(r.fingerprint, r.peak);
+      if (r.peak !== null) anyJob.set(r.fingerprint, r.peak);
     }
     return { sameJob, anyJob };
   }

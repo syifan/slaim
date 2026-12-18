@@ -32,7 +32,8 @@ export interface TaskSpec {
 
 export type TaskStatus = (
   | { state: "running" }
-  | { state: "exited"; exitCode: number }
+  /** `stderrTail`: the last bytes the task wrote to stderr, null if it wrote none or they could not be read. */
+  | { state: "exited"; exitCode: number; stderrTail: string | null }
   /** No live process and no exit code: never started, or died with its worker. */
   | { state: "gone" }
 ) & { peakMemoryMb: number | null };

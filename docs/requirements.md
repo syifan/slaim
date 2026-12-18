@@ -83,6 +83,14 @@ Items under **Deferred** are agreed to be left out of the first version.
 - Task states include pending, running, succeeded, failed (non-zero exit) and
   lost (worker unreachable). Failed tasks are not retried; they are shown on
   the website and returned by the API. Lost tasks are requeued.
+- When a task exits, the head keeps the last 500 bytes of its stderr, read in
+  the same poll that sees the exit. Failures of a job are grouped by exit code
+  and the last line of that tail.
+- The API's lists are paged (`limit`, `offset`, and the total in an
+  `X-Total-Count` header) and filtered on the server: jobs by state or a group
+  of states (unfinished, finished, with failures), user, label, text and
+  age; tasks by state, exit code, failure group and text. Older parameters
+  keep working, because users' agents rely on them.
 
 ## Files
 
@@ -187,9 +195,21 @@ Two layers.
 
 - A fixed **instructions page** that tells users' agents how to submit work
   (an llms.txt-style document).
-- A **dashboard**: queued jobs and tasks, which tasks run on which machines,
-  failed tasks, and each machine's resources (cores, memory, disk, GPUs) and
-  usage.
+- Pages that stay usable at about 200 machines of 256 cores and 100,000
+  tasks: nothing lists every task or every job at once.
+  - **Cluster**: cores, memory and GPUs in use against capacity; machines in
+    service; tasks waiting; use per user; cores in use per user over the last
+    24 hours (sampled every 5 minutes, kept 7 days); all machines as a
+    heatmap; and what needs attention (machines down, jobs with failures,
+    jobs that waited long, the policy agent's recent changes).
+  - **Jobs**: a paged table, filtered by state group, user, label and text,
+    with each job's progress.
+  - **Job**: counts by state, finished tasks over time, time left at the
+    current rate, failures grouped by exit code and last line of stderr,
+    the machines it runs on, and a paged, filtered table of its tasks.
+  - **Machines**: a dense, sortable table of every machine's resources
+    (cores, memory, disk, GPUs) and use.
+  - A **Go to** box: a job, a task or a machine by its id or name.
 - A **policy agent log**: what it changed and why.
 - An **admin console**, for admins only, with a tab per area: users;
   scheduler parameters; the policy agent (natural-language policies, and its
