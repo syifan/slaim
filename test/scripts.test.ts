@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 import { text } from "node:stream/consumers";
@@ -116,20 +116,27 @@ describe("worker scripts on this machine", () => {
     expect(await until(executor, "15-0", (s) => s.state === "exited")).toMatchObject({ stderrTail: null });
   });
 
-  it("does not read a stderr that is a FIFO or a link: the poll of the other tasks and the machine comes back", async () => {
+  it("does not read a stderr or peak memory record that is a FIFO or a link: the poll of the other tasks and the machine comes back", async () => {
     const executor = new LocalExecutor();
     await executor.startTask(here, { runDir: "16-0", command: `rm stderr && mkfifo stderr; exit 4`, env: {} });
     await executor.startTask(here, { runDir: "17-0", command: `rm stderr && ln -s /etc/passwd stderr; exit 5`, env: {} });
+    // A FIFO where the wrapper keeps the peak memory, made once the task has exited.
+    await executor.startTask(here, { runDir: "19-0", command: "exit 6", env: {} });
     await executor.startTask(here, { runDir: "18-0", command: "echo fine >&2; exit 1", env: {} });
     await until(executor, "18-0", (s) => s.state === "exited");
     await until(executor, "16-0", (s) => s.state === "exited");
+    await until(executor, "19-0", (s) => s.state === "exited");
+    const peak = join(executor.dir("19-0"), ".slaim", "peak_kb");
+    rmSync(peak, { force: true });
+    execFileSync("mkfifo", [peak]);
     const poll = await Promise.race([
-      executor.poll(here, ["16-0", "17-0", "18-0"], []),
+      executor.poll(here, ["16-0", "17-0", "18-0", "19-0"], []),
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the poll hung")), 5000)),
     ]);
     expect(poll.tasks.get("16-0")).toMatchObject({ state: "exited", exitCode: 4, stderrTail: null });
     expect(poll.tasks.get("17-0")).toMatchObject({ state: "exited", exitCode: 5, stderrTail: null });
     expect(poll.tasks.get("18-0")).toMatchObject({ state: "exited", exitCode: 1, stderrTail: "fine\n" });
+    expect(poll.tasks.get("19-0")).toMatchObject({ state: "exited", exitCode: 6, peakMemoryMb: null });
     expect(poll.freeDiskMb).toBeGreaterThan(0);
   });
 

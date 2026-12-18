@@ -192,7 +192,9 @@ for t in ${watch.map(sq).join(" ")}; do
   else
     st="gone -"
   fi
-  echo "task $t $st $(cat "$s/peak_kb" 2>/dev/null || echo -)"
+  # Like stderr below, only from a regular file: the task can reach .slaim.
+  if [ -f "$s/peak_kb" ] && [ ! -L "$s/peak_kb" ]; then pk=$(cat "$s/peak_kb" 2>/dev/null); else pk=; fi
+  echo "task $t $st \${pk:--}"
   case "$st" in
     # Only from a regular file: a task may have made its stderr a FIFO or a
     # link, and reading that could block the poll of the whole machine.
