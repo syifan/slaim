@@ -210,7 +210,9 @@ captured there.
 A small wrapper records the exit code and samples the memory of the task's
 process group (VmHWM from `/proc` on Linux, RSS from `ps` on macOS). Memory
 limits are not enforced; the scheduler learns from the measured peaks.
-Outputs stay on the worker until someone asks for them through the API.
+Outputs stay on the worker until someone asks for them through the API; the
+head keeps only the last 500 bytes of `stderr` of every exited task, successful
+ones included, to group failures by their last line.
 
 ## Development
 

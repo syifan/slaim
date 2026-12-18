@@ -102,3 +102,21 @@ test("a refresh that fails keeps the list with a warning, which the next good on
   await waitFor(() => expect(screen.queryByText("Could not refresh")).toBeNull());
   expect(screen.getByRole("link", { name: "fir sweep" })).toBeTruthy();
 });
+
+test("the search box follows the address when a link elsewhere changes it, and drops what it was about to send", async () => {
+  const fetch = serve({ "GET /api/jobs?q=fir&state=unfinished&limit=25": { body: [mine] }, "GET /api/jobs?q=training&state=unfinished&limit=25": { body: [] } });
+  const { navigate } = renderApp(<Jobs me={me} />, "/jobs?q=fir");
+  const box = (await screen.findByRole("textbox", { name: "Search jobs" })) as HTMLInputElement;
+  expect(box.value).toBe("fir");
+
+  await userEvent.type(box, "x"); // "firx", not sent yet
+  act(() => navigate("/jobs?q=training"));
+  expect(box.value).toBe("training");
+  await new Promise((r) => setTimeout(r, 400));
+  expect(asked(fetch).some((url) => url.includes("q=firx"))).toBe(false);
+
+  await userEvent.clear(box);
+  await userEvent.type(box, "sweep ");
+  await waitFor(() => expect(asked(fetch)).toContain("/api/jobs?q=sweep&state=unfinished&limit=25"));
+  expect(box.value).toBe("sweep "); // the space being typed stays
+});

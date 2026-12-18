@@ -40,7 +40,7 @@ const base = (t: Task & { job: Job }) => ({
  * the running tasks hold (`runningUsage`), and much cheaper to read when
  * many tasks wait.
  */
-export function usageInput(store: Store, now: number): SchedulerInput {
+export function usageInput(store: Store, now: number, history = store.memoryHistory({ runningOnly: true })): SchedulerInput {
   return {
     now,
     machines: store.listMachines().map(machineState),
@@ -53,7 +53,7 @@ export function usageInput(store: Store, now: number): SchedulerInput {
     pending: [],
     reservations: store.activeReservations().map((r) => ({ ...r, user: userKey(r.user) })),
     quotaCores: new Map(store.listUsers().flatMap((u) => (u.quotaCores === null ? [] : [[userKey(u.login), u.quotaCores]]))),
-    history: store.memoryHistory(),
+    history,
     params: store.getParams(),
   };
 }
@@ -61,7 +61,7 @@ export function usageInput(store: Store, now: number): SchedulerInput {
 /** Reads the scheduler's input from the database. */
 export function schedulerInput(store: Store, now: number): SchedulerInput {
   return {
-    ...usageInput(store, now),
+    ...usageInput(store, now, store.memoryHistory()),
     pending: store.waitingTasks().map((t) => ({
       ...base(t),
       priority: t.job.priority,

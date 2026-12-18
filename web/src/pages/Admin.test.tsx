@@ -202,3 +202,15 @@ test("other users see no machine actions", async () => {
   expect(await screen.findByTitle("slaim@marin-1:~/slaim")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Actions for marin-1" })).toBeNull();
 });
+
+test("reservations and the memory check that cannot be read say so instead of vanishing", async () => {
+  serve({
+    "GET /api/machines": () => json([machine]),
+    "GET /api/reservations": () => json({ error: "reservations are down" }, 403),
+    "GET /api/memory": () => json({ error: "memory check is down" }, 403),
+  });
+  renderApp(<Machines me={user(false)} />, "/machines");
+  expect(await screen.findByText("reservations are down")).toBeTruthy();
+  expect(await screen.findByText("memory check is down")).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Reservations" })).toBeTruthy();
+});

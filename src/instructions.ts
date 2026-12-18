@@ -137,7 +137,8 @@ have only standard tools: sh, curl, tar and the like.
   failed, cancelled) and \`taskCounts\` by task state.
 - \`GET /api/jobs/<id>/summary\`: counts by task state, finished tasks per
   10 minutes, an estimate of the time left, and failures grouped by exit code
-  and the last line of stderr.
+  and the last line of stderr: the 20 largest groups, and \`otherFailures\`
+  counting the groups and failed tasks past those.
 - \`GET /api/jobs/<id>/tasks?state=failed&limit=1000&offset=0\`: the tasks.
   Task states: pending, running, succeeded, failed (non-zero exit), lost
   (the worker became unreachable; the task is run again automatically),

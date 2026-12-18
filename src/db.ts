@@ -72,7 +72,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   stderrTail TEXT,                 -- the end of stderr, read when the task exited
   errorLine TEXT                   -- the last line of that, which groups failures
 );
-CREATE INDEX IF NOT EXISTS tasks_job_state ON tasks(jobId, state);
+-- Also covers the peaks learned per command group (Store.memoryHistory).
+CREATE INDEX IF NOT EXISTS tasks_job_state ON tasks(jobId, state, fingerprint, peakMemoryMb);
 CREATE INDEX IF NOT EXISTS tasks_job_finished ON tasks(jobId, finishedAt);
 CREATE INDEX IF NOT EXISTS tasks_state_finished ON tasks(state, finishedAt);
 CREATE INDEX IF NOT EXISTS tasks_machine_state ON tasks(machine, state);
@@ -390,8 +391,10 @@ export interface JobProgress {
   finished: { at: number; succeeded: number; failed: number }[];
   /** Time left for the unfinished tasks at the rate of the last hour; null if nothing finished in it. */
   etaMs: number | null;
-  /** Most frequent first. */
+  /** Most frequent first, at most FAILURE_GROUPS of them. */
   failureGroups: FailureGroup[];
+  /** The groups past those, and their failed tasks. */
+  otherFailures: { groups: number; tasks: number };
   /** Machines with the most running and failed tasks of the job, and the rest summed up. */
   machines: { machine: string; running: number; failed: number }[];
   otherMachines: { machines: number; running: number; failed: number };
@@ -494,6 +497,8 @@ const contains = (text: string) => `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}
 const DAY = 86_400_000;
 /** How often the cluster's use is recorded, and for how long it is kept. */
 export const USAGE_SAMPLE_MS = 5 * 60_000;
+/** A job's summary lists this many groups of failures; it counts the rest. */
+export const FAILURE_GROUPS = 20;
 export const USAGE_KEEP_MS = 7 * DAY;
 
 /**
@@ -851,7 +856,8 @@ export class Store {
   listTasks(filter: TaskFilter & { limit: number; offset?: number; order?: TaskOrder }): Task[] {
     const { where, args } = this.taskWhere(filter);
     const order = filter.order ?? (filter.jobId !== undefined ? "index" : "newest");
-    const by = { index: "idx", newest: "id DESC", recent: "coalesce(finishedAt, placedAt) DESC NULLS LAST, id DESC" }[order];
+    // Submission order is the job's, then the task's: across jobs, idx alone repeats.
+    const by = { index: "jobId, idx, id", newest: "id DESC", recent: "coalesce(finishedAt, placedAt) DESC NULLS LAST, id DESC" }[order];
     return this.all<Row>(
       `SELECT * FROM tasks WHERE ${where} ORDER BY ${by} LIMIT ? OFFSET ?`,
       ...args, filter.limit, filter.offset ?? 0,
@@ -1003,9 +1009,17 @@ export class Store {
 
     const failureGroups = this.all<FailureGroup>(
       `SELECT exitCode, errorLine, count(*) AS tasks, max(finishedAt) AS lastAt FROM tasks
-       WHERE jobId = ? AND state = 'failed' GROUP BY exitCode, errorLine ORDER BY tasks DESC, lastAt DESC LIMIT 20`,
-      jobId,
+       WHERE jobId = ? AND state = 'failed' GROUP BY exitCode, errorLine ORDER BY tasks DESC, lastAt DESC LIMIT ?`,
+      jobId, FAILURE_GROUPS,
     );
+    const allGroups = this.get<{ n: number }>(
+      "SELECT count(*) AS n FROM (SELECT 1 FROM tasks WHERE jobId = ? AND state = 'failed' GROUP BY exitCode, errorLine)",
+      jobId,
+    )!.n;
+    const otherFailures = {
+      groups: allGroups - failureGroups.length,
+      tasks: (counts.failed ?? 0) - failureGroups.reduce((n, g) => n + g.tasks, 0),
+    };
 
     const SHOWN = 8;
     const byMachine = this.all<{ machine: string; running: number; failed: number }>(
@@ -1021,6 +1035,7 @@ export class Store {
       finished,
       etaMs,
       failureGroups,
+      otherFailures,
       machines: byMachine.slice(0, SHOWN),
       otherMachines: {
         machines: rest.length,
@@ -1120,16 +1135,21 @@ export class Store {
    * running: per (job, fingerprint), and per fingerprint over its most recent
    * `recent` finished tasks in any job.
    */
-  memoryHistory(recent = 20): { sameJob: Map<string, number>; anyJob: Map<string, number> } {
+  memoryHistory({ runningOnly = false, recent = 20 } = {}): { sameJob: Map<string, number>; anyJob: Map<string, number> } {
+    // Only what running tasks book needs the running groups; placing waiting tasks needs all live ones.
+    const live = runningOnly ? "('running')" : LIVE;
     // Each query starts from the few command groups that still have work and
     // looks up their finished tasks through an index, rather than reading
     // every finished task: there may be hundreds of thousands.
+    // Each live group's peak in its own job is a lookup in tasks_job_state,
+    // which holds (jobId, state, fingerprint, peakMemoryMb): it reads only
+    // that group's finished tasks, however many other groups the job has.
     const done = "state IN ('succeeded', 'failed') AND peakMemoryMb IS NOT NULL";
     const sameJob = new Map<string, number>();
     for (const r of this.all<{ jobId: number; fingerprint: string; peak: number | null }>(
       `SELECT l.jobId, l.fingerprint,
-         (SELECT max(peakMemoryMb) FROM tasks INDEXED BY tasks_job_state WHERE jobId = l.jobId AND fingerprint = l.fingerprint AND ${done}) AS peak
-       FROM (SELECT DISTINCT jobId, fingerprint FROM tasks WHERE state IN ${LIVE}) l`,
+         (SELECT max(peakMemoryMb) FROM tasks WHERE jobId = l.jobId AND fingerprint = l.fingerprint AND ${done}) AS peak
+       FROM (SELECT DISTINCT jobId, fingerprint FROM tasks WHERE state IN ${live}) l`,
     )) {
       if (r.peak !== null) sameJob.set(`${r.jobId}|${r.fingerprint}`, r.peak);
     }
@@ -1139,7 +1159,7 @@ export class Store {
          (SELECT max(peakMemoryMb) FROM (
             SELECT peakMemoryMb FROM tasks WHERE fingerprint = l.fingerprint AND ${done} ORDER BY finishedAt DESC LIMIT ?
          )) AS peak
-       FROM (SELECT DISTINCT fingerprint FROM tasks WHERE state IN ${LIVE}) l`,
+       FROM (SELECT DISTINCT fingerprint FROM tasks WHERE state IN ${live}) l`,
       recent,
     )) {
       if (r.peak !== null) anyJob.set(r.fingerprint, r.peak);

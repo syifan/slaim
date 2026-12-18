@@ -267,10 +267,12 @@ export function Machines({ me }: { me: User }) {
         </p>
       </div>
 
-      {!!reservations.data?.length && (
+      {/* Shown when there is something to show, or it could not be read. */}
+      {(!!reservations.data?.length || reservations.error) && (
         <Section title="Reservations" hint="While a reservation is open, only its user's tasks are placed on the machine.">
           <DataTable
             rows={reservations.data}
+            error={reservations.error} updatedAt={reservations.dataUpdatedAt}
             rowKey={(r) => r.id}
             empty=""
             columns={[
@@ -284,10 +286,11 @@ export function Machines({ me }: { me: User }) {
         </Section>
       )}
 
-      {!!mismatches?.length && (
+      {(!!mismatches?.length || memoryGroups.error) && (
         <Section title="Memory: declared and observed differ" hint="Jobs whose tasks use much more or much less memory than they declared. The scheduler books what it observed.">
           <DataTable
             rows={mismatches}
+            error={memoryGroups.error} updatedAt={memoryGroups.dataUpdatedAt}
             rowKey={(g) => `${g.jobId}:${g.fingerprint}`}
             empty=""
             columns={[

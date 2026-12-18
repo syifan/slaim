@@ -6,9 +6,13 @@ import { memoryLocation } from "wouter/memory-location";
 import { createQueryClient } from "../api/hooks.ts";
 import { Providers } from "../Providers.tsx";
 
-/** Renders inside the app's providers, at `path`. Also returns the query client, to refetch at will. */
+/**
+ * Renders inside the app's providers, at `path`. Also returns the query
+ * client, to refetch at will, and `navigate`, to change the address as a link
+ * elsewhere on the page would.
+ */
 export function renderApp(ui: ReactElement, path = "/") {
-  const { hook, searchHook } = memoryLocation({ path });
+  const { hook, searchHook, navigate } = memoryLocation({ path });
   const queryClient = createQueryClient();
   const view = render(
     <Providers env="test">
@@ -17,7 +21,7 @@ export function renderApp(ui: ReactElement, path = "/") {
       </QueryClientProvider>
     </Providers>,
   );
-  return { ...view, queryClient };
+  return { ...view, queryClient, navigate };
 }
 
 /** Renders the whole app, which brings its own query client, at `path`. */

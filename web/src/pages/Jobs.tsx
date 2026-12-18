@@ -1,13 +1,12 @@
-import { Autocomplete, Select, TextInput } from "@mantine/core";
-import { useDebouncedCallback } from "@mantine/hooks";
+import { Autocomplete, Select } from "@mantine/core";
 import { IconSearch } from "@tabler/icons-react";
-import { useState } from "react";
 import { Link, useSearchParams } from "wouter";
 import { withQuery } from "../api/client.ts";
 import { POLL, useApiQuery, usePagedQuery } from "../api/hooks.ts";
 import type { ClusterSummary, Job, JobCounts, Machine, User } from "../api/types.ts";
 import { Page, StateChip } from "../components/bits.tsx";
 import { DataTable } from "../components/DataTable.tsx";
+import { SearchBox } from "../components/SearchBox.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
 import { ago, count, resources } from "../format.ts";
 
@@ -92,9 +91,6 @@ export function Jobs({ me }: { me: User }) {
   const users = [...new Set([me.login, ...(summary.data?.users?.map((u) => u.user) ?? [])])];
   const labels = [...new Set(machines.data?.flatMap((m) => m.labels) ?? [])].sort();
 
-  // The search box sends what was typed after a pause.
-  const [typed, setTyped] = useState(q);
-  const search = useDebouncedCallback((text: string) => set({ q: text.trim() }), 300);
 
   return (
     <Page
@@ -105,13 +101,13 @@ export function Jobs({ me }: { me: User }) {
         <div className="filters" style={{ marginTop: 0 }}>
           <FilterChips label="Jobs to show" options={options} value={filter} onChange={(state) => set({ state: state === "unfinished" ? "" : state })} />
           <span className="spacer" />
-          <TextInput
+          <SearchBox
             aria-label="Search jobs"
             placeholder="Name, intent or #id"
             leftSection={<IconSearch size={14} />}
             w={180}
-            value={typed}
-            onChange={(e) => (setTyped(e.currentTarget.value), search(e.currentTarget.value))}
+            value={q}
+            onSearch={(text) => set({ q: text })}
           />
           <Autocomplete
             aria-label="User"

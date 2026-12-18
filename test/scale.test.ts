@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { USAGE_KEEP_MS, USAGE_SAMPLE_MS, lastLine } from "../src/db.ts";
+import { FAILURE_GROUPS, USAGE_KEEP_MS, USAGE_SAMPLE_MS, lastLine } from "../src/db.ts";
 import { dir, job, testCluster as baseCluster } from "./helpers.ts";
 
 /** A test cluster that starts all tasks of a new command at once, without the slow start. */
@@ -52,6 +52,33 @@ describe("paged and filtered lists", () => {
     expect((await c.api("alice", "GET", "/api/jobs?state=failures")).body.map((j: any) => j.id)).toEqual([1]);
     expect((await c.api("alice", "GET", "/api/jobs/counts")).body).toEqual({ unfinished: 3, running: 1, pending: 1, held: 1, failures: 1, finished: 1 });
     expect((await c.api("alice", "GET", "/api/jobs/counts?user=bob")).body).toEqual({ unfinished: 0, running: 0, pending: 0, held: 0, failures: 0, finished: 0 });
+  });
+
+  it("pages all tasks in submission order across jobs without repeats", () => {
+    const store = testCluster().slaim.store;
+    const tasks = (n: number) => Array.from({ length: n }, (_, i) => ({ command: `x ${i}`, env: {}, fingerprint: "x _" }));
+    const a = store.createJob({ ...newJob(), tasks: tasks(3) });
+    const b = store.createJob({ ...newJob(), tasks: tasks(3) });
+    const pages = [0, 2, 4].flatMap((offset) => store.listTasks({ order: "index", limit: 2, offset }).map((t) => [t.jobId, t.idx]));
+    expect(pages).toEqual([[a, 0], [a, 1], [a, 2], [b, 0], [b, 1], [b, 2]]);
+  });
+
+  it("learns each command group's peak from its own finished tasks, among many groups in one job", () => {
+    const store = testCluster().slaim.store;
+    // Every task its own command: half finished with a peak, half still waiting.
+    const tasks = Array.from({ length: 400 }, (_, i) => ({ command: `./c${i % 200}/run`, env: {}, fingerprint: `./c${i % 200}/run` }));
+    const id = store.createJob({ ...newJob(), tasks });
+    for (const t of store.listTasks({ jobId: id, limit: 200 })) {
+      store.placeTask(t.id, "m1");
+      store.recordTaskPeak(t.id, 1000 + t.idx);
+      store.finishTask(t.id, t.idx % 2);
+    }
+    const { sameJob, anyJob } = store.memoryHistory();
+    expect(sameJob.size).toBe(200);
+    expect(sameJob.get(`${id}|./c7/run`)).toBe(1007);
+    expect(anyJob.get("./c199/run")).toBe(1199);
+    // What running tasks book needs only their groups: none runs here.
+    expect(store.memoryHistory({ runningOnly: true }).sameJob.size).toBe(0);
   });
 
   it("keeps finished jobs within a number of days", () => {
@@ -131,7 +158,25 @@ describe("job summary", () => {
     expect(machines).toEqual(["m1", "m2"]);
     expect(body.machines.reduce((n: number, m: any) => n + m.running + m.failed, 0)).toBe(3 + 4);
     expect(body.otherMachines).toEqual({ machines: 0, running: 0, failed: 0 });
+    expect(body.otherFailures).toEqual({ groups: 0, tasks: 0 });
     expect((await c.api("alice", "GET", "/api/jobs/99/summary")).status).toBe(404);
+  });
+
+  it("lists the largest failure groups and counts the rest", () => {
+    const c = testCluster();
+    const store = c.slaim.store;
+    // 25 groups: group g has g + 1 failed tasks, so groups 5..24 are the largest 20.
+    const tasks = Array.from({ length: 25 }, (_, g) => Array.from({ length: g + 1 }, () => ({ command: `./run ${g}`, env: {}, fingerprint: "./run _", group: g }))).flat();
+    const id = store.createJob({ ...newJob(), tasks });
+    store.listTasks({ jobId: id, limit: tasks.length }).forEach((t, i) => {
+      store.placeTask(t.id, "m1");
+      store.finishTask(t.id, 1, `error ${tasks[i]!.group}\n`);
+    });
+    const progress = store.jobProgress(id)!;
+    expect(progress.failureGroups).toHaveLength(FAILURE_GROUPS);
+    expect(progress.failureGroups[0]).toMatchObject({ errorLine: "error 24", tasks: 25 });
+    expect(progress.failureGroups.at(-1)).toMatchObject({ errorLine: "error 5", tasks: 6 });
+    expect(progress.otherFailures).toEqual({ groups: 5, tasks: 1 + 2 + 3 + 4 + 5 });
   });
 
   it("has no time left for a finished job and none known when nothing finished lately", () => {

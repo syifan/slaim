@@ -15,7 +15,7 @@ const task = (id: number, change: Partial<Task>): Task => ({
   exitCode: null, peakMemoryMb: null, placedAt: null, startedAt: null, finishedAt: null, stderrTail: null, errorLine: null, ...change,
 });
 const progress = (change: Partial<JobProgress> = {}): JobProgress => ({
-  counts: {}, bucketMs: 600_000, finished: [], etaMs: null, failureGroups: [], machines: [], otherMachines: { machines: 0, running: 0, failed: 0 }, ...change,
+  counts: {}, bucketMs: 600_000, finished: [], etaMs: null, failureGroups: [], otherFailures: { groups: 0, tasks: 0 }, machines: [], otherMachines: { machines: 0, running: 0, failed: 0 }, ...change,
 });
 
 /** Answers the page's requests: the job, its summary, its inputs, and its tasks by the URL asked. */
@@ -102,4 +102,69 @@ test("a job whose refresh fails stays on screen, marked as old", async () => {
   down = false;
   await act(() => queryClient.refetchQueries({ queryKey: ["/api/jobs/1"], exact: true }));
   await waitFor(() => expect(screen.queryByText("Could not refresh")).toBeNull());
+});
+
+const groups = progress({
+  failureGroups: [{ exitCode: 139, errorLine: "Segmentation fault", tasks: 1, lastAt: 5 }],
+  machines: [{ machine: "epyc-7", running: 2, failed: 1 }],
+});
+const failing = () => job({ succeeded: 1, failed: 1, running: 2, lost: 1 });
+
+test("a machine's link drops the failure group, and a failure group's or the lost tasks' link drops the search", async () => {
+  const { asked } = serve(failing, () => ({ body: [] }), groups);
+  const { queryClient } = renderApp(<JobDetail id="1" me={me} />, "/jobs/1?tasks=failed&exit=139&error=Segmentation%20fault");
+  // Each list asked again, so that the last request is the one shown.
+  const forgetLists = () => queryClient.removeQueries({ predicate: ({ queryKey }) => String(queryKey[0]).includes("/tasks") });
+  const box = (await screen.findByRole("textbox", { name: "Filter tasks" })) as HTMLInputElement;
+  await waitFor(() => expect(asked()).toContain("/api/jobs/1/tasks?state=failed&exitCode=139&sort=recent&limit=25&error=Segmentation%20fault"));
+
+  await userEvent.click(await screen.findByRole("button", { name: "epyc-7" }));
+  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?q=epyc-7&limit=25"));
+  expect(box.value).toBe("epyc-7");
+
+  const list = screen.getByText("Segmentation fault").closest(".rule-list") as HTMLElement;
+  forgetLists();
+  await userEvent.click(within(list).getAllByRole("button", { name: "Show" })[0]!);
+  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=failed&exitCode=139&sort=recent&limit=25&error=Segmentation%20fault"));
+  expect(box.value).toBe("");
+
+  await userEvent.type(box, "fft");
+  await waitFor(() => expect(asked().at(-1)).toContain("q=fft"));
+  await userEvent.click(within(list).getAllByRole("button", { name: "Show" })[1]!);
+  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=lost&limit=25"));
+  expect(box.value).toBe("");
+});
+
+test("a summary that cannot be refreshed says so, above the data it still shows", async () => {
+  let down = false;
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === "/api/jobs/1/summary") return down ? new Response(JSON.stringify({ error: "the head says no" }), { status: 403 }) : new Response(JSON.stringify(groups));
+    if (url === "/api/jobs/1") return new Response(JSON.stringify(failing()));
+    return new Response("[]", { headers: { "x-total-count": "0" } });
+  });
+  vi.stubGlobal("fetch", fetch);
+  const { queryClient } = renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
+  expect(await screen.findByText("Segmentation fault")).toBeTruthy();
+  down = true;
+  await act(() => queryClient.refetchQueries({ queryKey: ["/api/jobs/1/summary"], exact: true }));
+  expect(await screen.findByText("Could not refresh")).toBeTruthy();
+  expect(screen.getByText(/the head says no/)).toBeTruthy();
+  expect(screen.getByText("Segmentation fault")).toBeTruthy();
+});
+
+test("the input files are read only when asked for, and not polled", async () => {
+  const { fetch } = serve(failing, () => ({ body: [] }));
+  renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
+  await userEvent.click(await screen.findByRole("button", { name: "Show input files" }));
+  expect(await screen.findByText("No input files.")).toBeTruthy();
+  expect(fetch.mock.calls.filter((call) => String(call[0]) === "/api/jobs/1/inputs")).toHaveLength(1);
+});
+
+test("the remaining failure groups are counted, with a link to all failed tasks", async () => {
+  const { asked } = serve(() => job({ failed: 30 }), () => ({ body: [] }), progress({ ...groups, otherFailures: { groups: 4, tasks: 9 } }));
+  renderApp(<JobDetail id="1" me={me} />, "/jobs/1?tasks=failed&exit=139&error=Segmentation%20fault");
+  expect(await screen.findByText("9 more failed tasks in 4 other groups")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Show all failed" }));
+  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=failed&sort=recent&limit=25"));
 });

@@ -1,5 +1,4 @@
-import { Anchor, Button, CloseButton, Group, Stack, Text, TextInput } from "@mantine/core";
-import { useDebouncedCallback } from "@mantine/hooks";
+import { Anchor, Button, CloseButton, Group, Stack, Text } from "@mantine/core";
 import { useState } from "react";
 import { Link, useSearchParams } from "wouter";
 import { api, withQuery } from "../api/client.ts";
@@ -9,6 +8,7 @@ import { QueryError, Section, StateChip } from "../components/bits.tsx";
 import { FinishedBars } from "../components/charts.tsx";
 import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable } from "../components/DataTable.tsx";
+import { SearchBox } from "../components/SearchBox.tsx";
 import { FileList } from "../components/FileList.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
 import { ago, count, duration, plural, resources, sameUser, size } from "../format.ts";
@@ -79,8 +79,6 @@ function Tasks({ job, p }: { job: Job; p: Params }) {
     .filter((f) => f.value === "all" || f.value === "running" || f.value === "waiting" || f.value === "failed" || f.value === "succeeded" || f.of.some((s) => job.taskCounts[s]) || f.value === p.filter)
     .map((f) => ({ value: f.value, label: f.label, count: f.value === "all" ? totalOf(job.taskCounts) : f.of.reduce((n, s) => n + (job.taskCounts[s] ?? 0), 0) }));
 
-  const [typed, setTyped] = useState(p.q);
-  const search = useDebouncedCallback((text: string) => p.set({ q: text.trim() || null }), 300);
   const group = p.exitCode !== undefined || p.error !== undefined;
 
   return (
@@ -89,12 +87,12 @@ function Tasks({ job, p }: { job: Job; p: Params }) {
       <div className="filters">
         <FilterChips label="Tasks to show" options={options} value={filter.value} onChange={(value) => p.set({ tasks: value, exit: null, error: null })} />
         <span className="spacer" />
-        <TextInput
+        <SearchBox
           aria-label="Filter tasks"
           placeholder="Filter by command or machine"
           w={220}
-          value={typed}
-          onChange={(e) => (setTyped(e.currentTarget.value), search(e.currentTarget.value))}
+          value={p.q}
+          onSearch={(text) => p.set({ q: text || null })}
         />
       </div>
       {group && (
@@ -144,14 +142,23 @@ function Failures({ progress, counts, p }: { progress: JobProgress; counts: Job[
               <br />
               <span className="mono muted" style={{ overflowWrap: "anywhere" }}>{g.errorLine ?? "no output on stderr"}</span>
             </span>
-            <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "failed", exit: String(g.exitCode), error: g.errorLine ?? "" })}>Show</Anchor>
+            <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "failed", exit: String(g.exitCode), error: g.errorLine ?? "", q: null })}>Show</Anchor>
           </div>
         ))}
+        {progress.otherFailures.groups > 0 && (
+          <div className="group-row">
+            <span className="n">{count(progress.otherFailures.tasks)}</span>
+            <span className="muted">
+              {count(progress.otherFailures.tasks)} more failed {progress.otherFailures.tasks === 1 ? "task" : "tasks"} in {plural(progress.otherFailures.groups, "other group")}
+            </span>
+            <Anchor component="button" type="button" fz="sm" aria-label="Show all failed" onClick={() => p.set({ tasks: "failed", exit: null, error: null, q: null })}>Show</Anchor>
+          </div>
+        )}
         {lost > 0 && (
           <div className="group-row">
             <span className="n" style={{ color: "var(--s-text)" }}>{count(lost)}</span>
             <span>lost<br /><span className="muted">Their machine became unreachable; they run again.</span></span>
-            <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "lost", exit: null, error: null })}>Show</Anchor>
+            <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "lost", exit: null, error: null, q: null })}>Show</Anchor>
           </div>
         )}
       </div>
@@ -177,7 +184,7 @@ function WhereItRuns({ progress, p }: { progress: JobProgress; p: Params }) {
           {
             header: "Machine",
             title: true,
-            cell: (m) => (m.machine ? <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "all", q: m.machine })}>{m.machine}</Anchor> : <span className="muted">{plural(rest.machines, "more")}</span>),
+            cell: (m) => (m.machine ? <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "all", q: m.machine, exit: null, error: null })}>{m.machine}</Anchor> : <span className="muted">{plural(rest.machines, "more")}</span>),
           },
           { header: "Running", align: "right", cell: (m) => <span className={m.machine ? undefined : "muted"}>{count(m.running)}</span> },
           { header: "Failed here", align: "right", cell: (m) => <span className={m.failed && m.machine ? "fail-text" : "muted"}>{count(m.failed)}</span> },
@@ -187,11 +194,28 @@ function WhereItRuns({ progress, p }: { progress: JobProgress; p: Params }) {
   );
 }
 
+/**
+ * The job's input files, read when asked for: a job may have many, and they
+ * do not change. The list comes whole; paging it is deferred.
+ */
+function Inputs({ path }: { path: string }) {
+  const [open, setOpen] = useState(false);
+  const inputs = useApiQuery<FileEntry[]>(`${path}/inputs`, { poll: POLL.never, enabled: open });
+  return (
+    <Section title="Inputs" hint="Files uploaded for the job's tasks.">
+      {open ? (
+        <FileList files={inputs.data} error={inputs.error} updatedAt={inputs.dataUpdatedAt} base={`${path}/inputs`} empty="No input files." />
+      ) : (
+        <Button variant="default" size="compact-sm" onClick={() => setOpen(true)}>Show input files</Button>
+      )}
+    </Section>
+  );
+}
+
 export function JobDetail({ id, me }: { id: string; me: User }) {
   const path = `/api/jobs/${id}`;
   const job = useApiQuery<Job>(path);
   const progress = useApiQuery<JobProgress>(`${path}/summary`, { enabled: !!job.data, poll: 10_000 });
-  const inputs = useApiQuery<FileEntry[]>(`${path}/inputs`, { poll: POLL.slow, enabled: !!job.data });
   const p = useTaskParams(job.data?.taskCounts ?? {});
 
   const start = useAction({ run: () => api<Job>("POST", `${path}/start`), success: "Job started", invalidates: ["/api/jobs"] });
@@ -270,16 +294,15 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
           <section className="section">
             <h2>Finished per {progress.data ? Math.round(progress.data.bucketMs / 60_000) : 10} minutes</h2>
             <p className="sub">Succeeded and failed{progress.data && progress.data.finished.length > 1 ? `, last ${duration(progress.data.finished.length * progress.data.bucketMs)}` : ""}.</p>
-            {progress.data ? <FinishedBars buckets={progress.data.finished} bucketMs={progress.data.bucketMs} /> : <QueryError error={progress.error} />}
+            <QueryError error={progress.error} updatedAt={progress.data && progress.dataUpdatedAt} />
+            {progress.data && <FinishedBars buckets={progress.data.finished} bucketMs={progress.data.bucketMs} />}
           </section>
           <Tasks job={j} p={p} />
         </div>
         <div>
           {progress.data && <Failures progress={progress.data} counts={c} p={p} />}
           {progress.data && <WhereItRuns progress={progress.data} p={p} />}
-          <Section title="Inputs" hint="Files uploaded for the job's tasks.">
-            <FileList files={inputs.data} error={inputs.error} updatedAt={inputs.dataUpdatedAt} base={`${path}/inputs`} empty="No input files." />
-          </Section>
+          <Inputs path={path} />
         </div>
       </div>
       {p.openTask !== null && <TaskModal taskId={p.openTask} onClose={() => p.set({ task: null })} />}

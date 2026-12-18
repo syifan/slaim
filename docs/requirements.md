@@ -107,7 +107,9 @@ There is no shared file system and no automatic sync. slaim follows the
 - **Outputs** stay on the worker in the task's directory,
   `~/<work directory>/users/<user>/jobs/<job>/<task>-<attempt>/`. When a user asks
   for a task's files through the API, the head reads them from the worker
-  over SSH and streams them back. The head keeps no copy. Users need no SSH
+  over SSH and streams them back. The head keeps no copy of them, except the
+  last 500 bytes of `stderr` of every exited task, failed or not, which it
+  reads in the same poll and stores to group failures. Users need no SSH
   access to the head or the workers.
 - Users are expected to fetch results soon after a job finishes. Nothing is
   deleted automatically; retention and clean-up are deferred.

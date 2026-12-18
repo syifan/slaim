@@ -150,6 +150,8 @@ export interface JobProgress {
   /** Time left at the rate of the last hour; null if nothing finished in it. */
   etaMs: number | null;
   failureGroups: FailureGroup[];
+  /** The groups past those listed, and their failed tasks. */
+  otherFailures: { groups: number; tasks: number };
   machines: { machine: string; running: number; failed: number }[];
   otherMachines: { machines: number; running: number; failed: number };
 }
