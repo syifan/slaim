@@ -1,4 +1,4 @@
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { setToken } from "../api/client.ts";
@@ -150,4 +150,13 @@ test("a label no machine has can be asked for, from the address or typed", async
   await userEvent.clear(box);
   await userEvent.type(box, "tpu{Enter}");
   await waitFor(() => expect(asked(fetch)).toContain("/api/jobs?label=tpu&state=unfinished&limit=25"));
+});
+
+test("a job of quarter-core tasks holds a fraction of a core", async () => {
+  const small = { ...job(3, "me", "running", "tiny"), cores: 0.25, taskCounts: { running: 3 } };
+  serve({ "GET /api/jobs?state=unfinished&limit=25": { body: [small] } });
+  renderApp(<Jobs me={me} />, "/jobs");
+  const row = (await screen.findByRole("link", { name: "tiny" })).closest("tr")!;
+  expect(within(row).getByText("0.75")).toBeTruthy();
+  expect(within(row).getByText("0.25 cores, 4.0 GB")).toBeTruthy();
 });

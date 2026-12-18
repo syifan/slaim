@@ -203,3 +203,16 @@ test("a failure group's drill-down puts no task output in the address or the req
   expect(urls.some((url) => url.includes("hunter2"))).toBe(false);
   expect(screen.getByRole("status").textContent).toBe("tasks=failed&failure=kX");
 });
+
+test("a first failure that arrives later does not switch the list a reader is in to the failed tasks", async () => {
+  let current = job({ running: 60 });
+  const { asked } = serve(() => current, (url) => ({ body: [task(1, { state: "running" })], total: url.includes("state=failed") ? 1 : 60 }));
+  const { queryClient } = renderApp(<JobDetail id="1" me={me} />, "/jobs/1?q=sim&page=2");
+  await waitFor(() => expect(asked()).toContain("/api/jobs/1/tasks?q=sim&limit=25&offset=25"));
+  current = job({ running: 59, failed: 1 });
+  await act(() => queryClient.refetchQueries({ queryKey: ["/api/jobs/1"], exact: true }));
+  expect(await screen.findByRole("button", { name: "Failed 1" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "All 60" }).getAttribute("aria-pressed")).toBe("true");
+  expect(asked().some((url) => url.includes("state=failed"))).toBe(false);
+  expect(asked().at(-1)).toBe("/api/jobs/1/tasks?q=sim&limit=25&offset=25");
+});

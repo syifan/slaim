@@ -44,7 +44,9 @@ export function GoTo({ onDone }: { onDone?: () => void }) {
   }, [location]);
   useEffect(() => () => void choice.current++, []);
   // Machine names are read once the box is used.
-  const machines = useApiQuery<Machine[]>("/api/machines", { poll: POLL.never, enabled: text.trim() !== "" && !/^#?\d/.test(text.trim()) });
+  // Not for a job or task number, which no machine name can be; a name may start with a digit.
+  const numeric = /^#?\d+$|^t(?:ask)?\s*#?\d+$/i.test(text.trim());
+  const machines = useApiQuery<Machine[]>("/api/machines", { poll: POLL.never, enabled: text.trim() !== "" && !numeric });
   const targets = targetsFor(text, machines.data?.map((m) => m.name) ?? []);
 
   const go = async (target: Target) => {

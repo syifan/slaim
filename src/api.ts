@@ -121,7 +121,14 @@ const id = (c: Context, name = "id") => {
   return n;
 };
 
-const limit = (c: Context, fallback: number) => Math.min(Math.max(Number(c.req.query("limit")) || fallback, 1), 10_000);
+/** `?limit=`: a whole number, at least 1 and at most 10,000; `fallback` when absent. */
+const limit = (c: Context, fallback: number) => {
+  const raw = c.req.query("limit");
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n)) throw new HTTPException(400, { message: "limit must be a whole number" });
+  return Math.min(Math.max(n || fallback, 1), 10_000);
+};
 
 const TASK_STATES = ["pending", "running", "succeeded", "failed", "lost", "cancelled"] as const;
 

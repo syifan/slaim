@@ -8,7 +8,7 @@ import { Page, StateChip } from "../components/bits.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
-import { ago, count, resources } from "../format.ts";
+import { ago, cores, count, resources } from "../format.ts";
 
 const PAGE_SIZE = 25;
 /** Finished jobs and jobs with failures are shown for this many days, as the title says. */
@@ -30,7 +30,7 @@ const LABELS: Record<Filter, string> = {
 /** What a job holds now, or why it holds nothing. */
 function Now({ job }: { job: Job }) {
   const running = job.taskCounts.running ?? 0;
-  if (running > 0) return <>{count(running * job.cores)}</>;
+  if (running > 0) return <>{cores(running * job.cores)}</>;
   return <StateChip state={job.state} label={job.state === "pending" ? "waiting" : job.state} />;
 }
 

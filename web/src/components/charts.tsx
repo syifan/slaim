@@ -4,7 +4,7 @@
  * the values under the pointer in a line above it.
  */
 import { useState, type ReactNode } from "react";
-import { clock, count, duration } from "../format.ts";
+import { clock, cores, count, duration } from "../format.ts";
 
 const W = 760;
 const LEFT = 44;
@@ -108,8 +108,8 @@ export function StackedArea({ times, series, line, lineLabel, capacity, empty, f
     <div>
       <Readout>
         {hover !== null
-          ? `${clock(times[hover]!)}: ${count(totals[hover]!)} cores in use, ${count(line[hover]!)} ${lineLabel}`
-          : `${fresh ? "Now" : `Last recorded at ${clock(times[last]!)}`}: ${count(totals[last]!)} cores in use, ${count(line[last]!)} ${lineLabel}`}
+          ? `${clock(times[hover]!)}: ${cores(totals[hover]!)} cores in use, ${count(line[hover]!)} ${lineLabel}`
+          : `${fresh ? "Now" : `Last recorded at ${clock(times[last]!)}`}: ${cores(totals[last]!)} cores in use, ${count(line[last]!)} ${lineLabel}`}
       </Readout>
       <svg className="chart" viewBox={`0 -8 ${W} ${H + 30}`} width="100%" role="img" aria-label="Cores in use by user over time" onPointerMove={onMove} onPointerLeave={() => setHover(null)}>
         {[0, 0.5, 1].map((f) => (

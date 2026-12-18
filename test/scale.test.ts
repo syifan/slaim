@@ -29,6 +29,10 @@ describe("paged and filtered lists", () => {
     expect(await ids("state=unfinished")).toEqual([6, 5, 4, 3, 2, 1]);
     expect(await ids("active=true")).toEqual(await ids("state=unfinished"));
     expect((await c.api("alice", "GET", "/api/jobs?state=bogus")).status).toBe(400);
+    expect((await c.api("alice", "GET", "/api/jobs?limit=1.5")).status).toBe(400);
+    expect((await c.api("alice", "GET", "/api/jobs/1/tasks?limit=abc")).status).toBe(400);
+    expect((await c.api("alice", "GET", "/api/jobs?limit=0")).body).toHaveLength(6); // as before: 0 is the default
+    expect((await c.api("alice", "GET", "/api/jobs?limit=99999")).status).toBe(200);
   });
 
   it("filters jobs by state with the same rules as a job's own state", async () => {

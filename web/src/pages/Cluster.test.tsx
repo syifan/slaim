@@ -42,3 +42,22 @@ test("the cluster page shows how busy it is, who uses it, and links what needs a
   expect(within(users).getByRole("link", { name: "alice" }).getAttribute("href")).toBe("/jobs?user=alice");
   expect(screen.getByText("No history yet: the cluster's use is recorded every 5 minutes.")).toBeTruthy();
 });
+
+test("core amounts keep their fractions; counts of tasks and machines stay whole", async () => {
+  const fractional: ClusterSummary = {
+    ...summary,
+    cores: { capacity: 7.5, used: 0.25 },
+    users: [{ user: "alice", cores: 0.25, gpus: 0, running: 1, waiting: 0, jobs: 1 }],
+    attention: [],
+  };
+  vi.stubGlobal("fetch", fakeFetch({
+    "GET /api/cluster/summary": { body: fractional },
+    "GET /api/cluster/history?hours=24": { body: [] },
+    "GET /api/machines": { body: [] },
+  }));
+  renderApp(<Cluster />, "/");
+  expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("3% busy, 0.25 of 7.5 cores");
+  expect(screen.getByText("idle 7.25")).toBeTruthy();
+  const users = screen.getByRole("heading", { name: "Users" }).closest("section")!;
+  expect(within(users).getAllByRole("cell").map((c) => c.textContent).slice(1)).toEqual(["0.25", "1", "0", "1"]);
+});

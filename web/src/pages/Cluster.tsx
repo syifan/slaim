@@ -8,7 +8,7 @@ import { QueryError } from "../components/bits.tsx";
 import { StackedArea, type Series } from "../components/charts.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { Kpi, SegmentBar, USER_COLOR_COUNT, UserColors, UserName } from "../components/marks.tsx";
-import { ago, clock, count, duration, memory, plural, resources } from "../format.ts";
+import { ago, clock, cores, count, duration, memory, plural, resources } from "../format.ts";
 
 /** The summary and the machines change with every poll of the workers, every 10 s by default. */
 const REFRESH = 10_000;
@@ -29,7 +29,7 @@ function typical(machines: Machine[]): string {
   const specs = new Map<string, number>();
   for (const m of machines) {
     if (!m.cores) continue;
-    const spec = [m.arch === "arm64" ? "arm64" : "", `${count(m.cores)} cores`, memory(m.memoryMb ?? 0), m.gpus ? plural(m.gpus, "GPU") : ""].filter(Boolean).join(", ");
+    const spec = [m.arch === "arm64" ? "arm64" : "", `${cores(m.cores)} cores`, memory(m.memoryMb ?? 0), m.gpus ? plural(m.gpus, "GPU") : ""].filter(Boolean).join(", ");
     specs.set(spec, (specs.get(spec) ?? 0) + 1);
   }
   const [spec, n] = [...specs].sort((a, b) => b[1] - a[1])[0] ?? ["", 0];
@@ -54,7 +54,7 @@ function Heatmap({ machines }: { machines: Machine[] }) {
               const { state, step } = heatState(m);
               const what =
                 state === "down" ? `${m.status}${m.error ? `: ${m.error}` : ""}`
-                : `${count(m.usedCores)} of ${count(m.capacity.cores)} cores, ${plural(m.runningTasks, "task")}${m.draining ? ", draining" : ""}`;
+                : `${cores(m.usedCores)} of ${cores(m.capacity.cores)} cores, ${plural(m.runningTasks, "task")}${m.draining ? ", draining" : ""}`;
               return (
                 <Tooltip key={m.name} label={`${m.name}: ${what}`} withinPortal openDelay={100}>
                   <Link
@@ -91,7 +91,7 @@ function agentAction(a: Extract<Attention, { kind: "agent" }>): React.ReactNode 
     case "set_job_priority":
       return <>Policy agent set <Link href={`/jobs/${String(d.jobId)}`}>#{String(d.jobId)}</Link> to priority {String(d.priority)}</>;
     case "set_user_quota":
-      return d.maxCores == null ? `Policy agent removed ${String(d.user)}'s quota` : `Policy agent capped ${String(d.user)} at ${count(Number(d.maxCores))} cores`;
+      return d.maxCores == null ? `Policy agent removed ${String(d.user)}'s quota` : `Policy agent capped ${String(d.user)} at ${cores(Number(d.maxCores))} cores`;
     case "create_reservation":
       return `Policy agent reserved ${String(d.machine)} for ${String(d.user)}`;
     case "cancel_reservation":
@@ -113,12 +113,12 @@ function AttentionItem({ item, machines }: { item: Attention; machines: Machine[
     const since = Math.min(...item.machines.map((m) => m.lastSeen ?? Date.now()));
     const states = [...new Set(item.machines.map((m) => m.status))].join(" or ");
     title = `${plural(item.machines.length, "machine")} ${states} since ${clock(since)}`;
-    const cores = down.reduce((n, m) => n + (m.cores ?? 0), 0);
+    const downCores = down.reduce((n, m) => n + (m.cores ?? 0), 0);
     const gpus = down.reduce((n, m) => n + (m.gpus ?? 0), 0);
     detail = (
       <>
         {item.machines.map((m, i) => <span key={m.name}>{i ? ", " : ""}<Link href={withQuery("/machines", { q: m.name })}>{m.name}</Link></span>).slice(0, 6)}
-        {item.machines.length > 6 && ` and ${item.machines.length - 6} more`}. {count(cores)} cores{gpus ? ` and ${count(gpus)} GPUs` : ""} out of service; their tasks run again elsewhere.
+        {item.machines.length > 6 && ` and ${item.machines.length - 6} more`}. {cores(downCores)} cores{gpus ? ` and ${count(gpus)} GPUs` : ""} out of service; their tasks run again elsewhere.
       </>
     );
   } else if (item.kind === "failures") {
@@ -131,7 +131,7 @@ function AttentionItem({ item, machines }: { item: Attention; machines: Machine[
     const most = (of: (m: Machine) => number) => Math.max(0, ...free.map(of));
     const short =
       item.gpus > 0 && most((m) => m.capacity.gpus - m.usedGpus) < item.gpus ? `the most free on any machine is ${plural(most((m) => m.capacity.gpus - m.usedGpus), "GPU")}`
-      : most((m) => m.capacity.cores - m.usedCores) < item.cores ? `the most free on any machine is ${plural(most((m) => m.capacity.cores - m.usedCores), "core")}`
+      : most((m) => m.capacity.cores - m.usedCores) < item.cores ? `the most free on any machine is ${cores(most((m) => m.capacity.cores - m.usedCores))} ${most((m) => m.capacity.cores - m.usedCores) === 1 ? "core" : "cores"}`
       : null;
     detail = `${item.user}: ${plural(item.waiting, "task")} waiting, each needs ${resources(item)}${short ? `; ${short}` : ""}.`;
   } else {
@@ -162,7 +162,7 @@ function Users({ users }: { users: UserUsage[] }) {
       empty="Nobody uses the cluster now."
       columns={[
         { header: "User", title: true, cell: (u) => (u.others ? <UserName user="">{plural(u.others, "other")}</UserName> : <Link href={withQuery("/jobs", { user: u.user })}><UserName user={u.user} /></Link>) },
-        { header: "Cores", align: "right", cell: (u) => count(u.cores) },
+        { header: "Cores", align: "right", cell: (u) => cores(u.cores) },
         { header: "Running", align: "right", cell: (u) => count(u.running) },
         { header: "Waiting", align: "right", cell: (u) => count(u.waiting) },
         { header: "Jobs", align: "right", cell: (u) => count(u.jobs) },
@@ -206,7 +206,7 @@ export function Cluster() {
     <Stack gap={0}>
       <QueryError error={broken?.error ?? null} updatedAt={broken?.dataUpdatedAt} />
       <div className="kpis">
-        <h1 className="page-title">{percent(s.cores.used, s.cores.capacity)}% <small>busy, {count(s.cores.used)} of {count(s.cores.capacity)} cores</small></h1>
+        <h1 className="page-title">{percent(s.cores.used, s.cores.capacity)}% <small>busy, {cores(s.cores.used)} of {cores(s.cores.capacity)} cores</small></h1>
         <Kpi value={`${memory(s.memoryMb.scheduled)} of ${memory(s.memoryMb.capacity)}`}>memory scheduled</Kpi>
         {s.gpus.capacity > 0 && <Kpi value={`${count(s.gpus.used)} of ${count(s.gpus.capacity)}`}>GPUs</Kpi>}
         <Kpi value={count(s.tasks.waiting)}>tasks waiting</Kpi>
@@ -215,9 +215,9 @@ export function Cluster() {
       <SegmentBar className="share" segments={shares} total={Math.max(s.cores.capacity, s.cores.used)} label="Cores in use by user" />
       <div className="keys">
         {shares.filter((x) => x.value > 0).map((x) => (
-          <span key={x.label}><i className="swatch" style={{ background: x.color }} />{x.label} <span className="muted">{count(x.value)}</span></span>
+          <span key={x.label}><i className="swatch" style={{ background: x.color }} />{x.label} <span className="muted">{cores(x.value)}</span></span>
         ))}
-        <span className="muted">idle {count(idle)}</span>
+        <span className="muted">idle {cores(idle)}</span>
       </div>
 
       <div className="columns">
@@ -239,7 +239,7 @@ export function Cluster() {
           </section>
           <section className="section">
             <h2>Machines</h2>
-            <p className="sub">One square per machine, darker is busier. Point at one for details; select it to open it.</p>
+            <p className="sub">One square per machine, shaded from idle to full as in the key below. Point at one for details; select it to open it.</p>
             {machines.data ? <Heatmap machines={machines.data} /> : <QueryError error={machines.error} />}
           </section>
         </div>

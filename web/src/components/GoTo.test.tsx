@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { useState } from "react";
 import { useLocation } from "wouter";
-import { renderApp } from "../test/render.tsx";
+import { fakeFetch, renderApp } from "../test/render.tsx";
 import { GoTo, targetsFor } from "./GoTo.tsx";
 
 test("a number is a job or a task; t12 only a task; other text a machine, then a search", () => {
@@ -61,4 +61,19 @@ test("in the drawer, the box stays until a task's lookup has led to its job; a f
   await act(async () => answer(new Response(JSON.stringify({ id: 12, jobId: 3 }))));
   await waitFor(() => expect(screen.getByRole("status").textContent).toBe("/jobs/3"));
   expect(screen.getByText("closed")).toBeTruthy();
+});
+
+test("a machine whose name starts with a digit is found, also before the machines were read", async () => {
+  Element.prototype.scrollIntoView ??= () => {};
+  const fetch = vi.fn(fakeFetch({ "GET /api/machines": { body: [{ name: "2gpu-01" }, { name: "epyc-001" }] } }));
+  vi.stubGlobal("fetch", fetch);
+  renderApp(<GoTo />, "/");
+  await userEvent.type(screen.getByPlaceholderText("Go to job, task or machine…"), "2gpu");
+  expect(await screen.findByText("Machine 2gpu-01")).toBeTruthy();
+  // A number asks for no machines.
+  fetch.mockClear();
+  await userEvent.clear(screen.getByPlaceholderText("Go to job, task or machine…"));
+  await userEvent.type(screen.getByPlaceholderText("Go to job, task or machine…"), "#25");
+  expect(await screen.findByText("Job #25")).toBeTruthy();
+  expect(fetch.mock.calls.filter((call) => String(call[0]) === "/api/machines")).toHaveLength(0);
 });

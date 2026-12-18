@@ -36,11 +36,17 @@ const TASK_FILTERS: { value: TaskFilter; label: string; of: TaskState[] }[] = [
  * Address parameters of the task list: `tasks` (the filter), `machine`, `q`,
  * `failure` (one failure group, by its key), `page`; and the search being typed.
  */
-function useTaskParams(counts: Job["taskCounts"]) {
+function useTaskParams(job: Job | undefined) {
   const [params, setParams] = useSearchParams();
   const asked = params.get("tasks");
-  // With failures, the failed tasks are what one wants to see first.
-  const filter: TaskFilter = TASK_FILTERS.some((f) => f.value === asked) ? (asked as TaskFilter) : counts.failed ? "failed" : "all";
+  // Without a filter in the address: the failed tasks if the job had failures
+  // when its page opened, as those are what one wants to see first; else all.
+  // Decided once per job, so that a failure arriving later does not switch
+  // the list under the reader.
+  const [opened, setOpened] = useState<{ jobId: number; filter: TaskFilter } | null>(null);
+  if (job && opened?.jobId !== job.id) setOpened({ jobId: job.id, filter: job.taskCounts.failed ? "failed" : "all" });
+  const fallback = opened && opened.jobId === job?.id ? opened.filter : "all";
+  const filter: TaskFilter = TASK_FILTERS.some((f) => f.value === asked) ? (asked as TaskFilter) : fallback;
   const q = params.get("q") ?? "";
   const apply = (changes: Record<string, string | null>) =>
     setParams((old) => {
@@ -243,7 +249,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
   const path = `/api/jobs/${id}`;
   const job = useApiQuery<Job>(path);
   const progress = useApiQuery<JobProgress>(`${path}/summary`, { enabled: !!job.data, poll: 10_000 });
-  const p = useTaskParams(job.data?.taskCounts ?? {});
+  const p = useTaskParams(job.data);
 
   const start = useAction({ run: () => api<Job>("POST", `${path}/start`), success: "Job started", invalidates: ["/api/jobs"] });
   const cancel = useAction({ run: () => api<Job>("POST", `${path}/cancel`), success: "Job cancelled", invalidates: ["/api/jobs", "/api/tasks"] });
