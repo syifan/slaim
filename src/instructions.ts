@@ -145,7 +145,8 @@ have only standard tools: sh, curl, tar and the like.
   cancelled. Failed tasks are not retried; submit them again if you want.
   A finished task has \`stderrTail\` (the last 500 bytes of its stderr) and
   \`errorLine\` (the last line of that). More filters: \`exitCode=<n>\`,
-  \`error=<errorLine>\` (one failure group), \`q=<text in the command>\`.
+  \`error=<errorLine>\` (one failure group), \`machine=<name>\` (tasks placed
+  on that machine), \`q=<text in the command>\`.
 - \`GET /api/jobs?user=<login>&state=unfinished\`: jobs, newest first.
   \`state\` is a job state, or \`unfinished\`, \`finished\` or
   \`failures\` (has failed tasks). Also \`label=<label>\`, \`q=<id, or

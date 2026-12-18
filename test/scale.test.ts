@@ -54,6 +54,35 @@ describe("paged and filtered lists", () => {
     expect((await c.api("alice", "GET", "/api/jobs/counts?user=bob")).body).toEqual({ unfinished: 0, running: 0, pending: 0, held: 0, failures: 0, finished: 0 });
   });
 
+  it("filters tasks by their exact machine, apart from text in their commands", async () => {
+    const c = testCluster();
+    const store = c.slaim.store;
+    const id = store.createJob({ ...newJob(), tasks: [
+      { command: "./sim --host m1", env: {}, fingerprint: "./sim --host _" }, // names m1, runs on m2
+      { command: "./sim", env: {}, fingerprint: "./sim" },
+    ] });
+    const [a, b] = store.listTasks({ jobId: id, limit: 2 });
+    store.placeTask(a!.id, "m2");
+    store.placeTask(b!.id, "m1");
+    const ids = async (query: string) => (await c.api("alice", "GET", `/api/jobs/${id}/tasks?${query}`)).body.map((t: any) => t.id);
+    expect(await ids("machine=m1")).toEqual([b!.id]);
+    expect(await ids("q=m1")).toEqual([a!.id, b!.id]); // free text: the command, or the machine
+    expect((await c.api("alice", "GET", `/api/tasks?machine=m2`)).body.map((t: any) => t.id)).toEqual([a!.id]);
+  });
+
+  it("keeps failures apart that differ only late in a long last line", () => {
+    const store = testCluster().slaim.store;
+    const id = store.createJob({ ...newJob(), tasks: [0, 1, 2].map((i) => ({ command: `x ${i}`, env: {}, fingerprint: "x _" })) });
+    const shared = "E".repeat(320);
+    store.listTasks({ jobId: id, limit: 3 }).forEach((t, i) => {
+      store.placeTask(t.id, "m1");
+      store.finishTask(t.id, 1, `${shared} ${i === 2 ? "b" : "a"}\n`);
+    });
+    const groups = store.jobProgress(id)!.failureGroups;
+    expect(groups.map((g) => [g.errorLine, g.tasks])).toEqual([[`${shared} a`, 2], [`${shared} b`, 1]]);
+    expect(store.countTasks({ jobId: id, errorLine: `${shared} b` })).toBe(1);
+  });
+
   it("pages all tasks in submission order across jobs without repeats", () => {
     const store = testCluster().slaim.store;
     const tasks = (n: number) => Array.from({ length: n }, (_, i) => ({ command: `x ${i}`, env: {}, fingerprint: "x _" }));
@@ -77,6 +106,10 @@ describe("paged and filtered lists", () => {
     expect(sameJob.size).toBe(200);
     expect(sameJob.get(`${id}|./c7/run`)).toBe(1007);
     expect(anyJob.get("./c199/run")).toBe(1199);
+    // Asked for some groups, the same peaks for those.
+    const some = store.memoryHistory({ groups: [{ jobId: id, fingerprint: "./c7/run" }, { jobId: id, fingerprint: "./c9/run" }] });
+    expect([...some.sameJob]).toEqual([[`${id}|./c7/run`, 1007], [`${id}|./c9/run`, 1009]]);
+    expect(some.anyJob.get("./c9/run")).toBe(1009);
     // What running tasks book needs only their groups: none runs here.
     expect(store.memoryHistory({ runningOnly: true }).sameJob.size).toBe(0);
   });
@@ -126,7 +159,7 @@ describe("paged and filtered lists", () => {
     expect(lastLine("x\r\nTraceback\r\n")).toBe("Traceback");
     expect(lastLine("")).toBeNull();
     expect(lastLine(null)).toBeNull();
-    expect(lastLine("y".repeat(1000))).toHaveLength(300);
+    expect(lastLine("y".repeat(1000))).toHaveLength(1000); // whole: the tail itself is 500 bytes
   });
 });
 

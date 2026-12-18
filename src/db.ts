@@ -368,6 +368,8 @@ export interface TaskFilter {
   state?: TaskState | "waiting";
   exitCode?: number;
   errorLine?: string;
+  /** Tasks placed on this machine, now or last. */
+  machine?: string;
   q?: string;
 }
 
@@ -443,10 +445,11 @@ export interface WaitingJob {
   since: number;
 }
 
-/** The last non-empty line of a text, shortened; what groups failures. */
+/** The last non-empty line of a text; what groups failures. */
 export function lastLine(text: string | null): string | null {
   const lines = (text ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  return lines.length ? lines.at(-1)!.slice(0, 300) : null;
+  // Whole, so that failures differing late in a long line stay apart; pages shorten it for display.
+  return lines.length ? lines.at(-1)! : null;
 }
 
 type Row = Record<string, unknown>;
@@ -844,6 +847,10 @@ export class Store {
       where.push("coalesce(errorLine, '') = ?");
       args.push(filter.errorLine);
     }
+    if (filter.machine !== undefined) {
+      where.push("machine = ?");
+      args.push(filter.machine);
+    }
     const q = filter.q?.trim();
     if (q) {
       where.push("(command LIKE ? ESCAPE '\\' OR machine = ?)");
@@ -1135,9 +1142,18 @@ export class Store {
    * running: per (job, fingerprint), and per fingerprint over its most recent
    * `recent` finished tasks in any job.
    */
-  memoryHistory({ runningOnly = false, recent = 20 } = {}): { sameJob: Map<string, number>; anyJob: Map<string, number> } {
-    // Only what running tasks book needs the running groups; placing waiting tasks needs all live ones.
-    const live = runningOnly ? "('running')" : LIVE;
+  memoryHistory({ runningOnly = false, groups, recent = 20 }: {
+    /** Only the groups of running tasks: what running tasks book. */
+    runningOnly?: boolean;
+    /** Only these groups, e.g. those a page lists. */
+    groups?: { jobId: number; fingerprint: string }[];
+    recent?: number;
+  } = {}): { sameJob: Map<string, number>; anyJob: Map<string, number> } {
+    // By default the groups of every live task: placing waiting tasks needs them all.
+    const pairs = groups
+      ? "SELECT DISTINCT value ->> '$.jobId' AS jobId, value ->> '$.fingerprint' AS fingerprint FROM json_each(?1)"
+      : `SELECT DISTINCT jobId, fingerprint FROM tasks WHERE state IN ${runningOnly ? "('running')" : LIVE}`;
+    const given = groups ? [JSON.stringify(groups)] : [];
     // Each query starts from the few command groups that still have work and
     // looks up their finished tasks through an index, rather than reading
     // every finished task: there may be hundreds of thousands.
@@ -1149,7 +1165,8 @@ export class Store {
     for (const r of this.all<{ jobId: number; fingerprint: string; peak: number | null }>(
       `SELECT l.jobId, l.fingerprint,
          (SELECT max(peakMemoryMb) FROM tasks WHERE jobId = l.jobId AND fingerprint = l.fingerprint AND ${done}) AS peak
-       FROM (SELECT DISTINCT jobId, fingerprint FROM tasks WHERE state IN ${live}) l`,
+       FROM (${pairs}) l`,
+      ...given,
     )) {
       if (r.peak !== null) sameJob.set(`${r.jobId}|${r.fingerprint}`, r.peak);
     }
@@ -1157,10 +1174,10 @@ export class Store {
     for (const r of this.all<{ fingerprint: string; peak: number | null }>(
       `SELECT l.fingerprint,
          (SELECT max(peakMemoryMb) FROM (
-            SELECT peakMemoryMb FROM tasks WHERE fingerprint = l.fingerprint AND ${done} ORDER BY finishedAt DESC LIMIT ?
+            SELECT peakMemoryMb FROM tasks WHERE fingerprint = l.fingerprint AND ${done} ORDER BY finishedAt DESC LIMIT ?2
          )) AS peak
-       FROM (SELECT DISTINCT fingerprint FROM tasks WHERE state IN ${live}) l`,
-      recent,
+       FROM (SELECT DISTINCT fingerprint FROM (${pairs})) l`,
+      groups ? JSON.stringify(groups) : null, recent,
     )) {
       if (r.peak !== null) anyJob.set(r.fingerprint, r.peak);
     }

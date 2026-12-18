@@ -6,7 +6,7 @@ import { POLL, useApiQuery, usePagedQuery } from "../api/hooks.ts";
 import type { ClusterSummary, Job, JobCounts, Machine, User } from "../api/types.ts";
 import { Page, StateChip } from "../components/bits.tsx";
 import { DataTable } from "../components/DataTable.tsx";
-import { SearchBox } from "../components/SearchBox.tsx";
+import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
 import { ago, count, resources } from "../format.ts";
 
@@ -72,6 +72,7 @@ export function Jobs({ me }: { me: User }) {
       return next;
     }, { replace: true });
 
+  const search = useSearchDraft(q, (text) => set({ q: text }));
   const where = { user, label, q };
   const jobs = usePagedQuery<Job>(
     withQuery("/api/jobs", {
@@ -82,7 +83,7 @@ export function Jobs({ me }: { me: User }) {
       offset: (page - 1) * PAGE_SIZE || undefined,
     }),
   );
-  useLastPageAtMost(page, PAGE_SIZE, jobs.data?.total, (p) => set({ page: p > 1 ? String(p) : "" }));
+  useLastPageAtMost(page, PAGE_SIZE, jobs, (p) => set({ page: p > 1 ? String(p) : "" }));
   const counts = useApiQuery<JobCounts>(withQuery("/api/jobs/counts", { ...where, days: DAYS }));
   const summary = useApiQuery<ClusterSummary>("/api/cluster/summary", { poll: POLL.slow });
   const machines = useApiQuery<Machine[]>("/api/machines", { poll: POLL.slow });
@@ -106,8 +107,7 @@ export function Jobs({ me }: { me: User }) {
             placeholder="Name, intent or #id"
             leftSection={<IconSearch size={14} />}
             w={180}
-            value={q}
-            onSearch={(text) => set({ q: text })}
+            draft={search}
           />
           <Autocomplete
             aria-label="User"
@@ -150,7 +150,7 @@ export function Jobs({ me }: { me: User }) {
             { header: "Priority", align: "right", cell: (j) => j.priority },
             { header: "Submitted ↓", nowrap: true, cell: (j) => <span className="muted">{ago(j.createdAt)}</span> },
           ]}
-          footer={jobs.data && <Pager page={page} pageSize={PAGE_SIZE} total={jobs.data.total} onChange={(p) => set({ page: p > 1 ? String(p) : "" })} />}
+          footer={jobs.data && <Pager page={page} pageSize={PAGE_SIZE} total={jobs.data.total} loading={jobs.isPlaceholderData} onChange={(p) => set({ page: p > 1 ? String(p) : "" })} />}
         />
       </div>
     </Page>

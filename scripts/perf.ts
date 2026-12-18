@@ -59,6 +59,7 @@ const big = seeded.bigJobId;
 const pages: Record<string, string[]> = {
   "Shell": ["/api/me", "/api/info"],
   "Cluster": ["/api/cluster/summary", "/api/cluster/history?hours=24", "/api/machines"],
+  "Machines": ["/api/reservations", "/api/memory"],
   "Jobs": [
     "/api/jobs?state=unfinished&limit=25",
     "/api/jobs/counts",
@@ -81,7 +82,7 @@ const pages: Record<string, string[]> = {
     `/api/jobs/${big}/tasks?limit=25&offset=90000`,
     `/api/jobs/${big}/tasks?state=failed&exitCode=139&sort=recent&limit=25&error=Segmentation%20fault%20(core%20dumped)`,
     `/api/jobs/${big}/tasks?q=fft&limit=25`,
-    `/api/jobs/${big}/tasks?q=epyc-031&state=running&limit=25`,
+    `/api/jobs/${big}/tasks?machine=epyc-031&limit=25`,
   ],
   "Task": ["/api/tasks/5000", "/api/tasks?state=failed&limit=25"],
 };

@@ -118,9 +118,16 @@ test("a machine's link drops the failure group, and a failure group's or the los
   const box = (await screen.findByRole("textbox", { name: "Filter tasks" })) as HTMLInputElement;
   await waitFor(() => expect(asked()).toContain("/api/jobs/1/tasks?state=failed&exitCode=139&sort=recent&limit=25&error=Segmentation%20fault"));
 
+  // The machine is an exact filter, shown and clearable; the search box stays for free text.
   await userEvent.click(await screen.findByRole("button", { name: "epyc-7" }));
-  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?q=epyc-7&limit=25"));
-  expect(box.value).toBe("epyc-7");
+  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?machine=epyc-7&limit=25"));
+  expect(screen.getByText("epyc-7", { selector: "b" })).toBeTruthy();
+  expect(box.value).toBe("");
+
+  await userEvent.type(box, "fft");
+  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?machine=epyc-7&q=fft&limit=25"));
+  await userEvent.click(screen.getByRole("button", { name: "Show tasks on any machine" }));
+  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?q=fft&limit=25"));
 
   const list = screen.getByText("Segmentation fault").closest(".rule-list") as HTMLElement;
   forgetLists();
@@ -167,4 +174,17 @@ test("the remaining failure groups are counted, with a link to all failed tasks"
   expect(await screen.findByText("9 more failed tasks in 4 other groups")).toBeTruthy();
   await userEvent.click(screen.getByRole("button", { name: "Show all failed" }));
   await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=failed&sort=recent&limit=25"));
+});
+
+test("a drill-down drops a search still being typed, also when the address had no search yet", async () => {
+  const { asked } = serve(failing, () => ({ body: [] }), groups);
+  renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
+  const box = (await screen.findByRole("textbox", { name: "Filter tasks" })) as HTMLInputElement;
+  const list = (await screen.findByText("Segmentation fault")).closest(".rule-list") as HTMLElement;
+  await userEvent.type(box, "abc");
+  await userEvent.click(within(list).getAllByRole("button", { name: "Show" })[0]!); // before the search is sent
+  expect(box.value).toBe("");
+  await new Promise((r) => setTimeout(r, 400));
+  expect(asked().some((url) => url.includes("q=abc"))).toBe(false);
+  expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=failed&exitCode=139&sort=recent&limit=25&error=Segmentation%20fault");
 });

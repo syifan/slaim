@@ -384,7 +384,9 @@ export function seed(store: Store, now = Date.now()): Seeded {
       store.setJobPriority(bigJobId, -5);
       store.setUserQuota("syifan", BIG_QUOTA);
       agent(now - 15 * HOUR, [["set_user_quota", { user: "syifan", maxCores: BIG_QUOTA, before: null }, "The 100,000-task sweep would take the whole cluster for two days; its intent allows others to go first"]], "Capped syifan at 16,384 cores.");
-      agent(now - 9 * HOUR, [["create_reservation", { reservationId: 1, machine: "gpu-05", user: "kzhou", startsAt: now - 9 * HOUR, endsAt: now + 39 * HOUR }, "kzhou needs gpu-05 alone for timing measurements until Friday"]], "Reserved gpu-05 for kzhou.");
+      const reserved = { machine: "gpu-05", user: "kzhou", startsAt: now - 9 * HOUR, endsAt: now + 39 * HOUR, reason: "kzhou needs gpu-05 alone for timing measurements until Friday" };
+      const reservationId = at(reserved.startsAt, () => store.addReservation(reserved));
+      agent(reserved.startsAt, [["create_reservation", { reservationId, machine: reserved.machine, user: reserved.user, startsAt: reserved.startsAt, endsAt: reserved.endsAt }, reserved.reason]], "Reserved gpu-05 for kzhou.");
       agent(now - 2 * HOUR - 5 * MINUTE, [["set_job_priority", { jobId: jleeJob, priority: 20, before: 0 }, "jlee's job has waited over an hour and its intent mentions tomorrow's deadline"]], "Raised one job's priority.");
       agent(now - 25 * MINUTE, [["set_job_priority", { jobId: bigJobId, priority: -5, before: 0 }, "Its intent says other people's short jobs may go first; three users have been waiting for over an hour"]], "Lowered the big sweep slightly.");
 

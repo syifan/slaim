@@ -1,8 +1,8 @@
 import { Autocomplete } from "@mantine/core";
 import { IconSearch } from "@tabler/icons-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation } from "wouter";
-import { api, withQuery } from "../api/client.ts";
+import { api, getToken, withQuery } from "../api/client.ts";
 import { notifyError, POLL, useApiQuery } from "../api/hooks.ts";
 import type { Machine, Task } from "../api/types.ts";
 
@@ -34,12 +34,23 @@ export function targetsFor(text: string, machines: string[]): Target[] {
 /** The "Go to" box in the header: a job, a task or a machine by its number or name. */
 export function GoTo({ onDone }: { onDone?: () => void }) {
   const [text, setText] = useState("");
-  const [, navigate] = useLocation();
+  const [location, navigate] = useLocation();
+  // Each choice, change of page, or end of the box (as at logging out) makes
+  // the task lookups still on their way stale: their answer is then dropped.
+  const choice = useRef(0);
+  const picked = useRef(false);
+  useEffect(() => {
+    choice.current++;
+  }, [location]);
+  useEffect(() => () => void choice.current++, []);
   // Machine names are read once the box is used.
   const machines = useApiQuery<Machine[]>("/api/machines", { poll: POLL.never, enabled: text.trim() !== "" && !/^#?\d/.test(text.trim()) });
   const targets = targetsFor(text, machines.data?.map((m) => m.name) ?? []);
 
   const go = async (target: Target) => {
+    const mine = ++choice.current;
+    const token = getToken();
+    const current = () => mine === choice.current && getToken() === token;
     setText("");
     onDone?.();
     if (target.kind === "job") navigate(`/jobs/${target.id}`);
@@ -49,9 +60,9 @@ export function GoTo({ onDone }: { onDone?: () => void }) {
       // A task is shown on its job's page.
       try {
         const task = await api<Task>("GET", `/api/tasks/${target.id}`);
-        navigate(`/jobs/${task.jobId}?task=${task.id}`);
+        if (current()) navigate(`/jobs/${task.jobId}?task=${task.id}`);
       } catch (error) {
-        notifyError(error);
+        if (current()) notifyError(error);
       }
     }
   };
@@ -64,11 +75,14 @@ export function GoTo({ onDone }: { onDone?: () => void }) {
       w={{ base: "100%", sm: 260 }}
       size="sm"
       value={text}
-      onChange={setText}
+      // After a pick the box would show the option's label: it is emptied instead.
+      onChange={(value) => setText(picked.current ? ((picked.current = false), "") : value)}
       data={targets.map(label)}
       filter={({ options }) => options}
       selectFirstOptionOnChange
       onOptionSubmit={(value) => {
+        picked.current = true;
+        setTimeout(() => (picked.current = false)); // in case no change follows
         const target = targets.find((t) => label(t) === value);
         if (target) void go(target);
       }}

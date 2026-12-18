@@ -12,6 +12,9 @@ import { ago, clock, count, duration, memory, plural, resources } from "../forma
 
 /** The summary and the machines change with every poll of the workers, every 10 s by default. */
 const REFRESH = 10_000;
+const DAY = 24 * 3_600_000;
+/** How often the head records the cluster's use (USAGE_SAMPLE_MS on the server). */
+const SAMPLE_MS = 5 * 60_000;
 const percent = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
 
 /** How busy a machine is, as a step of the heat ramp; null for one that takes no tasks. */
@@ -187,6 +190,7 @@ export function Cluster() {
   const shares = [...top.map((u) => ({ value: u.cores, color: colorOf(u.user), label: u.user })), { value: othersCores, color: "var(--s-user-rest)", label: `${others.length} others` }];
 
   const samples = history.data ?? [];
+  const now = Date.now();
   const isTop = new Set(top.map((u) => u.user));
   const series: Series[] = [
     ...top.map((u) => ({ key: u.user, label: u.user, color: colorOf(u.user), values: samples.map((x) => x.cores[u.user] ?? 0) })),
@@ -227,6 +231,9 @@ export function Cluster() {
               line={samples.map((x) => x.waiting)}
               lineLabel="tasks waiting"
               capacity={s.cores.capacity}
+              from={now - DAY}
+              to={now}
+              sampleMs={SAMPLE_MS}
               empty="No history yet: the cluster's use is recorded every 5 minutes."
             />
           </section>

@@ -78,7 +78,9 @@ export function FilterChips<V extends string>({ options, value, onChange, label 
  * Moves to the last page when the list has shrunk below the page shown,
  * e.g. when tasks finish while their filter is open.
  */
-export function useLastPageAtMost(page: number, pageSize: number, total: number | undefined, setPage: (page: number) => void) {
+export function useLastPageAtMost(page: number, pageSize: number, list: { data?: { total: number }; isPlaceholderData: boolean }, setPage: (page: number) => void) {
+  // Only a total of this very page's request: while it loads, the one shown is the previous request's.
+  const total = list.isPlaceholderData ? undefined : list.data?.total;
   const last = total === undefined ? page : Math.max(1, Math.ceil(total / pageSize));
   useEffect(() => {
     if (page > last) setPage(last);
@@ -86,7 +88,7 @@ export function useLastPageAtMost(page: number, pageSize: number, total: number 
 }
 
 /** "1–25 of 340", with Previous and Next. Pages count from 1. */
-export function Pager({ page, pageSize, total, onChange }: { page: number; pageSize: number; total: number; onChange: (page: number) => void }) {
+export function Pager({ page, pageSize, total, onChange, loading = false }: { page: number; pageSize: number; total: number; onChange: (page: number) => void; loading?: boolean }) {
   if (total === 0) return null;
   const first = (page - 1) * pageSize + 1;
   const last = Math.min(page * pageSize, total);
@@ -96,8 +98,8 @@ export function Pager({ page, pageSize, total, onChange }: { page: number; pageS
       <span>{count(first)}–{count(last)} of {count(total)}</span>
       {pages > 1 && (
         <Group gap={6}>
-          <Button variant="default" size="compact-sm" disabled={page <= 1} onClick={() => onChange(page - 1)}>Previous</Button>
-          <Button variant="default" size="compact-sm" disabled={page >= pages} onClick={() => onChange(page + 1)}>Next</Button>
+          <Button variant="default" size="compact-sm" disabled={loading || page <= 1} onClick={() => onChange(page - 1)}>Previous</Button>
+          <Button variant="default" size="compact-sm" disabled={loading || page >= pages} onClick={() => onChange(page + 1)}>Next</Button>
         </Group>
       )}
     </div>

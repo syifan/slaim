@@ -136,9 +136,13 @@ const jobQuery = z.object({
   offset: z.coerce.number().int().min(0).default(0),
 });
 
-/** The filters of task lists. `error` is the last line of stderr that groups failures; empty for none. */
+/**
+ * The filters of task lists. `error` is the last line of stderr that groups
+ * failures; empty for none. `machine` is exact; `q` is free text.
+ */
 const taskQuery = z.object({
   state: z.enum([...TASK_STATES, "waiting"]).optional(),
+  machine: z.string().min(1).optional(),
   q: z.string().optional(),
   exitCode: z.coerce.number().int().optional(),
   error: z.string().optional(),
@@ -402,10 +406,13 @@ export function createApi(ctx: ApiContext): Hono<Env> {
    * considers.
    */
   app.get("/api/memory", (c) => {
-    const input = usageInput(store, Date.now());
+    // The scheduler's peaks for the listed groups, also those that only wait:
+    // their learned peak counts though nothing of theirs runs now.
+    const groups = store.memoryGroups(limit(c, 200));
+    const input = usageInput(store, Date.now(), store.memoryHistory({ groups: groups.filter((g) => g.liveTasks > 0) }));
     const observed = observedPeaks(input);
     return c.json(
-      store.memoryGroups(limit(c, 200)).map((g) => {
+      groups.map((g) => {
         const ratio = g.observedPeakMb / g.declaredMb;
         return {
           ...g,

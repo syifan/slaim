@@ -32,11 +32,23 @@ export interface Series {
   values: number[];
 }
 
+/** The runs of samples without a gap: a gap is more than two intervals between samples. */
+function runsOf(times: number[], sampleMs: number): number[][] {
+  const runs: number[][] = [];
+  times.forEach((t, i) => {
+    if (i === 0 || t - times[i - 1]! > 2 * sampleMs) runs.push([]);
+    runs.at(-1)!.push(i);
+  });
+  return runs;
+}
+
 /**
  * Areas stacked from the bottom, one per series, against the left axis; and
- * a dashed line against the right axis, e.g. tasks waiting.
+ * a dashed line against the right axis, e.g. tasks waiting. Samples sit at
+ * their time within the window from `from` to `to`; where none were taken
+ * (the head was down), the chart is left empty.
  */
-export function StackedArea({ times, series, line, lineLabel, capacity, empty }: {
+export function StackedArea({ times, series, line, lineLabel, capacity, empty, from, to, sampleMs }: {
   times: number[];
   series: Series[];
   line: number[];
@@ -44,6 +56,11 @@ export function StackedArea({ times, series, line, lineLabel, capacity, empty }:
   /** The top of the left axis at least, e.g. the cluster's cores. */
   capacity: number;
   empty: string;
+  /** The window shown; `to` is now. */
+  from: number;
+  to: number;
+  /** How often samples are taken. */
+  sampleMs: number;
 }) {
   const [hover, setHover] = useState<number | null>(null);
   const H = 180;
@@ -52,36 +69,47 @@ export function StackedArea({ times, series, line, lineLabel, capacity, empty }:
   const totals = times.map((_, i) => series.reduce((sum, s) => sum + (s.values[i] ?? 0), 0));
   const top = niceMax(Math.max(capacity, ...totals));
   const lineTop = niceMax(Math.max(...line, 1));
-  const x = (i: number) => LEFT + (i * (W - LEFT - RIGHT)) / (n - 1);
+  const inner = W - LEFT - RIGHT;
+  const x = (t: number) => LEFT + (Math.min(Math.max(t, from), to) - from) / (to - from) * inner;
   const y = (v: number) => H - (v / top) * H;
   const yLine = (v: number) => H - (v / lineTop) * H;
+  const runs = runsOf(times, sampleMs);
+  const at = (i: number) => x(times[i]!).toFixed(1);
 
+  // Each series' area is one path of a shape per run of samples.
   let base = new Array<number>(n).fill(0);
   const areas = series.map((s) => {
     const upper = base.map((b, i) => b + (s.values[i] ?? 0));
-    const d =
-      upper.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join("") +
-      base.map((_, k) => `L${x(n - 1 - k).toFixed(1)},${y(base[n - 1 - k]!).toFixed(1)}`).join("") +
-      "Z";
+    const d = runs
+      .map((run) =>
+        run.map((i, k) => `${k ? "L" : "M"}${at(i)},${y(upper[i]!).toFixed(1)}`).join("") +
+        [...run].reverse().map((i) => `L${at(i)},${y(base[i]!).toFixed(1)}`).join("") +
+        "Z",
+      )
+      .join("");
     base = upper;
     return <path key={s.key} d={d} fill={s.color} />;
   });
-  const lineD = line.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${yLine(v).toFixed(1)}`).join("");
-  const span = times[n - 1]! - times[0]!;
+  const lineD = runs.map((run) => run.map((i, k) => `${k ? "L" : "M"}${at(i)},${yLine(line[i]!).toFixed(1)}`).join("")).join("");
   const ticks = [0, 0.25, 0.5, 0.75, 1];
 
+  // The pointer reads the sample nearest in time, if one is near.
   const onMove = (e: React.PointerEvent<SVGSVGElement>) => {
     const box = e.currentTarget.getBoundingClientRect();
-    const at = ((e.clientX - box.left) / box.width) * W;
-    setHover(Math.min(n - 1, Math.max(0, Math.round(((at - LEFT) / (W - LEFT - RIGHT)) * (n - 1)))));
+    const t = from + (((e.clientX - box.left) / box.width) * W - LEFT) / inner * (to - from);
+    let nearest = 0;
+    times.forEach((ti, i) => Math.abs(ti - t) < Math.abs(times[nearest]! - t) && (nearest = i));
+    setHover(Math.abs(times[nearest]! - t) <= sampleMs ? nearest : null);
   };
+  const last = n - 1;
+  const fresh = to - times[last]! <= 2 * sampleMs;
 
   return (
     <div>
       <Readout>
         {hover !== null
           ? `${clock(times[hover]!)}: ${count(totals[hover]!)} cores in use, ${count(line[hover]!)} ${lineLabel}`
-          : `Now: ${count(totals[n - 1]!)} cores in use, ${count(line[n - 1]!)} ${lineLabel}`}
+          : `${fresh ? "Now" : `Last recorded at ${clock(times[last]!)}`}: ${count(totals[last]!)} cores in use, ${count(line[last]!)} ${lineLabel}`}
       </Readout>
       <svg className="chart" viewBox={`0 -8 ${W} ${H + 30}`} width="100%" role="img" aria-label="Cores in use by user over time" onPointerMove={onMove} onPointerLeave={() => setHover(null)}>
         {[0, 0.5, 1].map((f) => (
@@ -92,11 +120,11 @@ export function StackedArea({ times, series, line, lineLabel, capacity, empty }:
           </g>
         ))}
         {areas}
-        <path d={lineD} fill="none" stroke="var(--s-text)" strokeWidth={1.5} strokeDasharray="4 3" />
-        {hover !== null && <line x1={x(hover)} x2={x(hover)} y1={0} y2={H} stroke="var(--s-text)" strokeWidth={1} />}
+        <path d={lineD} fill="none" stroke="var(--s-text)" strokeWidth={1.5} strokeDasharray="4 3" data-testid="line" />
+        {hover !== null && <line x1={x(times[hover]!)} x2={x(times[hover]!)} y1={0} y2={H} stroke="var(--s-text)" strokeWidth={1} />}
         {ticks.map((f) => (
-          <text key={f} x={LEFT + f * (W - LEFT - RIGHT)} y={H + 20} textAnchor={f === 0 ? "start" : f === 1 ? "end" : "middle"}>
-            {f === 1 ? "now" : `${duration(span * (1 - f))} ago`}
+          <text key={f} x={LEFT + f * inner} y={H + 20} textAnchor={f === 0 ? "start" : f === 1 ? "end" : "middle"}>
+            {f === 1 ? "now" : `${duration((to - from) * (1 - f))} ago`}
           </text>
         ))}
       </svg>

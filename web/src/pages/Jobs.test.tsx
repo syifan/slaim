@@ -120,3 +120,18 @@ test("the search box follows the address when a link elsewhere changes it, and d
   await waitFor(() => expect(asked(fetch)).toContain("/api/jobs?q=sweep&state=unfinished&limit=25"));
   expect(box.value).toBe("sweep "); // the space being typed stays
 });
+
+test("going back to a later page of a longer list keeps that page, though the list before was short", async () => {
+  const page = Array.from({ length: 25 }, (_, i) => job(100 - i, "me", "running", `job ${100 - i}`));
+  const fetch = serve({
+    "GET /api/jobs?state=running&limit=25": { body: [mine], total: 1 },
+    "GET /api/jobs?state=unfinished&limit=25&offset=25": { body: [job(75, "me", "running", "job 75")], total: 30 },
+    "GET /api/jobs?state=unfinished&limit=25": { body: page, total: 30 },
+  });
+  const { navigate } = renderApp(<Jobs me={me} />, "/jobs?state=running");
+  await screen.findByText("1–1 of 1");
+  act(() => navigate("/jobs?page=2")); // e.g. the browser's Back
+  expect(await screen.findByRole("link", { name: "job 75" })).toBeTruthy();
+  expect(screen.getByText("26–30 of 30")).toBeTruthy();
+  expect(asked(fetch)).not.toContain("/api/jobs?state=unfinished&limit=25");
+});
