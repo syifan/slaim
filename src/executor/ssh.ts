@@ -53,9 +53,9 @@ export class SshExecutor implements Executor {
       "ssh",
       "-o", "BatchMode=yes",
       "-o", "ConnectTimeout=10",
-      // A connection that died silently is given up after 15 s, long before a slow command is.
+      // A connection that died silently is given up after 15 s (three
+      // unanswered messages by default), long before a slow command is.
       "-o", "ServerAliveInterval=5",
-      "-o", "ServerAliveCountMax=3",
       "-o", "StrictHostKeyChecking=accept-new",
       "-o", "ControlMaster=auto",
       "-o", `ControlPath=${this.controlDir}/%C`,

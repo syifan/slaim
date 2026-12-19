@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { FakeExecutor } from "../src/executor/fake.ts";
-import { dir, job, tempDir, testCluster } from "./helpers.ts";
+import { dir, job, tempDir, testCluster, type TestCluster } from "./helpers.ts";
 
 const states = async (c: ReturnType<typeof testCluster>, jobId: number) =>
   (await c.api("alice", "GET", `/api/jobs/${jobId}/tasks`)).body.map((t: any) => t.state);
@@ -491,6 +491,64 @@ describe("races", () => {
     await vi.waitFor(() => expect(c.slaim.store.getMachine("hangs")!.status).toBe("unreachable"), 5000);
     expect(task(3 - onWorks)).toMatchObject({ state: "lost", attempt: 1 });
     await c.slaim.stop();
+  });
+
+  /** Holds the polls of each worker until it is released. */
+  const holdPolls = (c: TestCluster, ...hosts: string[]) => {
+    const real = c.executor.poll.bind(c.executor);
+    const open = new Map<string, () => void>();
+    const gates = new Map(hosts.map((h) => [h, new Promise<void>((resolve) => open.set(h, resolve))]));
+    c.executor.poll = async (target, ...rest) => {
+      await gates.get(target.host);
+      return real(target, ...rest);
+    };
+    return (host: string) => open.get(host)!();
+  };
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("does not schedule before a worker has answered, and then does not wait for the others", async () => {
+    const c = testCluster();
+    for (const name of ["m1", "m2"]) await c.addMachine(name);
+    const release = holdPolls(c, "m1", "m2");
+    const schedule = vi.spyOn(c.slaim.dispatcher, "schedule");
+    let ticked = false;
+    const tick = c.slaim.monitor.requestTick().then(() => (ticked = true));
+    await sleep(1300);
+    expect(schedule).not.toHaveBeenCalled();
+    release("m1");
+    await vi.waitFor(() => expect(schedule).toHaveBeenCalledTimes(1), 3000);
+    expect(ticked).toBe(false);
+    release("m2");
+    await tick;
+    expect(schedule).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves time between slow scheduling passes, also when the last answer comes right after one", async () => {
+    const c = testCluster();
+    for (const name of ["m1", "m2"]) await c.addMachine(name);
+    const release = holdPolls(c, "m2");
+    const passes: { began: number; ended: number }[] = [];
+    vi.spyOn(c.slaim.dispatcher, "schedule").mockImplementation(() => {
+      const began = performance.now();
+      while (performance.now() < began + 100);
+      passes.push({ began, ended: performance.now() });
+      release("m2"); // answers as soon as the first pass is over
+    });
+    await c.slaim.monitor.requestTick();
+    expect(passes).toHaveLength(2);
+    expect(passes[1]!.began - passes[0]!.ended).toBeGreaterThan(890); // nine times as long, less the timer's rounding
+  });
+
+  it("runs what depends on the time also without any machine, and nothing after it has stopped", async () => {
+    const c = testCluster();
+    const schedule = vi.spyOn(c.slaim.dispatcher, "schedule");
+    await c.slaim.monitor.requestTick();
+    expect(schedule).toHaveBeenCalledTimes(1);
+    const pending = c.slaim.monitor.requestTick();
+    await c.slaim.monitor.stop();
+    await pending; // it does not wait for a pass that will not come
+    await sleep(50);
+    expect(schedule).toHaveBeenCalledTimes(1);
   });
 
   it("serves the answers of many workers with one scheduling pass", async () => {

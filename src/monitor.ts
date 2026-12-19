@@ -12,8 +12,20 @@ export interface MonitorOptions {
   reprobeMinutes: number;
 }
 
-/** A scheduling pass follows the answers of polls after this long, so that one pass serves the answers that come together. */
+/** A scheduling pass follows the answer of a poll after this long, so that one pass serves the answers that come together. */
 const PASS_DELAY_MS = 1000;
+/**
+ * A pass over many waiting tasks is slow and nothing else runs meanwhile, so
+ * the monitor leaves this many times as long as a pass took before its next one.
+ */
+const PASS_REST = 9;
+
+/** A pass that no time has been set for yet. */
+function newPass() {
+  let resolve!: () => void;
+  const done = new Promise<void>((r) => (resolve = r));
+  return { at: Infinity, done, resolve };
+}
 
 /**
  * Watches the workers. Each tick asks for a poll of every machine (one SSH
@@ -40,9 +52,10 @@ export class Monitor {
   private stopped = false;
   /** The poll of a machine in progress, and the one that follows it if any was requested meanwhile; by machine id. */
   private polls = new Map<number, { current: Promise<void>; next: Promise<void> | null }>();
-  /** Set while a scheduling pass is due. */
-  private passTimer: NodeJS.Timeout | null = null;
-  private lastPassMs = 0;
+  /** The scheduling pass that is due, if any: when, and what resolves once it has run or the monitor has stopped. */
+  private due: (ReturnType<typeof newPass> & { timer?: NodeJS.Timeout }) | null = null;
+  /** The earliest time for the next pass. */
+  private restUntil = 0;
 
   private store: Store;
   private executor: Executor;
@@ -91,8 +104,10 @@ export class Monitor {
   async stop(): Promise<void> {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
-    if (this.passTimer) clearTimeout(this.passTimer);
-    this.timer = this.passTimer = null;
+    this.timer = null;
+    clearTimeout(this.due?.timer);
+    this.due?.resolve();
+    this.due = null;
     while (this.polls.size > 0) await Promise.allSettled([...this.polls.values()].map((p) => p.next ?? p.current));
   }
 
@@ -104,10 +119,10 @@ export class Monitor {
    */
   async requestTick(): Promise<void> {
     if (this.stopped) return;
-    this.requestPass(); // also without any machine, for what only depends on the time
     const machines = this.store.listMachines().filter((m) => m.status !== "unprobed");
     await Promise.all(machines.map((m) => this.requestPoll(m)));
-    if (this.passTimer) this.pass();
+    // No need to wait for more answers. Without any machine there is still what only depends on the time.
+    if (this.due || machines.length === 0) await this.requestPass(0);
   }
 
   /**
@@ -121,7 +136,7 @@ export class Monitor {
     if (!running) {
       const current = this.pollMachine(machine).finally(() => {
         this.polls.delete(machine.id);
-        this.requestPass();
+        void this.requestPass(PASS_DELAY_MS);
       });
       this.polls.set(machine.id, { current, next: null });
       return current;
@@ -137,29 +152,39 @@ export class Monitor {
   }
 
   /**
-   * Asks for a scheduling pass soon; requests until then share it. A pass
-   * over many waiting tasks is slow and nothing else runs meanwhile, so the
-   * longer the last one took, the longer the next one is put off.
+   * The one way to make the monitor run a scheduling pass: after `delayMs`,
+   * or later if the last pass was too recent. Requests until then share it.
+   * Resolves when it has run.
    */
-  private requestPass(): void {
-    if (this.stopped || this.passTimer) return;
-    this.passTimer = setTimeout(
-      () => {
-        try {
-          this.pass();
-        } catch (e) {
-          console.error("scheduling pass failed:", e);
-        }
-      },
-      Math.max(PASS_DELAY_MS, 9 * this.lastPassMs),
-    );
+  private requestPass(delayMs: number): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    const now = performance.now();
+    const at = Math.max(now + delayMs, this.restUntil);
+    this.due ??= newPass();
+    if (at < this.due.at) {
+      clearTimeout(this.due.timer);
+      this.due.at = at;
+      this.due.timer = setTimeout(this.pass, Math.ceil(at - now));
+    }
+    return this.due.done;
   }
 
-  /** Runs the scheduler, and what else is due with time. */
-  private pass(): void {
-    if (this.passTimer) clearTimeout(this.passTimer);
-    this.passTimer = null;
+  /** Runs the scheduler, and what else is due with time. Only for `requestPass`. */
+  private pass = (): void => {
+    const { resolve } = this.due!;
+    this.due = null;
     const began = performance.now();
+    try {
+      this.runDue();
+    } catch (e) {
+      console.error("scheduling pass failed:", e);
+    }
+    const ended = performance.now();
+    this.restUntil = ended + PASS_REST * (ended - began);
+    resolve();
+  };
+
+  private runDue(): void {
     for (const r of this.store.expireReservations(Date.now())) {
       this.emit({ type: "reservation_expired", reservationId: r.id, machine: r.machine, user: r.user });
     }
@@ -168,7 +193,6 @@ export class Monitor {
     for (const jobId of this.store.takeLongWaitingJobs(this.options().longWaitMinutes * 60_000)) {
       this.emit({ type: "job_waiting_long", jobId });
     }
-    this.lastPassMs = performance.now() - began;
   }
 
   /**
