@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { FakeExecutor } from "../src/executor/fake.ts";
-import { dir, job, tempDir, testCluster } from "./helpers.ts";
+import { dir, job, tempDir, testCluster, type TestCluster } from "./helpers.ts";
 
 const states = async (c: ReturnType<typeof testCluster>, jobId: number) =>
   (await c.api("alice", "GET", `/api/jobs/${jobId}/tasks`)).body.map((t: any) => t.state);
@@ -442,10 +442,9 @@ describe("races", () => {
     const first = c.slaim.monitor.requestTick(); // waits at the gate
     await c.api("alice", "POST", `/api/jobs/${a.id}/cancel`); // both cancellations ask for a tick
     await c.api("bob", "POST", `/api/jobs/${b.id}/cancel`);
-    const followUp = c.slaim.monitor.requestTick();
-    expect(c.slaim.monitor.requestTick()).toBe(followUp); // all requests during a tick share one follow-up
+    const later = [c.slaim.monitor.requestTick(), c.slaim.monitor.requestTick()];
     open();
-    await Promise.all([first, followUp]);
+    await Promise.all([first, ...later]); // all requests during a poll share one follow-up
     expect({ polls, most }).toEqual({ polls: 2, most: 1 });
     expect(c.executor.workers.get("m1")!.killed.sort()).toEqual([dir("1-0"), dir("2-0", 2, "bob")]);
 
@@ -459,6 +458,107 @@ describe("races", () => {
     await c.slaim.monitor.stop();
     await c.slaim.monitor.requestTick(); // after stop: nothing
     expect(polls).toBe(5);
+  });
+
+  it("goes on polling and scheduling while one worker hangs", async () => {
+    const c = testCluster({ monitor: { pollIntervalSeconds: 0.05 } });
+    await c.addMachine("hangs", { cores: 1 });
+    await c.addMachine("works", { cores: 1 });
+    const realPoll = c.executor.poll.bind(c.executor);
+    let giveUp!: () => void;
+    const hanging = new Promise<void>((_, reject) => (giveUp = () => reject(new Error("timed out"))));
+    const polls: Record<string, number> = { hangs: 0, works: 0 };
+    c.executor.poll = async (target, ...rest) => {
+      polls[target.host]!++;
+      if (target.host === "hangs") await hanging;
+      return realPoll(target, ...rest);
+    };
+    await c.api("alice", "POST", "/api/jobs", job(3));
+    await c.slaim.dispatcher.settled();
+    const task = (id: number) => c.slaim.store.getTask(id)!;
+    const onWorks = [1, 2].find((id) => task(id).machine === "works")!;
+    expect(task(3).state).toBe("pending");
+
+    c.slaim.monitor.start();
+    c.executor.finish(dir(`${onWorks}-0`), 0);
+    await vi.waitFor(() => expect(task(3)).toMatchObject({ state: "running", machine: "works" }), 5000);
+    expect(task(onWorks).state).toBe("succeeded");
+    expect(polls.hangs).toBe(1); // never a second one at once
+    expect(polls.works).toBeGreaterThan(5);
+    expect(c.slaim.store.getMachine("hangs")!.status).toBe("ready"); // no answer yet is no failure yet
+
+    giveUp(); // it fails from now on
+    await vi.waitFor(() => expect(c.slaim.store.getMachine("hangs")!.status).toBe("unreachable"), 5000);
+    expect(task(3 - onWorks)).toMatchObject({ state: "lost", attempt: 1 });
+    await c.slaim.stop();
+  });
+
+  /** Holds the polls of each worker until it is released. */
+  const holdPolls = (c: TestCluster, ...hosts: string[]) => {
+    const real = c.executor.poll.bind(c.executor);
+    const open = new Map<string, () => void>();
+    const gates = new Map(hosts.map((h) => [h, new Promise<void>((resolve) => open.set(h, resolve))]));
+    c.executor.poll = async (target, ...rest) => {
+      await gates.get(target.host);
+      return real(target, ...rest);
+    };
+    return (host: string) => open.get(host)!();
+  };
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("does not schedule before a worker has answered, and then does not wait for the others", async () => {
+    const c = testCluster();
+    for (const name of ["m1", "m2"]) await c.addMachine(name);
+    const release = holdPolls(c, "m1", "m2");
+    const schedule = vi.spyOn(c.slaim.dispatcher, "schedule");
+    let ticked = false;
+    const tick = c.slaim.monitor.requestTick().then(() => (ticked = true));
+    await sleep(1300);
+    expect(schedule).not.toHaveBeenCalled();
+    release("m1");
+    await vi.waitFor(() => expect(schedule).toHaveBeenCalledTimes(1), 3000);
+    expect(ticked).toBe(false);
+    release("m2");
+    await tick;
+    expect(schedule).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves time between slow scheduling passes, also when the last answer comes right after one", async () => {
+    const c = testCluster();
+    for (const name of ["m1", "m2"]) await c.addMachine(name);
+    const release = holdPolls(c, "m2");
+    const passes: { began: number; ended: number }[] = [];
+    vi.spyOn(c.slaim.dispatcher, "schedule").mockImplementation(() => {
+      const began = performance.now();
+      while (performance.now() < began + 100);
+      passes.push({ began, ended: performance.now() });
+      release("m2"); // answers as soon as the first pass is over
+    });
+    await c.slaim.monitor.requestTick();
+    expect(passes).toHaveLength(2);
+    expect(passes[1]!.began - passes[0]!.ended).toBeGreaterThan(890); // nine times as long, less the timer's rounding
+  });
+
+  it("runs what depends on the time also without any machine, and nothing after it has stopped", async () => {
+    const c = testCluster();
+    const schedule = vi.spyOn(c.slaim.dispatcher, "schedule");
+    await c.slaim.monitor.requestTick();
+    expect(schedule).toHaveBeenCalledTimes(1);
+    const pending = c.slaim.monitor.requestTick();
+    await c.slaim.monitor.stop();
+    await pending; // it does not wait for a pass that will not come
+    await sleep(50);
+    expect(schedule).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves the answers of many workers with one scheduling pass", async () => {
+    const c = testCluster();
+    for (const name of ["m1", "m2", "m3"]) await c.addMachine(name);
+    const schedule = vi.spyOn(c.slaim.dispatcher, "schedule");
+    await c.slaim.monitor.requestTick();
+    expect(schedule).toHaveBeenCalledTimes(1);
+    await new Promise((r) => setTimeout(r, 1200)); // none is left over
+    expect(schedule).toHaveBeenCalledTimes(1);
   });
 });
 

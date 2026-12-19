@@ -310,8 +310,8 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   });
   app.post("/api/jobs/:id/cancel", async (c) => {
     store.cancelJob(ownJob(c).id);
-    // Carries out the kills right away rather than at the next periodic
-    // tick, and gives the freed resources to other tasks.
+    // Carries out the kills right away rather than with the next periodic
+    // polls, and gives the freed resources to other tasks.
     void monitor.requestTick().catch((e) => console.error(e));
     return c.json(store.getJobSummary(id(c)));
   });

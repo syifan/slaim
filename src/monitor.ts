@@ -12,13 +12,29 @@ export interface MonitorOptions {
   reprobeMinutes: number;
 }
 
+/** A scheduling pass follows the answer of a poll after this long, so that one pass serves the answers that come together. */
+const PASS_DELAY_MS = 1000;
 /**
- * Watches the workers. Each tick polls every machine once (one SSH round
- * trip per machine), records finished and lost tasks, memory peaks and the
- * machines' load, and then lets the scheduler run.
+ * A pass over many waiting tasks is slow and nothing else runs meanwhile, so
+ * the monitor leaves this many times as long as a pass took before its next one.
+ */
+const PASS_REST = 9;
+
+/** A pass that no time has been set for yet. */
+function newPass() {
+  let resolve!: () => void;
+  const done = new Promise<void>((r) => (resolve = r));
+  return { at: Infinity, done, resolve };
+}
+
+/**
+ * Watches the workers. Each tick asks for a poll of every machine (one SSH
+ * round trip per machine), which records finished and lost tasks, memory
+ * peaks and the machine's load, and then lets the scheduler run. Machines do
+ * not wait for each other: one that hangs delays only its own next poll.
  *
  * It keeps no task state of its own: what is running is read from the
- * database on every tick, so the first tick after a head restart reconciles
+ * database on every poll, so the first one after a head restart reconciles
  * the database with the pid and exit-code files on the workers.
  *
  * Machine states: a probe makes an `unprobed` machine `ready`. Failed polls
@@ -34,9 +50,12 @@ export class Monitor {
   private generations = new Map<number, number>();
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
-  /** The tick in progress, and the one that follows it if any was requested meanwhile. */
-  private current: Promise<void> | null = null;
-  private next: Promise<void> | null = null;
+  /** The poll of a machine in progress, and the one that follows it if any was requested meanwhile; by machine id. */
+  private polls = new Map<number, { current: Promise<void>; next: Promise<void> | null }>();
+  /** The scheduling pass that is due, if any: when, and what resolves once it has run or the monitor has stopped. */
+  private due: (ReturnType<typeof newPass> & { timer?: NodeJS.Timeout }) | null = null;
+  /** The earliest time for the next pass. */
+  private restUntil = 0;
 
   private store: Store;
   private executor: Executor;
@@ -62,20 +81,19 @@ export class Monitor {
   /** Ticks now and then periodically. */
   start(): void {
     this.stopped = false;
-    void this.loop();
+    this.loop();
   }
 
-  private loop = async (): Promise<void> => {
-    this.timer = null;
-    await this.requestTick().catch((e) => console.error("monitor tick failed:", e));
-    if (!this.stopped) this.wait();
+  private loop = (): void => {
+    this.wait();
+    void this.requestTick().catch((e) => console.error("monitor tick failed:", e));
   };
 
   private wait(): void {
     this.timer = setTimeout(this.loop, this.options().pollIntervalSeconds * 1000);
   }
 
-  /** The poll interval changed: the wait under way, if any, starts over with the new one. */
+  /** The poll interval changed: the wait under way starts over with the new one. */
   rearm(): void {
     if (!this.timer) return;
     clearTimeout(this.timer);
@@ -86,28 +104,95 @@ export class Monitor {
   async stop(): Promise<void> {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
-    while (this.current || this.next) await (this.next ?? this.current)?.catch(() => {});
+    this.timer = null;
+    clearTimeout(this.due?.timer);
+    this.due?.resolve();
+    this.due = null;
+    while (this.polls.size > 0) await Promise.allSettled([...this.polls.values()].map((p) => p.next ?? p.current));
   }
 
   /**
-   * The one way to make the monitor tick. Ticks never overlap: a request
-   * during a tick is served by one more tick right after it, however many
-   * requests arrive. Resolves when a tick that started after the request
-   * has finished.
+   * Polls every machine and lets the scheduler run. The scheduler does not
+   * wait for the slowest machine: it runs soon after the first answers, and
+   * again for later ones. Resolves when every machine has been polled after
+   * this request, or has failed to answer, and the scheduler has run.
    */
-  requestTick(): Promise<void> {
+  async requestTick(): Promise<void> {
+    if (this.stopped) return;
+    const machines = this.store.listMachines().filter((m) => m.status !== "unprobed");
+    await Promise.all(machines.map((m) => this.requestPoll(m)));
+    // No need to wait for more answers. Without any machine there is still what only depends on the time.
+    if (this.due || machines.length === 0) await this.requestPass(0);
+  }
+
+  /**
+   * The one way to poll a machine. Polls of a machine never overlap: a
+   * request during one is served by one more poll right after it, however
+   * many requests arrive.
+   */
+  private requestPoll(machine: Machine): Promise<void> {
     if (this.stopped) return Promise.resolve();
-    if (!this.current) {
-      this.current = this.tick().finally(() => (this.current = null));
-      return this.current;
+    const running = this.polls.get(machine.id);
+    if (!running) {
+      const current = this.pollMachine(machine).finally(() => {
+        this.polls.delete(machine.id);
+        void this.requestPass(PASS_DELAY_MS);
+      });
+      this.polls.set(machine.id, { current, next: null });
+      return current;
     }
-    this.next ??= this.current
+    running.next ??= running.current
       .catch(() => {})
       .then(() => {
-        this.next = null;
-        return this.requestTick();
+        // It may have been changed or removed in the meantime.
+        const now = this.store.getMachine(machine.name);
+        if (now?.id === machine.id && now.status !== "unprobed") return this.requestPoll(now);
       });
-    return this.next;
+    return running.next;
+  }
+
+  /**
+   * The one way to make the monitor run a scheduling pass: after `delayMs`,
+   * or later if the last pass was too recent. Requests until then share it.
+   * Resolves when it has run.
+   */
+  private requestPass(delayMs: number): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    const now = performance.now();
+    const at = Math.max(now + delayMs, this.restUntil);
+    this.due ??= newPass();
+    if (at < this.due.at) {
+      clearTimeout(this.due.timer);
+      this.due.at = at;
+      this.due.timer = setTimeout(this.pass, Math.ceil(at - now));
+    }
+    return this.due.done;
+  }
+
+  /** Runs the scheduler, and what else is due with time. Only for `requestPass`. */
+  private pass = (): void => {
+    const { resolve } = this.due!;
+    this.due = null;
+    const began = performance.now();
+    try {
+      this.runDue();
+    } catch (e) {
+      console.error("scheduling pass failed:", e);
+    }
+    const ended = performance.now();
+    this.restUntil = ended + PASS_REST * (ended - began);
+    resolve();
+  };
+
+  private runDue(): void {
+    for (const r of this.store.expireReservations(Date.now())) {
+      this.emit({ type: "reservation_expired", reservationId: r.id, machine: r.machine, user: r.user });
+    }
+    this.dispatcher.schedule();
+    // After scheduling, so that a job is only reported if it still could not start.
+    for (const jobId of this.store.takeLongWaitingJobs(this.options().longWaitMinutes * 60_000)) {
+      this.emit({ type: "job_waiting_long", jobId });
+    }
   }
 
   /**
@@ -130,19 +215,6 @@ export class Monitor {
     this.generations.set(machine.id, (this.generations.get(machine.id) ?? 0) + 1);
     this.failedPolls.delete(machine.id);
     this.reprobedAt.delete(machine.id);
-  }
-
-  private async tick(): Promise<void> {
-    const machines = this.store.listMachines().filter((m) => m.status !== "unprobed");
-    await Promise.all(machines.map((m) => this.pollMachine(m)));
-    for (const r of this.store.expireReservations(Date.now())) {
-      this.emit({ type: "reservation_expired", reservationId: r.id, machine: r.machine, user: r.user });
-    }
-    this.dispatcher.schedule();
-    // After scheduling, so that a job is only reported if it still could not start.
-    for (const jobId of this.store.takeLongWaitingJobs(this.options().longWaitMinutes * 60_000)) {
-      this.emit({ type: "job_waiting_long", jobId });
-    }
   }
 
   /**

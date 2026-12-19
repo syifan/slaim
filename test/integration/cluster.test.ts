@@ -279,6 +279,34 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     expect(await waitFor(quick.taskId, finished)).toMatchObject({ state: "failed", exitCode: 5, attempt: 0 });
   });
 
+  it("gives up a worker whose connection goes silent, without holding up the others", async () => {
+    const stuck = await submit("sleep 2; echo made it");
+    expect((await waitFor(stuck.taskId, started)).machine).toBe("w1");
+    await docker("pause", workers[0]!.container); // the connection stays open, but nothing answers
+    const pausedAt = Date.now();
+    try {
+      const status = async () => (await api("GET", "/api/machines")).body.find((m: any) => m.name === "w1").status;
+      // The other worker's tasks are followed as if nothing had happened.
+      // Two in a row: the first may end within the round of polls that is under way.
+      for (let i = 0; i < 2; i++) {
+        const other = await submit("echo here", { constraints: { labels: ["w2"] } });
+        expect(await waitFor(other.taskId, finished, 5)).toMatchObject({ state: "succeeded", machine: "w2" });
+      }
+      expect(await status()).toBe("ready"); // not given up yet
+      expect(await waitFor(stuck.taskId, finished, 60)).toMatchObject({ state: "succeeded", machine: "w2", attempt: 1 });
+      expect(await status()).toBe("unreachable");
+      // Two failed polls: 15 s of silence, then 10 s for a new connection. A command may take 60 s.
+      expect(Date.now() - pausedAt).toBeLessThan(45_000);
+    } finally {
+      await docker("unpause", workers[0]!.container);
+    }
+    for (let i = 0; i < 150; i++) {
+      if ((await api("GET", "/api/machines")).body.every((m: any) => m.status === "ready")) return;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    throw new Error("w1 did not come back");
+  });
+
   it("honours constraints and requeues the tasks of a worker that disappears", async () => {
     const pinned = await submit("echo here", { constraints: { labels: ["w2"] } });
     expect(await waitFor(pinned.taskId, finished)).toMatchObject({ state: "succeeded", machine: "w2" });
