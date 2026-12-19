@@ -1,13 +1,13 @@
 import { ActionIcon, Burger, Drawer, Group, Menu, Stack, Text } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { IconLogout, IconUser } from "@tabler/icons-react";
-import { useMemo, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Link, useLocation } from "wouter";
 import { POLL, useApiQuery } from "./api/hooks.ts";
 import type { ClusterSummary, User } from "./api/types.ts";
 import { ColorSchemeMenu, HuscarlLockup } from "./components/brand.tsx";
 import { GoTo } from "./components/GoTo.tsx";
-import { userColor, UserColors } from "./components/marks.tsx";
+import { userColor, UserColors, userSlots } from "./components/marks.tsx";
 import { sameUser } from "./format.ts";
 
 const NAV = [
@@ -33,18 +33,16 @@ function Nav({ me, className, onNavigate }: { me: User; className: string; onNav
 }
 
 /**
- * The colors of users, the same on every page: by who uses the most cores
- * now, as on the Cluster page.
+ * The colors of users, the same on every page: for those who use the most
+ * cores now, as on the Cluster page.
  */
 function useUserColors(): (user: string) => string {
   const summary = useApiQuery<ClusterSummary>("/api/cluster/summary", { poll: POLL.slow });
-  return useMemo(() => {
-    const ranks = summary.data?.users?.map((u) => u.user) ?? [];
-    return (user: string) => {
-      const rank = ranks.findIndex((u) => sameUser(u, user));
-      return userColor(rank === -1 ? Infinity : rank);
-    };
-  }, [summary.data]);
+  const users = summary.data?.users;
+  const [assigned, setAssigned] = useState<{ users: typeof users; slots: ReturnType<typeof userSlots> }>({ users: undefined, slots: new Map() });
+  if (users && users !== assigned.users) setAssigned({ users, slots: userSlots(assigned.slots, users.map((u) => u.user)) });
+  const { slots } = assigned;
+  return useMemo(() => (user: string) => userColor([...slots].find(([u]) => sameUser(u, user))?.[1]), [slots]);
 }
 
 /** The frame around every page: a bar with the pages, the Go to box and the account; a drawer on small screens. */

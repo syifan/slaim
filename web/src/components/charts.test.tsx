@@ -1,7 +1,9 @@
-import { screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { expect, test } from "vitest";
+import { Providers } from "../Providers.tsx";
+import { clock } from "../format.ts";
 import { renderApp } from "../test/render.tsx";
-import { StackedArea } from "./charts.tsx";
+import { FinishedBars, StackedArea } from "./charts.tsx";
 
 const MIN = 60_000;
 
@@ -23,4 +25,37 @@ test("samples sit at their time, a gap stays empty, and an old last sample is ca
   expect(xs[3]).toBeCloseTo(44 + 672 * ((1440 - 125) / 1440), 0);
   expect(xs[4]).toBeCloseTo(44 + 672 * (22 / 24), 0);
   expect(screen.getByText(/^Last recorded at/).textContent).toContain("5 cores in use, 9 tasks waiting");
+});
+
+test("the readout stays with the sample under the pointer as the window moves, and returns to the latest when it is gone", () => {
+  const t0 = Date.UTC(2026, 11, 17, 12);
+  const chart = (times: number[], values: number[]) => (
+    <Providers env="test">
+      <StackedArea times={times} series={[{ key: "a", label: "a", color: "red", values }]} line={values} lineLabel="tasks waiting"
+        capacity={10} empty="none" from={times[0]!} to={times.at(-1)!} sampleMs={5 * MIN} />
+    </Providers>
+  );
+  const at = (i: number) => t0 + i * 5 * MIN;
+  const view = render(chart([at(0), at(1), at(2)], [1, 2, 3]));
+  const svg = screen.getByRole("img");
+  svg.getBoundingClientRect = () => ({ left: 0, width: 760 }) as DOMRect;
+  fireEvent.pointerMove(svg, { clientX: 380 }); // the middle: the second sample
+  const readout = `${clock(at(1))}: 2 cores in use, 2 tasks waiting`;
+  expect(screen.getByText(readout)).toBeTruthy();
+  view.rerender(chart([at(1), at(2), at(3)], [2, 3, 4]));
+  expect(screen.getByText(readout)).toBeTruthy();
+  view.rerender(chart([at(2), at(3)], [3, 4]));
+  expect(screen.getByText("Now: 4 cores in use, 4 tasks waiting")).toBeTruthy();
+});
+
+test("the bars' readout stays with its interval, and goes when the interval has left the window", () => {
+  const bucket = (i: number) => ({ at: i * 10 * MIN, succeeded: i, failed: 0 });
+  const chart = (from: number) => <Providers env="test"><FinishedBars buckets={[bucket(from), bucket(from + 1)]} bucketMs={10 * MIN} /></Providers>;
+  const view = render(chart(1));
+  fireEvent.pointerEnter(screen.getByRole("img").querySelectorAll("g")[1]!);
+  expect(screen.getByText(/2 succeeded/)).toBeTruthy();
+  view.rerender(chart(2));
+  expect(screen.getByText(/2 succeeded/)).toBeTruthy();
+  view.rerender(chart(3));
+  expect(screen.getByText(/^Hover for/)).toBeTruthy();
 });

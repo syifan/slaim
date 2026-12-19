@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   placedAt INTEGER,                -- the scheduler chose a machine
   startedAt INTEGER,               -- the worker confirmed the start
   finishedAt INTEGER,
-  stderrTail TEXT,                 -- the end of stderr, read when the task exited
+  stderrTail TEXT,                 -- text decoded from the end of stderr, read when the task exited
   errorLine TEXT,                  -- the last line of that
   failureKey TEXT                  -- of a failed task: names its group, by exit code and that line
 );
@@ -931,7 +931,7 @@ export class Store {
     this.run("UPDATE tasks SET peakMemoryMb = max(coalesce(peakMemoryMb, 0), ?) WHERE id = ?", peakMemoryMb, id);
   }
 
-  /** The task exited; `stderrTail` is the end of what it wrote to stderr. */
+  /** The task exited; `stderrTail` is a text preview of the end of its stderr. */
   finishTask(id: number, exitCode: number, stderrTail: string | null = null): void {
     this.run(
       "UPDATE tasks SET state = ?, exitCode = ?, finishedAt = ?, stderrTail = ?, errorLine = ?, failureKey = ? WHERE id = ? AND state = 'running'",
@@ -1131,13 +1131,17 @@ export class Store {
     );
   }
 
-  /** Jobs reported for waiting long (see `takeLongWaitingJobs`) that still wait, with nothing running. */
+  /**
+   * Jobs that wait with nothing running, and were reported for waiting long
+   * (see `takeLongWaitingJobs`) during this wait: a report from before the
+   * last placement was about an earlier one.
+   */
   waitingJobs(limit: number): WaitingJob[] {
     return this.all<WaitingJob>(
       `SELECT jobs.id AS jobId, user, name, intent, cores, memoryMb, gpus,
          (SELECT count(*) FROM tasks WHERE jobId = jobs.id AND state IN ${WAITING}) AS waiting,
          coalesce((SELECT max(placedAt) FROM tasks WHERE jobId = jobs.id), createdAt) AS since
-       FROM jobs WHERE longWaitNotifiedAt IS NOT NULL AND ${JOB_STATE_SQL.pending} ORDER BY since LIMIT ?`,
+       FROM jobs WHERE longWaitNotifiedAt > since AND ${JOB_STATE_SQL.pending} ORDER BY since LIMIT ?`,
       limit,
     );
   }

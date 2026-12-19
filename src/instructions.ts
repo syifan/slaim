@@ -143,8 +143,9 @@ have only standard tools: sh, curl, tar and the like.
   Task states: pending, running, succeeded, failed (non-zero exit), lost
   (the worker became unreachable; the task is run again automatically),
   cancelled. Failed tasks are not retried; submit them again if you want.
-  A finished task has \`stderrTail\` (the last 500 bytes of its stderr) and
-  \`errorLine\` (the last line of that); a failed one has \`failureKey\`.
+  A finished task has \`stderrTail\` (a text preview of its stderr: up to
+  the last 500 bytes, decoded as UTF-8; null if stderr was empty or could
+  not be read) and \`errorLine\` (the last line of that, or null); a failed one has \`failureKey\`.
   More filters: \`exitCode=<n>\`, \`failure=<key>\` (one failure group, by
   its key from the summary), \`machine=<name>\` (tasks placed on that
   machine), \`q=<text in the command or a machine's name>\`.
@@ -163,8 +164,8 @@ Poll at a calm pace (every 30 seconds or slower). slaim sends no messages.
 
 Outputs stay on the worker, in the task's directory. \`stdout\` and
 \`stderr\` are captured there. The head reads files from the worker when you
-ask; of the outputs it keeps only the last 500 bytes of each exited task's
-stderr (\`stderrTail\`). Fetch what you need soon after the job finishes.
+ask; of the outputs it keeps only a short text preview of the end of stderr
+(\`stderrTail\`), not an exact copy. Fetch what you need soon after the job finishes.
 
 - \`GET /api/tasks/<taskId>/files\`: list of \`{path, size}\`
 - \`GET /api/tasks/<taskId>/files/<path>\`: one file, e.g. \`.../files/stdout\`

@@ -1,6 +1,6 @@
 import { ActionIcon, Button, Menu, Modal, SimpleGrid, Stack, Text, TextInput } from "@mantine/core";
 import { IconDots } from "@tabler/icons-react";
-import { Link, useSearchParams } from "wouter";
+import { Link } from "wouter";
 import { useState } from "react";
 import { api, ApiError } from "../api/client.ts";
 import { POLL, useAction, useApiQuery } from "../api/hooks.ts";
@@ -11,6 +11,7 @@ import { TONE_COLOR } from "../theme.ts";
 import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable, type Column } from "../components/DataTable.tsx";
 import { count, memory, num, size, when } from "../format.ts";
+import { useQueryParams } from "../useQueryParams.ts";
 
 const MACHINES = "/api/machines";
 const ADMIN = "/api/admin/machines";
@@ -206,7 +207,7 @@ export function Machines({ me }: { me: User }) {
   const machines = useApiQuery<Machine[]>(MACHINES);
   const reservations = useApiQuery<Reservation[]>("/api/reservations", { poll: POLL.slow });
   const memoryGroups = useApiQuery<MemoryGroup[]>("/api/memory", { poll: POLL.slow });
-  const [params, setParams] = useSearchParams();
+  const [params, setParams] = useQueryParams();
   const q = params.get("q") ?? "";
   const shown = machines.data?.filter((m) => !q || m.name.toLowerCase().includes(q.toLowerCase()) || m.labels.includes(q));
   const mismatches = memoryGroups.data?.filter((g) => g.mismatch);
@@ -248,10 +249,10 @@ export function Machines({ me }: { me: User }) {
             w={240}
             defaultValue={q}
             key={q}
-            onBlur={(e) => setParams(e.currentTarget.value.trim() ? { q: e.currentTarget.value.trim() } : {}, { replace: true })}
+            onBlur={(e) => setParams({ q: e.currentTarget.value.trim() })}
             onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
           />
-          {q && <Button variant="subtle" size="compact-sm" onClick={() => setParams({}, { replace: true })}>Show all</Button>}
+          {q && <Button variant="subtle" size="compact-sm" onClick={() => setParams({ q: null })}>Show all</Button>}
         </div>
         <DataTable
           rows={shown}

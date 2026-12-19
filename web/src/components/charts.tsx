@@ -62,7 +62,8 @@ export function StackedArea({ times, series, line, lineLabel, capacity, empty, f
   /** How often samples are taken. */
   sampleMs: number;
 }) {
-  const [hover, setHover] = useState<number | null>(null);
+  // The time of the sample under the pointer: its place in the list changes as old samples leave the window.
+  const [hoverAt, setHoverAt] = useState<number | null>(null);
   const H = 180;
   const n = times.length;
   if (n < 2) return <p className="sub">{empty}</p>;
@@ -99,19 +100,20 @@ export function StackedArea({ times, series, line, lineLabel, capacity, empty, f
     const t = from + (((e.clientX - box.left) / box.width) * W - LEFT) / inner * (to - from);
     let nearest = 0;
     times.forEach((ti, i) => Math.abs(ti - t) < Math.abs(times[nearest]! - t) && (nearest = i));
-    setHover(Math.abs(times[nearest]! - t) <= sampleMs ? nearest : null);
+    setHoverAt(Math.abs(times[nearest]! - t) <= sampleMs ? times[nearest]! : null);
   };
+  const hover = hoverAt === null ? -1 : times.indexOf(hoverAt); // -1 also when that sample is gone
   const last = n - 1;
   const fresh = to - times[last]! <= 2 * sampleMs;
 
   return (
     <div>
       <Readout>
-        {hover !== null
+        {hover >= 0
           ? `${clock(times[hover]!)}: ${cores(totals[hover]!)} cores in use, ${count(line[hover]!)} ${lineLabel}`
           : `${fresh ? "Now" : `Last recorded at ${clock(times[last]!)}`}: ${cores(totals[last]!)} cores in use, ${count(line[last]!)} ${lineLabel}`}
       </Readout>
-      <svg className="chart" viewBox={`0 -8 ${W} ${H + 30}`} width="100%" role="img" aria-label="Cores in use by user over time" onPointerMove={onMove} onPointerLeave={() => setHover(null)}>
+      <svg className="chart" viewBox={`0 -8 ${W} ${H + 30}`} width="100%" role="img" aria-label="Cores in use by user over time" onPointerMove={onMove} onPointerLeave={() => setHoverAt(null)}>
         {[0, 0.5, 1].map((f) => (
           <g key={f}>
             <line className="grid" x1={LEFT} x2={W - RIGHT} y1={H - f * H} y2={H - f * H} />
@@ -121,7 +123,7 @@ export function StackedArea({ times, series, line, lineLabel, capacity, empty, f
         ))}
         {areas}
         <path d={lineD} fill="none" stroke="var(--s-text)" strokeWidth={1.5} strokeDasharray="4 3" data-testid="line" />
-        {hover !== null && <line x1={x(times[hover]!)} x2={x(times[hover]!)} y1={0} y2={H} stroke="var(--s-text)" strokeWidth={1} />}
+        {hover >= 0 && <line x1={x(times[hover]!)} x2={x(times[hover]!)} y1={0} y2={H} stroke="var(--s-text)" strokeWidth={1} />}
         {ticks.map((f) => (
           <text key={f} x={LEFT + f * inner} y={H + 20} textAnchor={f === 0 ? "start" : f === 1 ? "end" : "middle"}>
             {f === 1 ? "now" : `${duration((to - from) * (1 - f))} ago`}
@@ -134,7 +136,7 @@ export function StackedArea({ times, series, line, lineLabel, capacity, empty, f
 
 /** Bars per interval, succeeded at the bottom and failed on top. */
 export function FinishedBars({ buckets, bucketMs }: { buckets: { at: number; succeeded: number; failed: number }[]; bucketMs: number }) {
-  const [hover, setHover] = useState<number | null>(null);
+  const [hoverAt, setHoverAt] = useState<number | null>(null);
   const H = 120;
   const n = buckets.length;
   if (n === 0) return <p className="sub">Nothing has finished yet.</p>;
@@ -142,7 +144,7 @@ export function FinishedBars({ buckets, bucketMs }: { buckets: { at: number; suc
   const step = (W - LEFT - RIGHT) / n;
   const y = (v: number) => (v / top) * H;
   const minutes = Math.round(bucketMs / 60_000);
-  const shown = hover === null ? null : buckets[hover]!;
+  const shown = buckets.find((b) => b.at === hoverAt); // none when that interval has left the window
 
   return (
     <div>
@@ -151,7 +153,7 @@ export function FinishedBars({ buckets, bucketMs }: { buckets: { at: number; suc
           ? `${clock(shown.at)}–${clock(shown.at + bucketMs)}: ${count(shown.succeeded)} succeeded, ${count(shown.failed)} failed`
           : `Hover for the counts of a ${minutes}-minute interval.`}
       </Readout>
-      <svg className="chart" viewBox={`0 0 ${W} ${H + 26}`} width="100%" role="img" aria-label={`Tasks finished per ${minutes} minutes`} onPointerLeave={() => setHover(null)}>
+      <svg className="chart" viewBox={`0 0 ${W} ${H + 26}`} width="100%" role="img" aria-label={`Tasks finished per ${minutes} minutes`} onPointerLeave={() => setHoverAt(null)}>
         <line className="grid" x1={LEFT} x2={W - RIGHT} y1={H} y2={H} />
         <line className="grid" x1={LEFT} x2={W - RIGHT} y1={0} y2={0} />
         <text x={0} y={10}>{short(top)}</text>
@@ -160,10 +162,10 @@ export function FinishedBars({ buckets, bucketMs }: { buckets: { at: number; suc
           const bx = LEFT + i * step;
           const w = Math.max(step - (step > 4 ? 1.5 : 0.5), 0.5);
           return (
-            <g key={b.at} onPointerEnter={() => setHover(i)}>
+            <g key={b.at} onPointerEnter={() => setHoverAt(b.at)}>
               <rect x={bx} y={0} width={step} height={H} fill="transparent" />
-              <rect x={bx} y={H - y(b.succeeded)} width={w} height={y(b.succeeded)} fill="var(--s-ok)" opacity={hover === null || hover === i ? 1 : 0.55} />
-              <rect x={bx} y={H - y(b.succeeded) - y(b.failed)} width={w} height={y(b.failed)} fill="var(--s-fail)" opacity={hover === null || hover === i ? 1 : 0.55} />
+              <rect x={bx} y={H - y(b.succeeded)} width={w} height={y(b.succeeded)} fill="var(--s-ok)" opacity={!shown || shown === b ? 1 : 0.55} />
+              <rect x={bx} y={H - y(b.succeeded) - y(b.failed)} width={w} height={y(b.failed)} fill="var(--s-fail)" opacity={!shown || shown === b ? 1 : 0.55} />
             </g>
           );
         })}

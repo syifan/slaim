@@ -160,3 +160,40 @@ test("a job of quarter-core tasks holds a fraction of a core", async () => {
   expect(within(row).getByText("0.75")).toBeTruthy();
   expect(within(row).getByText("0.25 cores, 4.0 GB")).toBeTruthy();
 });
+
+test("a search for a literal percent escape reaches the server as typed, also after a reload", async () => {
+  const fetch = serve();
+  const first = renderApp(<Jobs me={me} />, "/jobs");
+  await userEvent.type(await screen.findByRole("textbox", { name: "Search jobs" }), "foo%20bar");
+  const url = "/api/jobs?q=foo%2520bar&state=unfinished&limit=25";
+  await waitFor(() => expect(asked(fetch)).toContain(url));
+  expect((screen.getByRole("textbox", { name: "Search jobs" }) as HTMLInputElement).value).toBe("foo%20bar");
+  first.unmount();
+
+  fetch.mockClear();
+  renderApp(<Jobs me={me} />, "/jobs?q=foo%2520bar");
+  await waitFor(() => expect(asked(fetch)).toContain(url));
+});
+
+test("leaving a filter unchanged keeps the page; changing it starts from the first", async () => {
+  const fetch = serve({
+    "GET /api/jobs?user=me&state=unfinished&limit=25&offset=25": { body: [job(75, "me", "running", "job 75")], total: 30 },
+    "GET /api/jobs?user=alice&state=unfinished&limit=25": { body: [theirs] },
+  });
+  renderApp(<Jobs me={me} />, "/jobs?user=me&page=2");
+  await screen.findByRole("link", { name: "job 75" });
+  await userEvent.click(screen.getByPlaceholderText("Everyone"));
+  await userEvent.tab();
+  expect(document.activeElement).toBe(screen.getByPlaceholderText("Any label"));
+  await userEvent.tab();
+  await new Promise((r) => setTimeout(r, 50));
+  expect(screen.getByText("26–30 of 30")).toBeTruthy();
+  expect(asked(fetch)).not.toContain("/api/jobs?user=me&state=unfinished&limit=25");
+
+  const box = screen.getByPlaceholderText("Everyone");
+  await userEvent.clear(box);
+  await userEvent.type(box, "alice");
+  await userEvent.tab();
+  expect(await screen.findByRole("link", { name: "training" })).toBeTruthy();
+  expect(asked(fetch)).toContain("/api/jobs?user=alice&state=unfinished&limit=25");
+});

@@ -110,15 +110,21 @@ function AttentionItem({ item, machines }: { item: Attention; machines: Machine[
   let detail: React.ReactNode;
   if (item.kind === "machines") {
     const down = machines.filter((m) => item.machines.some((d) => d.name === m.name));
-    const since = Math.min(...item.machines.map((m) => m.lastSeen ?? Date.now()));
+    // One whose probe failed was never in service at its present address: only the others went down at some time.
+    const unprobed = item.machines.filter((m) => m.status === "unprobed");
+    const lost = item.machines.filter((m) => m.status !== "unprobed");
+    const seen = lost.flatMap((m) => m.lastSeen ?? []);
     const states = [...new Set(item.machines.map((m) => m.status))].join(" or ");
-    title = `${plural(item.machines.length, "machine")} ${states} since ${clock(since)}`;
+    title = `${plural(item.machines.length, "machine")} ${states}${seen.length ? ` since ${clock(Math.min(...seen))}` : ""}`;
     const downCores = down.reduce((n, m) => n + (m.cores ?? 0), 0);
     const gpus = down.reduce((n, m) => n + (m.gpus ?? 0), 0);
     detail = (
       <>
         {item.machines.map((m, i) => <span key={m.name}>{i ? ", " : ""}<Link href={withQuery("/machines", { q: m.name })}>{m.name}</Link></span>).slice(0, 6)}
-        {item.machines.length > 6 && ` and ${item.machines.length - 6} more`}. {cores(downCores)} cores{gpus ? ` and ${count(gpus)} GPUs` : ""} out of service; their tasks run again elsewhere.
+        {item.machines.length > 6 && ` and ${item.machines.length - 6} more`}.
+        {downCores > 0 && ` ${cores(downCores)} cores${gpus ? ` and ${count(gpus)} GPUs` : ""} out of service.`}
+        {lost.some((m) => m.status === "unreachable") && " Tasks of unreachable machines run again elsewhere."}
+        {unprobed[0] && ` The probe of ${unprobed[0].name} failed: ${unprobed[0].error}`}
       </>
     );
   } else if (item.kind === "failures") {

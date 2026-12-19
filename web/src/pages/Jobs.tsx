@@ -1,6 +1,6 @@
 import { Autocomplete } from "@mantine/core";
 import { IconSearch } from "@tabler/icons-react";
-import { Link, useSearchParams } from "wouter";
+import { Link } from "wouter";
 import { withQuery } from "../api/client.ts";
 import { POLL, useApiQuery, usePagedQuery } from "../api/hooks.ts";
 import type { ClusterSummary, Job, JobCounts, Machine, User } from "../api/types.ts";
@@ -9,6 +9,7 @@ import { DataTable } from "../components/DataTable.tsx";
 import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
 import { ago, cores, count, resources } from "../format.ts";
+import { useQueryParams } from "../useQueryParams.ts";
 
 const PAGE_SIZE = 25;
 /** Finished jobs and jobs with failures are shown for this many days, as the title says. */
@@ -54,23 +55,12 @@ function Progress({ job }: { job: Job }) {
  * the address (`?state=running&user=alice&page=2`), so a view can be linked to.
  */
 export function Jobs({ me }: { me: User }) {
-  const [params, setParams] = useSearchParams();
+  const [params, set] = useQueryParams();
   const filter = (FILTERS as string[]).includes(params.get("state") ?? "") ? (params.get("state") as Filter) : "unfinished";
   const user = params.get("user") ?? "";
   const label = params.get("label") ?? "";
   const q = params.get("q") ?? "";
   const page = Math.max(1, Number(params.get("page")) || 1);
-  const set = (changes: Record<string, string>) =>
-    setParams((old) => {
-      const next = new URLSearchParams(old);
-      for (const [key, value] of Object.entries(changes)) {
-        if (value) next.set(key, value);
-        else next.delete(key);
-      }
-      // Another filter starts again from the first page.
-      if (!("page" in changes)) next.delete("page");
-      return next;
-    }, { replace: true });
 
   const search = useSearchDraft(q, (text) => set({ q: text }));
   const where = { user, label, q };

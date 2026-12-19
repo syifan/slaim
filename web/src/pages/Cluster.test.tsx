@@ -61,3 +61,14 @@ test("core amounts keep their fractions; counts of tasks and machines stay whole
   const users = screen.getByRole("heading", { name: "Users" }).closest("section")!;
   expect(within(users).getAllByRole("cell").map((c) => c.textContent).slice(1)).toEqual(["0.25", "1", "0", "1"]);
 });
+
+test("a machine whose probe failed is listed with the reason, without a time it was last up", async () => {
+  vi.stubGlobal("fetch", fakeFetch({
+    "GET /api/cluster/summary": { body: { ...summary, attention: [{ kind: "machines", machines: [{ name: "ghost", status: "unprobed", error: "cannot reach ghost", lastSeen: null }] }] } },
+    "GET /api/cluster/history?hours=24": { body: [] },
+    "GET /api/machines": { body: [] },
+  }));
+  renderApp(<Cluster />, "/");
+  expect(await screen.findByText("1 machine unprobed")).toBeTruthy();
+  expect(screen.getByText(/The probe of ghost failed: cannot reach ghost/)).toBeTruthy();
+});

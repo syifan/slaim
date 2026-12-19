@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { FAILURE_GROUPS, USAGE_KEEP_MS, USAGE_SAMPLE_MS, lastLine } from "../src/db.ts";
 import { dir, job, testCluster as baseCluster } from "./helpers.ts";
 
@@ -270,6 +270,49 @@ describe("cluster summary and history", () => {
     const down = (await c.api("alice", "GET", "/api/cluster/summary")).body;
     expect(down.machines).toMatchObject({ ready: 1, down: 1 });
     expect(down.attention[0]).toMatchObject({ kind: "machines", machines: [{ name: "m2", status: "unreachable" }] });
+  });
+
+  it("lists machines whose probe failed, not those whose probe is still running", async () => {
+    const c = testCluster();
+    const attention = async () => (await c.api("alice", "GET", "/api/cluster/summary")).body;
+    let answer = () => {};
+    const probe = c.executor.probe.bind(c.executor);
+    c.executor.probe = async (target) => (await new Promise<void>((resolve) => (answer = resolve)), probe(target));
+    const adding = c.api("admin", "POST", "/api/admin/machines", { name: "ghost" });
+    await vi.waitFor(() => expect(c.slaim.store.getMachine("ghost")).toBeTruthy());
+    expect(await attention()).toMatchObject({ attention: [], machines: { total: 1, down: 0 } });
+
+    await vi.waitFor(() => (answer(), expect(c.slaim.store.getMachine("ghost")!.error).not.toBeNull()));
+    await adding;
+    expect(await attention()).toMatchObject({
+      attention: [{ kind: "machines", machines: [{ name: "ghost", status: "unprobed", error: "cannot reach ghost", lastSeen: null }] }],
+      machines: { total: 1, ready: 0, down: 1 },
+    });
+  });
+
+  it("lists a job for the wait it was reported for, not for a later, short one", async () => {
+    const c = testCluster({ monitor: { longWaitMinutes: 0.0001 } });
+    const waiting = async () => (await c.api("alice", "GET", "/api/cluster/summary")).body.attention.filter((a: { kind: string }) => a.kind === "waiting");
+    await c.api("alice", "POST", "/api/jobs", job(2, { resources: { cores: 4, memoryMb: 1000 } }));
+    await new Promise((r) => setTimeout(r, 20));
+    await c.tick();
+    expect(await waiting()).toMatchObject([{ jobId: 1, waiting: 2 }]);
+
+    // One task runs and finishes; the other has only just begun to wait again.
+    c.slaim.store.setParam("monitor", { longWaitMinutes: 60 });
+    await c.addMachine("m1", { cores: 4 });
+    await c.tick();
+    expect(await waiting()).toEqual([]); // something runs
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain");
+    c.executor.finish(dir("1-0"), 0);
+    await c.tick();
+    expect(c.slaim.store.getJobSummary(1)).toMatchObject({ state: "pending", taskCounts: { succeeded: 1, pending: 1 } });
+    expect(await waiting()).toEqual([]);
+
+    // Reported again for the new wait, it is listed again.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(c.slaim.store.takeLongWaitingJobs(5)).toEqual([1]);
+    expect(await waiting()).toMatchObject([{ jobId: 1, waiting: 1 }]);
   });
 
   it("samples use every few minutes, serves it and forgets old samples", async () => {

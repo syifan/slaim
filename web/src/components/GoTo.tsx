@@ -14,21 +14,20 @@ const label = (t: Target): string =>
 
 /**
  * What the typed text may mean: a number is a job or a task ("t12" or
- * "task 12" only a task), other text a machine whose name contains it, or a
- * search of the jobs.
+ * "task 12" only a task), and the machine of exactly that name if there is
+ * one; other text a machine whose name contains it, or a search of the jobs.
  */
 export function targetsFor(text: string, machines: string[]): Target[] {
   const t = text.trim();
   if (!t) return [];
-  const task = /^t(?:ask)?\s*#?(\d+)$/i.exec(t);
-  if (task) return [{ kind: "task", id: Number(task[1]) }];
-  const number = /^#?(\d+)$/.exec(t);
-  if (number) return [{ kind: "job", id: Number(number[1]) }, { kind: "task", id: Number(number[1]) }];
   const lower = t.toLowerCase();
-  const named = machines.filter((m) => m.toLowerCase().includes(lower));
-  // An exact name first, then the others in order.
-  named.sort((a, b) => Number(b.toLowerCase() === lower) - Number(a.toLowerCase() === lower));
-  return [...named.slice(0, 6).map((name): Target => ({ kind: "machine", name })), { kind: "search", text: t }];
+  const exact = machines.filter((m) => m.toLowerCase() === lower).map((name): Target => ({ kind: "machine", name }));
+  const task = /^t(?:ask)?\s*#?(\d+)$/i.exec(t);
+  if (task) return [{ kind: "task", id: Number(task[1]) }, ...exact];
+  const number = /^#?(\d+)$/.exec(t);
+  if (number) return [{ kind: "job", id: Number(number[1]) }, { kind: "task", id: Number(number[1]) }, ...exact];
+  const containing = machines.filter((m) => m.toLowerCase().includes(lower) && m.toLowerCase() !== lower).map((name): Target => ({ kind: "machine", name }));
+  return [...[...exact, ...containing].slice(0, 6), { kind: "search", text: t }];
 }
 
 /** The "Go to" box in the header: a job, a task or a machine by its number or name. */
@@ -43,10 +42,10 @@ export function GoTo({ onDone }: { onDone?: () => void }) {
     choice.current++;
   }, [location]);
   useEffect(() => () => void choice.current++, []);
-  // Machine names are read once the box is used.
-  // Not for a job or task number, which no machine name can be; a name may start with a digit.
-  const numeric = /^#?\d+$|^t(?:ask)?\s*#?\d+$/i.test(text.trim());
-  const machines = useApiQuery<Machine[]>("/api/machines", { poll: POLL.never, enabled: text.trim() !== "" && !numeric });
+  // Machine names are read once the box holds what may be one: they have no
+  // "#" or space, so "#42" and "task 12" need none.
+  const maybeMachine = /^[^#\s]+$/.test(text.trim());
+  const machines = useApiQuery<Machine[]>("/api/machines", { poll: POLL.never, enabled: maybeMachine });
   const targets = targetsFor(text, machines.data?.map((m) => m.name) ?? []);
 
   const go = async (target: Target) => {

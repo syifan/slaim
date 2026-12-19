@@ -216,3 +216,10 @@ test("a first failure that arrives later does not switch the list a reader is in
   expect(asked().some((url) => url.includes("state=failed"))).toBe(false);
   expect(asked().at(-1)).toBe("/api/jobs/1/tasks?q=sim&limit=25&offset=25");
 });
+
+test("a task search for a literal percent escape reaches the server as typed", async () => {
+  const { asked } = serve(() => job({ pending: 1 }), () => ({ body: [task(1, {})] }));
+  renderApp(<JobDetail id="1" me={me} />, "/jobs/1?q=foo%2520bar");
+  await waitFor(() => expect(asked()).toContain("/api/jobs/1/tasks?q=foo%2520bar&limit=25"));
+  expect(screen.getByDisplayValue("foo%20bar")).toBeTruthy();
+});

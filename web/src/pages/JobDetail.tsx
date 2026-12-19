@@ -1,6 +1,6 @@
 import { Anchor, Button, CloseButton, Group, Stack, Text } from "@mantine/core";
 import { useState } from "react";
-import { Link, useSearchParams } from "wouter";
+import { Link } from "wouter";
 import { api, withQuery } from "../api/client.ts";
 import { POLL, useAction, useApiQuery, usePagedQuery } from "../api/hooks.ts";
 import type { FailureGroup, FileEntry, Job, JobProgress, Task, TaskState, User } from "../api/types.ts";
@@ -13,6 +13,7 @@ import { FileList } from "../components/FileList.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
 import { ago, count, duration, plural, resources, sameUser, size } from "../format.ts";
 import { DANGER } from "../theme.ts";
+import { useQueryParams } from "../useQueryParams.ts";
 import { TaskModal } from "./TaskModal.tsx";
 
 const PAGE_SIZE = 25;
@@ -37,7 +38,7 @@ const TASK_FILTERS: { value: TaskFilter; label: string; of: TaskState[] }[] = [
  * `failure` (one failure group, by its key), `page`; and the search being typed.
  */
 function useTaskParams(job: Job | undefined) {
-  const [params, setParams] = useSearchParams();
+  const [params, apply] = useQueryParams();
   const asked = params.get("tasks");
   // Without a filter in the address: the failed tasks if the job had failures
   // when its page opened, as those are what one wants to see first; else all.
@@ -48,16 +49,6 @@ function useTaskParams(job: Job | undefined) {
   const fallback = opened && opened.jobId === job?.id ? opened.filter : "all";
   const filter: TaskFilter = TASK_FILTERS.some((f) => f.value === asked) ? (asked as TaskFilter) : fallback;
   const q = params.get("q") ?? "";
-  const apply = (changes: Record<string, string | null>) =>
-    setParams((old) => {
-      const next = new URLSearchParams(old);
-      for (const [key, value] of Object.entries(changes)) {
-        if (value === null) next.delete(key);
-        else next.set(key, value);
-      }
-      if (!("page" in changes) && !("task" in changes)) next.delete("page");
-      return next;
-    }, { replace: true });
   const search = useSearchDraft(q, (text) => apply({ q: text || null }));
   return {
     filter,
@@ -69,9 +60,8 @@ function useTaskParams(job: Job | undefined) {
     page: Math.max(1, Number(params.get("page")) || 1),
     openTask: Number(params.get("task")) || null,
     /**
-     * Sets parameters; null removes one. Any change but of the page or the
-     * open task starts again from page 1; one that sets `q` replaces what is
-     * being typed.
+     * Sets parameters, as `useQueryParams` does; a change that sets `q`
+     * replaces what is being typed.
      */
     set: (changes: Record<string, string | null>) => {
       if ("q" in changes) search.replace(changes.q ?? "");

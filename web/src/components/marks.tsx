@@ -41,7 +41,21 @@ export const totalOf = (counts: Partial<Record<string, number>>): number => Obje
 export const UserColors = createContext<(user: string) => string>(() => "var(--s-user-rest)");
 
 export const USER_COLOR_COUNT = 6;
-export const userColor = (rank: number): string => (rank < USER_COLOR_COUNT ? `var(--s-user-${rank + 1})` : "var(--s-user-rest)");
+export const userColor = (slot: number | undefined): string => (slot === undefined ? "var(--s-user-rest)" : `var(--s-user-${slot + 1})`);
+
+/**
+ * Which color each of the top users has, given which they had before: who
+ * stays among the top keeps theirs, though their rank changes with every
+ * refresh; a newcomer takes one that became free.
+ */
+export function userSlots(previous: ReadonlyMap<string, number>, ranked: string[]): ReadonlyMap<string, number> {
+  const top = ranked.slice(0, USER_COLOR_COUNT);
+  const slots = new Map(top.filter((u) => previous.has(u)).map((u) => [u, previous.get(u)!]));
+  const taken = new Set(slots.values());
+  const free = Array.from({ length: USER_COLOR_COUNT }, (_, i) => i).filter((i) => !taken.has(i));
+  for (const u of top) if (!slots.has(u)) slots.set(u, free.shift()!);
+  return slots;
+}
 
 /** A user with their color. */
 export function UserName({ user, children = user }: { user: string; children?: ReactNode }) {

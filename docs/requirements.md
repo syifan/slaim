@@ -83,9 +83,11 @@ Items under **Deferred** are agreed to be left out of the first version.
 - Task states include pending, running, succeeded, failed (non-zero exit) and
   lost (worker unreachable). Failed tasks are not retried; they are shown on
   the website and returned by the API. Lost tasks are requeued.
-- When a task exits, the head keeps the last 500 bytes of its stderr, read in
-  the same poll that sees the exit. Failures of a job are grouped by exit code
-  and the last line of that tail.
+- When a task exits, the head keeps a text preview of its stderr, read in the
+  same poll that sees the exit: up to the last 500 bytes, decoded as UTF-8
+  (bytes that are not valid UTF-8 are replaced), or null if stderr was empty
+  or could not be read. Failures of a job are grouped by exit code and the
+  last line of that preview.
 - The API's lists are paged (`limit`, `offset`, and the total in an
   `X-Total-Count` header) and filtered on the server: jobs by state or a group
   of states (unfinished, finished, with failures), user, label, text and
@@ -108,8 +110,8 @@ There is no shared file system and no automatic sync. slaim follows the
   `~/<work directory>/users/<user>/jobs/<job>/<task>-<attempt>/`. When a user asks
   for a task's files through the API, the head reads them from the worker
   over SSH and streams them back. The head keeps no copy of them, except the
-  last 500 bytes of `stderr` of every exited task, failed or not, which it
-  reads in the same poll and stores to group failures. Users need no SSH
+  text preview of the end of `stderr` described above, which it stores for
+  failed and successful tasks alike where `stderr` could be read. Users need no SSH
   access to the head or the workers.
 - Users are expected to fetch results soon after a job finishes. Nothing is
   deleted automatically; retention and clean-up are deferred.

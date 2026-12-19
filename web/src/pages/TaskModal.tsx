@@ -9,7 +9,7 @@ import { DownloadButton, FileList } from "../components/FileList.tsx";
 import { size, when } from "../format.ts";
 
 const PREVIEW_BYTES = 64 * 1024;
-/** How much of stderr the head keeps (see the poll script). */
+/** How much of stderr the head keeps at most (see the poll script). */
 const STDERR_TAIL = 500;
 
 /**
@@ -75,7 +75,7 @@ function Details({ task }: { task: Task }) {
       {task.stderrTail && (
         <div>
           <Title order={5} mb={4}>End of stderr</Title>
-          <Text size="xs" c="dimmed" mb={4}>The last {STDERR_TAIL} bytes, kept by the head when the task exited.</Text>
+          <Text size="xs" c="dimmed" mb={4}>Up to the last {STDERR_TAIL} bytes as text, kept by the head when the task exited.</Text>
           <Code block className="mono mono-block">{task.stderrTail}</Code>
         </div>
       )}

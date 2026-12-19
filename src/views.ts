@@ -39,9 +39,16 @@ export function machineViews(store: Store, now = Date.now()): MachineView[] {
   return store.listMachines().map((m) => ({ ...m, capacity: capacity(m), ...(use.get(m.name) ?? zero()) }));
 }
 
+/** `unprobed` here: its probe has failed, so it takes no tasks until someone acts. */
+export type DownStatus = "unreachable" | "error" | "unprobed";
+
+/** Machines that are out of service; not those whose first probe is still running. */
+const isDown = (m: MachineView): m is MachineView & { status: DownStatus } =>
+  m.status === "unreachable" || m.status === "error" || (m.status === "unprobed" && m.error !== null);
+
 /** Something on the Cluster page's list of what needs attention. */
 export type Attention =
-  | { kind: "machines"; machines: { name: string; status: "unreachable" | "error"; error: string | null; lastSeen: number | null }[] }
+  | { kind: "machines"; machines: { name: string; status: DownStatus; error: string | null; lastSeen: number | null }[] }
   | ({ kind: "failures" } & FailingJob)
   | ({ kind: "waiting" } & WaitingJob)
   | ({ kind: "agent" } & AgentLogEntry);
@@ -65,7 +72,7 @@ export function clusterSummary(store: Store, now = Date.now()): ClusterSummary {
   const ready = machines.filter((m) => m.status === "ready");
   const sum = <T>(list: T[], of: (x: T) => number) => list.reduce((n, x) => n + of(x), 0);
   const users = store.usageByUser();
-  const down = machines.filter((m): m is MachineView & { status: "unreachable" | "error" } => m.status === "unreachable" || m.status === "error");
+  const down = machines.filter(isDown);
 
   const attention: Attention[] = [];
   if (down.length) {

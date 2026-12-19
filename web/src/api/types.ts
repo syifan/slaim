@@ -181,7 +181,8 @@ export interface UsageSample {
 
 export interface AttentionMachine {
   name: string;
-  status: "unreachable" | "error";
+  /** `unprobed`: its probe has failed. */
+  status: "unreachable" | "error" | "unprobed";
   error: string | null;
   lastSeen: number | null;
 }

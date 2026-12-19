@@ -211,8 +211,9 @@ A small wrapper records the exit code and samples the memory of the task's
 process group (VmHWM from `/proc` on Linux, RSS from `ps` on macOS). Memory
 limits are not enforced; the scheduler learns from the measured peaks.
 Outputs stay on the worker until someone asks for them through the API; the
-head keeps only the last 500 bytes of `stderr` of every exited task, successful
-ones included, to group failures by their last line.
+head keeps only a text preview of the end of an exited task's `stderr`, to group
+failures by their last line: up to the last 500 bytes, decoded as UTF-8, or
+nothing if `stderr` was empty or could not be read.
 
 ## Development
 
