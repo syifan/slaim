@@ -171,3 +171,20 @@ test("a refusal that arrives after its login is gone opens no dialog for the nex
   expect(screen.queryByText(/Force remove/)).toBeNull();
   expect(screen.queryByText(/That did not work/)).toBeNull();
 });
+
+test("only pages that show users ask for the cluster's summary", async () => {
+  const asked: string[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    asked.push(String(input));
+    if (String(input) === "/api/info") return json({ devMode: false, agentEnabled: true });
+    return String(input) === "/api/me" ? json(user("alice")) : json([]);
+  });
+  setToken("token-alice");
+  const account = renderWholeApp(<App />, "/account");
+  await waitFor(() => expect(asked).toContain("/api/tokens"));
+  expect(asked).not.toContain("/api/cluster/summary");
+  account.unmount();
+
+  renderWholeApp(<App />, "/jobs/1");
+  await waitFor(() => expect(asked).toContain("/api/cluster/summary"));
+});

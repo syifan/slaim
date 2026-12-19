@@ -2,6 +2,7 @@ import { screen, within } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import type { ClusterSummary } from "../api/types.ts";
 import { fakeFetch, renderApp } from "../test/render.tsx";
+import { UserColors } from "../components/marks.tsx";
 import { Cluster } from "./Cluster.tsx";
 
 const summary: ClusterSummary = {
@@ -71,4 +72,31 @@ test("a machine whose probe failed is listed with the reason, without a time it 
   renderApp(<Cluster />, "/");
   expect(await screen.findByText("1 machine unprobed")).toBeTruthy();
   expect(screen.getByText(/The probe of ghost failed: cannot reach ghost/)).toBeTruthy();
+});
+
+test("the history names who used the cluster in that time, also when it is idle now; a user has one color in both legends", async () => {
+  const sample = (i: number, cores: Record<string, number>) => ({ at: Date.now() - (3 - i) * 300_000, running: 1, waiting: 0, cores });
+  const serve = (users: ClusterSummary["users"]) =>
+    vi.stubGlobal("fetch", fakeFetch({
+      "GET /api/cluster/summary": { body: { ...summary, users, attention: [] } },
+      "GET /api/cluster/history?hours=24": { body: [sample(0, { carol: 10, dave: 90 }), sample(1, { dave: 80 })] },
+      "GET /api/machines": { body: [] },
+    }));
+  const swatches = (legend: HTMLElement) =>
+    Object.fromEntries([...legend.children].map((e) => [e.textContent!, e.querySelector<HTMLElement>("i")!.style.background]));
+
+  serve([]);
+  const idle = renderApp(<Cluster />, "/");
+  const legend = swatches(await screen.findByRole("group", { name: "Users in the chart" }));
+  expect(Object.keys(legend)).toEqual(["dave", "carol"]); // by use; nobody else used any, so no "others"
+  expect(new Set(Object.values(legend)).size).toBe(2);
+  idle.unmount();
+
+  // Carol uses the cluster now, and has the first color.
+  serve([{ user: "carol", cores: 5, gpus: 0, running: 1, waiting: 0, jobs: 1 }]);
+  renderApp(<UserColors value={new Map([["carol", 0]])}><Cluster /></UserColors>, "/");
+  const chart = swatches(await screen.findByRole("group", { name: "Users in the chart" }));
+  expect(chart).toEqual({ dave: "var(--s-user-2)", carol: "var(--s-user-1)" });
+  const bar = screen.getByRole("img", { name: "Cores in use by user" });
+  expect(within(bar).getByTitle("carol: 5").style.background).toBe("var(--s-user-1)");
 });

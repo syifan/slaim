@@ -1,14 +1,13 @@
 import { ActionIcon, Burger, Drawer, Group, Menu, Stack, Text } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { IconLogout, IconUser } from "@tabler/icons-react";
-import { useMemo, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Link, useLocation } from "wouter";
 import { POLL, useApiQuery } from "./api/hooks.ts";
 import type { ClusterSummary, User } from "./api/types.ts";
 import { ColorSchemeMenu, HuscarlLockup } from "./components/brand.tsx";
 import { GoTo } from "./components/GoTo.tsx";
-import { userColor, UserColors, userSlots } from "./components/marks.tsx";
-import { sameUser } from "./format.ts";
+import { UserColors, userSlots, type UserSlots } from "./components/marks.tsx";
 
 const NAV = [
   { href: "/", label: "Cluster" },
@@ -34,15 +33,17 @@ function Nav({ me, className, onNavigate }: { me: User; className: string; onNav
 
 /**
  * The colors of users, the same on every page: for those who use the most
- * cores now, as on the Cluster page.
+ * cores now, as on the Cluster page. Only the pages that show users keep them
+ * up to date; they are held here so that they last from page to page.
  */
-function useUserColors(): (user: string) => string {
-  const summary = useApiQuery<ClusterSummary>("/api/cluster/summary", { poll: POLL.slow });
+function useUserColors(): UserSlots {
+  const [location] = useLocation();
+  const showsUsers = isActive("/", location) || isActive("/jobs", location);
+  const summary = useApiQuery<ClusterSummary>("/api/cluster/summary", { poll: POLL.slow, enabled: showsUsers });
   const users = summary.data?.users;
-  const [assigned, setAssigned] = useState<{ users: typeof users; slots: ReturnType<typeof userSlots> }>({ users: undefined, slots: new Map() });
+  const [assigned, setAssigned] = useState<{ users: typeof users; slots: UserSlots }>({ users: undefined, slots: new Map() });
   if (users && users !== assigned.users) setAssigned({ users, slots: userSlots(assigned.slots, users.map((u) => u.user)) });
-  const { slots } = assigned;
-  return useMemo(() => (user: string) => userColor([...slots].find(([u]) => sameUser(u, user))?.[1]), [slots]);
+  return assigned.slots;
 }
 
 /** The frame around every page: a bar with the pages, the Go to box and the account; a drawer on small screens. */

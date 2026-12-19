@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   token TEXT NOT NULL,             -- handed to the job's tasks; grants read access to its inputs only
   held INTEGER NOT NULL DEFAULT 0,
   cancelled INTEGER NOT NULL DEFAULT 0,
+  lastPlacedAt INTEGER,            -- when a task of the job was last placed; stays when that attempt is lost
   longWaitNotifiedAt INTEGER,
   createdAt INTEGER NOT NULL
 );
@@ -221,6 +222,7 @@ export interface Job {
   token: string;
   held: boolean;
   cancelled: boolean;
+  lastPlacedAt: number | null;
   longWaitNotifiedAt: number | null;
   createdAt: number;
 }
@@ -914,12 +916,15 @@ export class Store {
 
   /** The scheduler chose `machine` for a waiting task. False if the task is no longer waiting. */
   placeTask(id: number, machine: string): boolean {
-    return (
-      this.run(
+    return this.transaction(() => {
+      const now = Date.now();
+      const placed = this.run(
         `UPDATE tasks SET state = 'running', machine = ?, placedAt = ?, startedAt = NULL, peakMemoryMb = NULL WHERE id = ? AND state IN ${WAITING}`,
-        machine, Date.now(), id,
-      ).changes > 0
-    );
+        machine, now, id,
+      ).changes > 0;
+      if (placed) this.run("UPDATE jobs SET lastPlacedAt = ? WHERE id = (SELECT jobId FROM tasks WHERE id = ?)", now, id);
+      return placed;
+    });
   }
 
   /** The worker confirmed that the task's process exists. */
@@ -988,10 +993,9 @@ export class Store {
     const cutoff = Date.now() - waitMs;
     const ids = this.all<{ id: number }>(
       `SELECT j.id FROM jobs j
-       WHERE j.held = 0 AND j.cancelled = 0 AND j.createdAt < ?1
+       WHERE j.held = 0 AND j.cancelled = 0 AND coalesce(j.lastPlacedAt, j.createdAt) < ?1
          AND coalesce(j.longWaitNotifiedAt, 0) < ?1
-         AND EXISTS (SELECT 1 FROM tasks WHERE jobId = j.id AND state IN ${WAITING})
-         AND coalesce((SELECT max(placedAt) FROM tasks WHERE jobId = j.id), 0) < ?1`,
+         AND EXISTS (SELECT 1 FROM tasks WHERE jobId = j.id AND state IN ${WAITING})`,
       cutoff,
     ).map((r) => r.id);
     for (const id of ids) this.run("UPDATE jobs SET longWaitNotifiedAt = ? WHERE id = ?", Date.now(), id);
@@ -1140,7 +1144,7 @@ export class Store {
     return this.all<WaitingJob>(
       `SELECT jobs.id AS jobId, user, name, intent, cores, memoryMb, gpus,
          (SELECT count(*) FROM tasks WHERE jobId = jobs.id AND state IN ${WAITING}) AS waiting,
-         coalesce((SELECT max(placedAt) FROM tasks WHERE jobId = jobs.id), createdAt) AS since
+         coalesce(lastPlacedAt, createdAt) AS since
        FROM jobs WHERE longWaitNotifiedAt > since AND ${JOB_STATE_SQL.pending} ORDER BY since LIMIT ?`,
       limit,
     );

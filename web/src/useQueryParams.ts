@@ -42,3 +42,9 @@ export function useQueryParams(): [URLSearchParams, (changes: Record<string, str
   };
   return [params, set];
 }
+
+/** The page of a list the address asks for, from 1; anything that is no page number, or too large for an offset, is the first. */
+export function pageOf(params: URLSearchParams, pageSize: number): number {
+  const page = Number(params.get("page"));
+  return page >= 1 && Number.isSafeInteger(page) && Number.isSafeInteger(page * pageSize) ? page : 1;
+}

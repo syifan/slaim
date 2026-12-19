@@ -9,7 +9,7 @@ import { DataTable } from "../components/DataTable.tsx";
 import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
 import { ago, cores, count, resources } from "../format.ts";
-import { useQueryParams } from "../useQueryParams.ts";
+import { pageOf, useQueryParams } from "../useQueryParams.ts";
 
 const PAGE_SIZE = 25;
 /** Finished jobs and jobs with failures are shown for this many days, as the title says. */
@@ -60,7 +60,7 @@ export function Jobs({ me }: { me: User }) {
   const user = params.get("user") ?? "";
   const label = params.get("label") ?? "";
   const q = params.get("q") ?? "";
-  const page = Math.max(1, Number(params.get("page")) || 1);
+  const page = pageOf(params, PAGE_SIZE);
 
   const search = useSearchDraft(q, (text) => set({ q: text }));
   const where = { user, label, q };

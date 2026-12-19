@@ -9,7 +9,7 @@ import { Jobs } from "./Jobs.tsx";
 const me: User = { login: "me", isAdmin: false, quotaCores: null, createdAt: 0 };
 const job = (id: number, user: string, state: Job["state"], name: string): Job => ({
   id, user, name, state, intent: "", priority: 0, cores: 2, memoryMb: 4096, gpus: 0, diskMb: 0, os: null, arch: null, labels: [],
-  held: false, cancelled: false, longWaitNotifiedAt: null, createdAt: 1_800_000_000_000, taskCounts: { [state === "held" ? "pending" : state]: 3 },
+  held: false, cancelled: false, lastPlacedAt: null, longWaitNotifiedAt: null, createdAt: 1_800_000_000_000, taskCounts: { [state === "held" ? "pending" : state]: 3 },
 });
 const mine = job(1, "me", "running", "fir sweep");
 const theirs = job(2, "alice", "succeeded", "training");
@@ -196,4 +196,11 @@ test("leaving a filter unchanged keeps the page; changing it starts from the fir
   await userEvent.tab();
   expect(await screen.findByRole("link", { name: "training" })).toBeTruthy();
   expect(asked(fetch)).toContain("/api/jobs?user=alice&state=unfinished&limit=25");
+});
+
+test("an address with an impossible page shows the first one", async () => {
+  const fetch = serve();
+  renderApp(<Jobs me={me} />, "/jobs?page=Infinity");
+  expect(await screen.findByRole("link", { name: "fir sweep" })).toBeTruthy();
+  expect(asked(fetch)).toContain("/api/jobs?state=unfinished&limit=25");
 });

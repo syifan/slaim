@@ -1,5 +1,5 @@
 import { Stack, Tooltip } from "@mantine/core";
-import { useContext } from "react";
+import { useContext, useState } from "react";
 import { Link } from "wouter";
 import { withQuery } from "../api/client.ts";
 import { POLL, useApiQuery } from "../api/hooks.ts";
@@ -7,7 +7,7 @@ import type { Attention, ClusterSummary, Machine, UsageSample, UserUsage } from 
 import { QueryError } from "../components/bits.tsx";
 import { StackedArea, type Series } from "../components/charts.tsx";
 import { DataTable } from "../components/DataTable.tsx";
-import { Kpi, SegmentBar, USER_COLOR_COUNT, UserColors, UserName } from "../components/marks.tsx";
+import { Kpi, SegmentBar, colorOfUser, USER_COLOR_COUNT, UserColors, UserName, userSlotsLike, type UserSlots } from "../components/marks.tsx";
 import { ago, clock, cores, count, duration, memory, plural, resources } from "../format.ts";
 
 /** The summary and the machines change with every poll of the workers, every 10 s by default. */
@@ -177,12 +177,36 @@ function Users({ users }: { users: UserUsage[] }) {
   );
 }
 
+/**
+ * The history as a chart's series: the users who used the most cores over
+ * these samples by name, whether or not they use any now, and everyone else
+ * as one.
+ */
+function useHistorySeries(samples: UsageSample[] | undefined): Series[] {
+  const current = useContext(UserColors);
+  const [shown, setShown] = useState<{ samples: typeof samples; current: UserSlots; top: string[]; slots: UserSlots }>({ samples: undefined, current, top: [], slots: new Map() });
+  if (samples && (samples !== shown.samples || current !== shown.current)) {
+    const used = new Map<string, number>();
+    for (const x of samples) for (const [user, c] of Object.entries(x.cores)) if (c > 0) used.set(user, (used.get(user) ?? 0) + c);
+    const top = [...used].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([user]) => user).slice(0, USER_COLOR_COUNT);
+    setShown({ samples, current, top, slots: userSlotsLike(current, shown.slots, top) });
+  }
+  if (!samples) return [];
+  const named = new Set(shown.top);
+  const others = samples.map((x) => Object.entries(x.cores).reduce((n, [user, c]) => n + (named.has(user) ? 0 : c), 0));
+  return [
+    ...shown.top.map((user) => ({ key: user, label: user, color: colorOfUser(shown.slots, user), values: samples.map((x) => x.cores[user] ?? 0) })),
+    ...(others.some((c) => c > 0) ? [{ key: "", label: "others", color: "var(--s-user-rest)", values: others }] : []),
+  ];
+}
+
 /** The cluster at a glance: how busy, who uses it, the last day, every machine, and what needs attention. */
 export function Cluster() {
   const summary = useApiQuery<ClusterSummary>("/api/cluster/summary", { poll: REFRESH });
   const history = useApiQuery<UsageSample[]>("/api/cluster/history?hours=24", { poll: POLL.slow });
   const machines = useApiQuery<Machine[]>("/api/machines", { poll: REFRESH });
-  const colorOf = useContext(UserColors);
+  const slots = useContext(UserColors);
+  const series = useHistorySeries(history.data);
   const broken = [summary, history, machines].find((q) => q.error);
 
   const s = summary.data;
@@ -193,20 +217,10 @@ export function Cluster() {
   const others = s.users.slice(USER_COLOR_COUNT);
   const othersCores = others.reduce((n, u) => n + u.cores, 0);
   const idle = Math.max(0, s.cores.capacity - s.cores.used);
-  const shares = [...top.map((u) => ({ value: u.cores, color: colorOf(u.user), label: u.user })), { value: othersCores, color: "var(--s-user-rest)", label: `${others.length} others` }];
+  const shares = [...top.map((u) => ({ value: u.cores, color: colorOfUser(slots, u.user), label: u.user })), { value: othersCores, color: "var(--s-user-rest)", label: `${others.length} others` }];
 
   const samples = history.data ?? [];
   const now = Date.now();
-  const isTop = new Set(top.map((u) => u.user));
-  const series: Series[] = [
-    ...top.map((u) => ({ key: u.user, label: u.user, color: colorOf(u.user), values: samples.map((x) => x.cores[u.user] ?? 0) })),
-    {
-      key: "others",
-      label: "others",
-      color: "var(--s-user-rest)",
-      values: samples.map((x) => Object.entries(x.cores).reduce((n, [user, c]) => n + (isTop.has(user) ? 0 : c), 0)),
-    },
-  ];
 
   return (
     <Stack gap={0}>

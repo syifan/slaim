@@ -315,6 +315,30 @@ describe("cluster summary and history", () => {
     expect(await waiting()).toMatchObject([{ jobId: 1, waiting: 1 }]);
   });
 
+  it("takes a lost placement as the end of the wait a job was reported for", async () => {
+    const c = testCluster({ monitor: { longWaitMinutes: 0.0001, unreachableAfterPolls: 1 } });
+    const waiting = async () => (await c.api("alice", "GET", "/api/cluster/summary")).body.attention.filter((a: { kind: string }) => a.kind === "waiting");
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    await new Promise((r) => setTimeout(r, 20));
+    await c.tick();
+    expect(await waiting()).toHaveLength(1);
+
+    c.slaim.store.setParam("monitor", { longWaitMinutes: 60, unreachableAfterPolls: 1 });
+    await c.addMachine("m1", { cores: 4 });
+    await c.tick();
+    const placedAt = c.slaim.store.getTask(1)!.placedAt!;
+    c.executor.workers.get("m1")!.reachable = false;
+    await c.tick();
+    expect(c.slaim.store.getTask(1)).toMatchObject({ state: "lost", placedAt: null });
+    expect(await waiting()).toEqual([]);
+
+    // The next report, and the time waited, count from that placement.
+    expect(c.slaim.store.takeLongWaitingJobs(60_000)).toEqual([]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(c.slaim.store.takeLongWaitingJobs(5)).toEqual([1]);
+    expect(await waiting()).toMatchObject([{ jobId: 1, since: placedAt }]);
+  });
+
   it("samples use every few minutes, serves it and forgets old samples", async () => {
     const c = testCluster();
     await c.addMachine("m1", { cores: 4 });

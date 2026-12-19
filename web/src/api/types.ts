@@ -104,6 +104,8 @@ export interface Job {
   labels: string[];
   held: boolean;
   cancelled: boolean;
+  /** When a task of the job was last placed on a machine, also if that attempt was lost. */
+  lastPlacedAt: number | null;
   longWaitNotifiedAt: number | null;
   createdAt: number;
   state: JobState;

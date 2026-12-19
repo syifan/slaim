@@ -2,7 +2,7 @@
 import { Button, Group } from "@mantine/core";
 import { createContext, useEffect, useContext, type ReactNode } from "react";
 import type { TaskState } from "../api/types.ts";
-import { count } from "../format.ts";
+import { count, sameUser } from "../format.ts";
 import { TONE_COLOR, toneOf } from "../theme.ts";
 
 /** One segment of a bar: a share of the total, in a color. */
@@ -33,36 +33,55 @@ export const taskSegments = (counts: Partial<Record<TaskState, number>>): Segmen
 
 export const totalOf = (counts: Partial<Record<string, number>>): number => Object.values(counts).reduce<number>((n, c) => n + (c ?? 0), 0);
 
+/** Which of the user colors each user has who has one. */
+export type UserSlots = ReadonlyMap<string, number>;
+
 /**
- * The colors of users: the five or six who use the most cores now each have
- * one, everyone else shares a pale one. Pages under one provider color a user
- * the same everywhere.
+ * The colors of users: the few who use the most cores now each have one,
+ * everyone else shares a pale one. Pages under one provider color a user the
+ * same everywhere.
  */
-export const UserColors = createContext<(user: string) => string>(() => "var(--s-user-rest)");
+export const UserColors = createContext<UserSlots>(new Map());
 
 export const USER_COLOR_COUNT = 6;
-export const userColor = (slot: number | undefined): string => (slot === undefined ? "var(--s-user-rest)" : `var(--s-user-${slot + 1})`);
+const userColor = (slot: number | undefined): string => (slot === undefined ? "var(--s-user-rest)" : `var(--s-user-${slot + 1})`);
+
+export const colorOfUser = (slots: UserSlots, user: string): string => userColor([...slots].find(([u]) => sameUser(u, user))?.[1]);
 
 /**
  * Which color each of the top users has, given which they had before: who
  * stays among the top keeps theirs, though their rank changes with every
- * refresh; a newcomer takes one that became free.
+ * refresh; a newcomer takes a free one, if possible one nobody had.
  */
-export function userSlots(previous: ReadonlyMap<string, number>, ranked: string[]): ReadonlyMap<string, number> {
+export function userSlots(previous: UserSlots, ranked: string[]): UserSlots {
   const top = ranked.slice(0, USER_COLOR_COUNT);
   const slots = new Map(top.filter((u) => previous.has(u)).map((u) => [u, previous.get(u)!]));
   const taken = new Set(slots.values());
   const free = Array.from({ length: USER_COLOR_COUNT }, (_, i) => i).filter((i) => !taken.has(i));
+  const had = new Set(previous.values());
+  free.sort((a, b) => Number(had.has(a)) - Number(had.has(b)));
   for (const u of top) if (!slots.has(u)) slots.set(u, free.shift()!);
   return slots;
 }
 
+/**
+ * The same for another list of top users, e.g. those of the last day: who
+ * has a color now (`current`) has it here too, the others keep the one they
+ * had here (`previous`) unless it is now somebody's of this list.
+ */
+export function userSlotsLike(current: UserSlots, previous: UserSlots, ranked: string[]): UserSlots {
+  const top = new Set(ranked.slice(0, USER_COLOR_COUNT));
+  const taken = new Set([...current].filter(([u]) => top.has(u)).map(([, slot]) => slot));
+  const kept = [...previous].filter(([u, slot]) => top.has(u) && !taken.has(slot));
+  return userSlots(new Map([...kept, ...current]), ranked);
+}
+
 /** A user with their color. */
 export function UserName({ user, children = user }: { user: string; children?: ReactNode }) {
-  const colorOf = useContext(UserColors);
+  const slots = useContext(UserColors);
   return (
     <span style={{ whiteSpace: "nowrap" }}>
-      <span className="swatch" style={{ background: colorOf(user), marginRight: 7 }} />
+      <span className="swatch" style={{ background: colorOfUser(slots, user), marginRight: 7 }} />
       {children}
     </span>
   );

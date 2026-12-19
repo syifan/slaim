@@ -46,7 +46,8 @@ function runsOf(times: number[], sampleMs: number): number[][] {
  * Areas stacked from the bottom, one per series, against the left axis; and
  * a dashed line against the right axis, e.g. tasks waiting. Samples sit at
  * their time within the window from `from` to `to`; where none were taken
- * (the head was down), the chart is left empty.
+ * (the head was down), the chart is left empty. A legend below names the
+ * series.
  */
 export function StackedArea({ times, series, line, lineLabel, capacity, empty, from, to, sampleMs }: {
   times: number[];
@@ -128,6 +129,9 @@ export function StackedArea({ times, series, line, lineLabel, capacity, empty, f
           </text>
         ))}
       </svg>
+      <div className="keys" role="group" aria-label="Users in the chart">
+        {series.map((s) => <span key={s.key}><i className="swatch" style={{ background: s.color }} />{s.label}</span>)}
+      </div>
     </div>
   );
 }

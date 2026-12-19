@@ -9,7 +9,7 @@ import { JobDetail } from "./JobDetail.tsx";
 const me: User = { login: "me", isAdmin: false, quotaCores: null, createdAt: 0 };
 const job = (counts: Job["taskCounts"], name = "sweep"): Job => ({
   id: 1, user: "me", name, state: "running", intent: "", priority: 0, cores: 1, memoryMb: 512, gpus: 0, diskMb: 0, os: null, arch: null, labels: [],
-  held: false, cancelled: false, longWaitNotifiedAt: null, createdAt: 1, taskCounts: counts,
+  held: false, cancelled: false, lastPlacedAt: null, longWaitNotifiedAt: null, createdAt: 1, taskCounts: counts,
 });
 const task = (id: number, change: Partial<Task>): Task => ({
   id, jobId: 1, idx: id, command: `./sim ${id}`, env: {}, fingerprint: "./sim", state: "pending", machine: null, attempt: 0,

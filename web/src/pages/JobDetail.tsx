@@ -13,7 +13,7 @@ import { FileList } from "../components/FileList.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
 import { ago, count, duration, plural, resources, sameUser, size } from "../format.ts";
 import { DANGER } from "../theme.ts";
-import { useQueryParams } from "../useQueryParams.ts";
+import { pageOf, useQueryParams } from "../useQueryParams.ts";
 import { TaskModal } from "./TaskModal.tsx";
 
 const PAGE_SIZE = 25;
@@ -57,7 +57,7 @@ function useTaskParams(job: Job | undefined) {
     machine: params.get("machine") || undefined,
     /** A failure group's key: the address holds no task output. */
     failure: params.get("failure") || undefined,
-    page: Math.max(1, Number(params.get("page")) || 1),
+    page: pageOf(params, PAGE_SIZE),
     openTask: Number(params.get("task")) || null,
     /**
      * Sets parameters, as `useQueryParams` does; a change that sets `q`
