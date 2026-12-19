@@ -227,7 +227,7 @@ Source layout:
 | --- | --- |
 | `src/scheduler.ts` | The deterministic scheduler, a pure function from state to placements. |
 | `src/dispatcher.ts` | Feeds the scheduler from the database and starts the placed tasks. |
-| `src/monitor.ts` | Polls workers: finished and lost tasks, memory peaks, load. |
+| `src/monitor.ts` | Polls workers, each on its own: finished and lost tasks, memory peaks, load. |
 | `src/executor/` | What the head does on workers: `SshExecutor`, the sh scripts it runs, `FakeExecutor`. |
 | `src/policy/` | Event filter and coalescing, the agent and its tools. |
 | `src/api.ts`, `src/auth.ts` | REST API, GitHub device flow and tokens. |
