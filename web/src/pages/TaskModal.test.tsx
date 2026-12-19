@@ -6,7 +6,7 @@ import { TaskModal } from "./TaskModal.tsx";
 
 const task = (change: Partial<Task>): Task => ({
   id: 7, jobId: 1, idx: 0, command: "./sim", env: {}, fingerprint: "./sim", state: "running", machine: "marin-1", attempt: 1,
-  exitCode: null, peakMemoryMb: null, placedAt: 1, startedAt: 2, finishedAt: null, ...change,
+  exitCode: null, peakMemoryMb: null, placedAt: 1, startedAt: 2, finishedAt: null, stderrTail: null, errorLine: null, failureKey: null, ...change,
 });
 
 test("the output shown is that of the task's current attempt, and is read again when the task ends", async () => {

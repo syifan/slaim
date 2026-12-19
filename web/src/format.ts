@@ -23,3 +23,41 @@ export const pageWithin = (wanted: number, total: number, pageSize: number): num
 
 /** GitHub logins are case-insensitive. */
 export const sameUser = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
+
+/** A count with thousands separators: 12,480. */
+export const count = (n: number): string => Math.round(n).toLocaleString("en-US");
+/** An amount of cores, which may be a fraction: "0.25", "1,234.5". Counts of tasks or machines use `count`. */
+export const cores = (n: number): string => (Math.round(n * 100) / 100).toLocaleString("en-US", { maximumFractionDigits: 2 });
+
+/** A length of time, roughly: 45 s, 12 min, 3 h, 2 d; "3.5 h" below ten hours. */
+export function duration(ms: number): string {
+  const s = ms / 1000;
+  if (s < 60) return `${Math.max(0, Math.round(s))} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  const h = s / 3600;
+  if (h < 10) return `${Math.round(h * 10) / 10} h`;
+  if (h < 48) return `${Math.round(h)} h`;
+  return `${Math.round(h / 24)} d`;
+}
+
+/** How long ago: "just now", "12 min ago", "3 h ago", or the date for anything over a week. */
+export function ago(ms: number | null | undefined, now = Date.now()): string {
+  if (!ms) return "";
+  const passed = now - ms;
+  if (passed < 45_000) return "just now";
+  if (passed > 7 * 86_400_000) return new Date(ms).toLocaleDateString(undefined, { dateStyle: "medium" });
+  return `${duration(passed)} ago`;
+}
+
+/** A time of day, or with the date when it is not today. */
+export function clock(ms: number, now = Date.now()): string {
+  const d = new Date(ms);
+  const today = new Date(now).toDateString() === d.toDateString();
+  return today ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+/** Memory in the largest fitting unit: 512 MB, 3.2 GB, 41.2 TB. */
+export const memory = (mb: number): string => (mb >= 1024 ** 2 ? `${Math.round((mb / 1024 ** 2) * 10) / 10} TB` : size(mb));
+
+/** "1 task", "2 tasks". */
+export const plural = (n: number, one: string, many = `${one}s`): string => `${count(n)} ${n === 1 ? one : many}`;

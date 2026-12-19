@@ -235,7 +235,7 @@ export class Monitor {
       // A task too short to be sampled used next to nothing.
       if (status.peakMemoryMb !== null || status.state === "exited") this.store.recordTaskPeak(task.id, status.peakMemoryMb ?? 0);
       if (status.state === "exited") {
-        this.store.finishTask(task.id, status.exitCode);
+        this.store.finishTask(task.id, status.exitCode, status.stderrTail);
         this.emit({
           type: "task_finished",
           taskId: task.id,

@@ -1,4 +1,5 @@
 import { Readable } from "node:stream";
+import { STDERR_TAIL_BYTES } from "./scripts.ts";
 import type { Executor, OutputFile, PollResult, ProbeResult, Target, TaskSpec, TaskStatus } from "./types.ts";
 
 interface FakeTask {
@@ -51,12 +52,14 @@ export class FakeExecutor implements Executor {
     return undefined;
   }
 
-  /** Ends a running task. */
+  /** Ends a running task, which leaves `files`; the end of a `stderr` among them is reported as a real worker does. */
   finish(runDir: string, exitCode: number, peakMemoryMb: number | null = null, files: Record<string, string> = {}): void {
     const t = this.task(runDir);
     if (!t) throw new Error(`no task ${runDir}`);
-    t.status = { state: "exited", exitCode, peakMemoryMb };
     for (const [path, content] of Object.entries(files)) t.files.set(path, content);
+    const stderr = t.files.get("stderr");
+    const stderrTail = stderr ? Buffer.from(stderr).subarray(-STDERR_TAIL_BYTES).toString("utf8") : null;
+    t.status = { state: "exited", exitCode, peakMemoryMb, stderrTail };
   }
 
   async probe(target: Target): Promise<ProbeResult> {

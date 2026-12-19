@@ -28,7 +28,7 @@ export function snapshot(store: Store) {
         measuredLoad: m.load1,
       };
     }),
-    activeJobs: store.listJobs({ active: true, limit: 200 }).map((j) => ({
+    activeJobs: store.listJobs({ state: "unfinished", limit: 200 }).map((j) => ({
       id: j.id,
       user: j.user,
       name: j.name,

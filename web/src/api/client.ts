@@ -67,6 +67,20 @@ export async function api<T>(method: string, path: string, body?: unknown, signa
   return (await (await send(method, path, body, signal)).json()) as T;
 }
 
+/** One page of a list, and how many items the whole list has (the `X-Total-Count` header). */
+export interface Paged<T> {
+  items: T[];
+  total: number;
+}
+
+/** Calls a paged list of the API. */
+export async function apiPage<T>(path: string, signal?: AbortSignal): Promise<Paged<T>> {
+  const res = await send("GET", path, undefined, signal);
+  const items = (await res.json()) as T[];
+  const total = Number(res.headers.get("x-total-count") ?? items.length);
+  return { items, total };
+}
+
 export const getText = async (path: string, signal?: AbortSignal): Promise<string> => (await send("GET", path, undefined, signal)).text();
 
 /** A path with a query string; parameters that are undefined, empty or false are left out. */

@@ -38,6 +38,12 @@ known user. Never use it in a deployment.
 During development, `npm run dev` restarts the head on changes (Node runs the
 TypeScript directly, with `./data` as the data directory) and `npm run dev:web` serves the site with hot reload.
 
+`npm run demo` fills a new data directory with a cluster at scale (200 fake
+machines, about 40 users and 2,500 jobs, one of them with 100,000 tasks, and
+a day of use) and serves it with fake workers at http://127.0.0.1:8420, in
+dev mode (log in as `admin`). `npm run perf` times the API calls of the
+website's pages against the same data.
+
 ## Deployment
 
 ### 1. Head
@@ -204,7 +210,10 @@ captured there.
 A small wrapper records the exit code and samples the memory of the task's
 process group (VmHWM from `/proc` on Linux, RSS from `ps` on macOS). Memory
 limits are not enforced; the scheduler learns from the measured peaks.
-Outputs stay on the worker until someone asks for them through the API.
+Outputs stay on the worker until someone asks for them through the API; the
+head keeps only a text preview of the end of an exited task's `stderr`, to group
+failures by their last line: up to the last 500 bytes, decoded as UTF-8, or
+nothing if `stderr` was empty or could not be read.
 
 ## Development
 

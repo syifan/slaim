@@ -177,8 +177,9 @@ test("an admin changes a machine's SSH settings on the Machines page; the server
       refuse ? json({ error: "marin-1 still has 2 tasks running or waiting to be killed." }, 409) : json({ ...machine, sshUser: "runner", workDir: "work/slaim" }),
   });
   renderApp(<Machines me={user(true)} />, "/machines");
-  expect(await screen.findByText("slaim@marin-1:~/slaim")).toBeTruthy();
-  await userEvent.click(screen.getByRole("button", { name: "SSH settings of marin-1" }));
+  expect(await screen.findByTitle("slaim@marin-1:~/slaim")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Actions for marin-1" }));
+  await userEvent.click(await screen.findByRole("menuitem", { name: "SSH settings" }));
   const dialog = await screen.findByRole("dialog");
   await userEvent.clear(within(dialog).getByLabelText("SSH user"));
   await userEvent.type(within(dialog).getByLabelText("SSH user"), "runner");
@@ -195,9 +196,21 @@ test("an admin changes a machine's SSH settings on the Machines page; the server
   expect(writes.at(-1)).toEqual({ path: "POST /api/admin/machines/marin-1/ssh", body: { sshUser: "runner", workDir: "work/slaim" } });
 });
 
-test("other users see no SSH settings button", async () => {
+test("other users see no machine actions", async () => {
   serve({ "GET /api/machines": () => json([machine]) });
   renderApp(<Machines me={user(false)} />, "/machines");
-  expect(await screen.findByText("slaim@marin-1:~/slaim")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "SSH settings of marin-1" })).toBeNull();
+  expect(await screen.findByTitle("slaim@marin-1:~/slaim")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Actions for marin-1" })).toBeNull();
+});
+
+test("reservations and the memory check that cannot be read say so instead of vanishing", async () => {
+  serve({
+    "GET /api/machines": () => json([machine]),
+    "GET /api/reservations": () => json({ error: "reservations are down" }, 403),
+    "GET /api/memory": () => json({ error: "memory check is down" }, 403),
+  });
+  renderApp(<Machines me={user(false)} />, "/machines");
+  expect(await screen.findByText("reservations are down")).toBeTruthy();
+  expect(await screen.findByText("memory check is down")).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Reservations" })).toBeTruthy();
 });

@@ -1,7 +1,9 @@
 /**
  * The HUSCARL brand ("Ocean & Amber", https://huscarl.studio/branding) as a
  * Mantine theme. The five brand colors, the site ink and white are the whole
- * system: every other value here is a tint, shade or mix of those.
+ * system: every other value here is a tint, shade or mix of those. The one
+ * exception is the status marks: succeeded is green and failed is red
+ * (STATUS), on dots and bars and in failure counts, nowhere else.
  */
 import { createTheme, virtualColor, type CSSVariablesResolver, type MantineColorsTuple } from "@mantine/core";
 
@@ -21,6 +23,16 @@ const brand: MantineColorsTuple = ["#eef7fb", "#ddeff8", "#bbdff0", BRAND.skyBlu
 const gray: MantineColorsTuple = ["#f8f8f8", "#f1f1f1", "#e5e4e6", "#d6d6d8", "#bebec1", "#9b9a9f", "#6b6a72", "#53515a", "#3b3944", "#23212d"];
 /** Ink with less and less white; 7 is the ink itself, the dark background. */
 const dark: MantineColorsTuple = ["#e2e2e4", "#c1c0c4", "#9f9fa4", "#74737b", "#494852", "#36353f", "#23212d", BRAND.ink, "#0c0b14", "#08070e"];
+
+/** The status exception to the palette, with lighter variants that read on the dark theme. */
+export const STATUS = {
+  ok: "#3f8f5a",
+  fail: "#c8443a",
+  okOnDark: "#5fb37a",
+  failOnDark: "#e06a5f",
+} as const;
+
+export const FONT = "'Public Sans', system-ui, -apple-system, 'Segoe UI', sans-serif";
 
 export const theme = createTheme({
   // The ambers are accents with one usable value each, so they are not
@@ -43,10 +55,21 @@ export const theme = createTheme({
   // better; the threshold puts Deep Space Blue on Blue Green and lighter.
   autoContrast: true,
   luminanceThreshold: 0.25,
-  defaultRadius: "md",
+  defaultRadius: "sm",
   cursorType: "pointer",
+  fontFamily: FONT,
   fontFamilyMonospace: "ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace",
-  headings: { fontWeight: "600" },
+  // Dense: tables of hundreds of rows are the main thing on most pages.
+  fontSizes: { xs: "0.75rem", sm: "0.8125rem", md: "0.875rem", lg: "1rem", xl: "1.125rem" },
+  headings: {
+    fontFamily: FONT,
+    fontWeight: "700",
+    sizes: {
+      h1: { fontSize: "2.125rem", lineHeight: "1.1", fontWeight: "800" },
+      h2: { fontSize: "1.0625rem", lineHeight: "1.3" },
+      h3: { fontSize: "0.9375rem", lineHeight: "1.3" },
+    },
+  },
 });
 
 /** Buttons that destroy something, and failure notifications: Tiger Orange, with Deep Space Blue text. */
@@ -67,18 +90,18 @@ export const cssVariables: CSSVariablesResolver = () => ({
 });
 
 /**
- * The meaning of a state, and the chip or bar color that shows it. Each
- * background carries its own text color, so a chip reads the same on both
- * themes; only the neutral one follows the theme (see app.css).
+ * The meaning of a state, and the color of the dot or bar that shows it.
+ * The text next to a mark keeps the normal text color; the marks follow the
+ * theme through variables (see app.css).
  */
 export type Tone = "active" | "good" | "neutral" | "warning" | "bad";
 
 export const TONE_COLOR: Record<Tone, string> = {
-  active: BRAND.skyBlue,
-  good: BRAND.blueGreen,
-  neutral: "var(--slaim-neutral-bg)",
-  warning: BRAND.amberFlame,
-  bad: BRAND.tigerOrange,
+  active: "var(--s-run)",
+  good: "var(--s-ok)",
+  neutral: "var(--s-neutral)",
+  warning: "var(--s-warn)",
+  bad: "var(--s-fail)",
 };
 
 const TONES: Record<string, Tone> = {

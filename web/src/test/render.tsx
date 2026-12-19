@@ -6,9 +6,13 @@ import { memoryLocation } from "wouter/memory-location";
 import { createQueryClient } from "../api/hooks.ts";
 import { Providers } from "../Providers.tsx";
 
-/** Renders inside the app's providers, at `path`. Also returns the query client, to refetch at will. */
+/**
+ * Renders inside the app's providers, at `path`. Also returns the query
+ * client, to refetch at will, and `navigate`, to change the address as a link
+ * elsewhere on the page would.
+ */
 export function renderApp(ui: ReactElement, path = "/") {
-  const { hook, searchHook } = memoryLocation({ path });
+  const { hook, searchHook, navigate } = memoryLocation({ path });
   const queryClient = createQueryClient();
   const view = render(
     <Providers env="test">
@@ -17,7 +21,7 @@ export function renderApp(ui: ReactElement, path = "/") {
       </QueryClientProvider>
     </Providers>,
   );
-  return { ...view, queryClient };
+  return { ...view, queryClient, navigate };
 }
 
 /** Renders the whole app, which brings its own query client, at `path`. */
@@ -30,10 +34,17 @@ export function renderWholeApp(ui: ReactElement, path = "/") {
   );
 }
 
-/** A `fetch` that answers from `routes`, keyed by "METHOD /path?query"; anything else is a 404. */
-export function fakeFetch(routes: Record<string, { status?: number; body: unknown }>) {
+/**
+ * A `fetch` that answers from `routes`, keyed by "METHOD /path?query"; anything else is a 404.
+ * A list answer gets its length as `X-Total-Count` unless the route gives a `total`.
+ */
+export function fakeFetch(routes: Record<string, { status?: number; body: unknown; total?: number }>) {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const route = routes[`${init?.method ?? "GET"} ${String(input)}`] ?? { status: 404, body: { error: "not found" } };
-    return new Response(JSON.stringify(route.body), { status: route.status ?? 200, headers: { "content-type": "application/json" } });
+    const total = route.total ?? (Array.isArray(route.body) ? route.body.length : undefined);
+    return new Response(JSON.stringify(route.body), {
+      status: route.status ?? 200,
+      headers: { "content-type": "application/json", ...(total === undefined ? {} : { "x-total-count": String(total) }) },
+    });
   };
 }

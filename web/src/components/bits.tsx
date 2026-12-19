@@ -1,44 +1,44 @@
 /** Small pieces shared by the pages. */
-import { ActionIcon, Badge, Box, Button, Card, CloseButton, Code, CopyButton, Group, Paper, Progress, Stack, Text, TextInput, Title, Tooltip } from "@mantine/core";
+import { ActionIcon, Box, Button, CloseButton, Code, CopyButton, Group, Stack, Text, TextInput, Title, Tooltip } from "@mantine/core";
 import { IconCheck, IconCopy } from "@tabler/icons-react";
 import { useState, type ReactNode } from "react";
-import type { TaskState } from "../api/types.ts";
 import { TONE_COLOR, toneOf, type Tone } from "../theme.ts";
 
-/** A state as a colored chip. */
-export const StateChip = ({ state }: { state: string }) => (
-  <Badge className="chip" data-tone={toneOf(state)} radius="sm">{state}</Badge>
+/** A state: a dot in its tone, then its name. */
+export const StateChip = ({ state, label = state }: { state: string; label?: string }) => (
+  <span className="state" data-tone={toneOf(state)} style={{ "--tone": TONE_COLOR[toneOf(state)] } as React.CSSProperties}>{label}</span>
 );
 
-export const Page = ({ title, actions, children }: { title: ReactNode; actions?: ReactNode; children: ReactNode }) => (
+/** A page: its title (with an optional quieter part), actions on the right, then its content. */
+export const Page = ({ title, small, actions, children }: { title: ReactNode; small?: ReactNode; actions?: ReactNode; children: ReactNode }) => (
   <Stack gap="lg">
-    <Group justify="space-between" align="center">
+    <Group justify="space-between" align="flex-end" gap="md">
       {/* A name without spaces, such as a long job name, breaks rather than widening the page. */}
-      <Title order={2} miw={0} style={{ overflowWrap: "anywhere" }}>{title}</Title>
+      <h1 className="page-title">{title}{small && <> <small>{small}</small></>}</h1>
       {actions}
     </Group>
     {children}
   </Stack>
 );
 
-export const Section = ({ title, hint, children }: { title: string; hint?: ReactNode; children: ReactNode }) => (
-  <Card withBorder padding="md">
-    <Stack gap="sm">
-      <div>
-        <Title order={4}>{title}</Title>
-        {hint && <Text size="sm" c="dimmed">{hint}</Text>}
-      </div>
-      {children}
-    </Stack>
-  </Card>
+/** A part of a page: a heading, an optional line under it, and the content. No box around it. */
+export const Section = ({ title, hint, actions, children }: { title: string; hint?: ReactNode; actions?: ReactNode; children: ReactNode }) => (
+  <section className="section">
+    <Group justify="space-between" align="flex-end" gap="sm" className="section-head">
+      <Title order={2}>{title}</Title>
+      {actions}
+    </Group>
+    {hint ? <p className="sub">{hint}</p> : <Box h={8} />}
+    <Stack gap="sm">{children}</Stack>
+  </section>
 );
 
 /**
- * A message box. The tone colors its edge only: the text keeps the normal
- * text color, which reads on both themes.
+ * A message. The tone colors the bar on its left only: the text keeps the
+ * normal text color, which reads on both themes.
  */
 export const Notice = ({ tone = "active", title, onClose, children }: { tone?: Tone; title?: string; onClose?: () => void; children?: ReactNode }) => (
-  <Paper withBorder p="sm" role={tone === "bad" ? "alert" : "status"} style={{ borderLeft: `4px solid ${TONE_COLOR[tone]}` }}>
+  <Box role={tone === "bad" ? "alert" : "status"} p="sm" bg="var(--s-wash)" style={{ borderLeft: `4px solid ${TONE_COLOR[tone]}`, borderRadius: 2 }}>
     <Group justify="space-between" align="flex-start" wrap="nowrap" gap="xs">
       <Stack gap={4} miw={0} style={{ flex: 1 }}>
         {title && <Text fw={600} size="sm">{title}</Text>}
@@ -46,7 +46,7 @@ export const Notice = ({ tone = "active", title, onClose, children }: { tone?: T
       </Stack>
       {onClose && <CloseButton onClick={onClose} aria-label="Dismiss" />}
     </Group>
-  </Paper>
+  </Box>
 );
 
 /**
@@ -60,46 +60,6 @@ export function QueryError({ error, updatedAt }: { error: Error | null; updatedA
     <Notice tone="warning" title="Could not refresh">
       Showing data from {new Date(updatedAt).toLocaleTimeString()}. {error.message}
     </Notice>
-  );
-}
-
-interface UsageProps {
-  label: string;
-  used: number;
-  total: number;
-  format?: (n: number) => string;
-  /** For a resource that must not run out, such as memory: the bar changes color when it is nearly full. */
-  warnWhenFull?: boolean;
-}
-
-/** How much of something is in use, as a labelled bar. */
-export function Usage({ label, used, total, format = String, warnWhenFull = false }: UsageProps) {
-  const percent = total > 0 ? Math.min((used / total) * 100, 100) : 0;
-  return (
-    <div>
-      <Group justify="space-between" gap="xs">
-        <Text size="xs" c="dimmed">{label}</Text>
-        <Text size="xs">{format(used)} / {format(total)}</Text>
-      </Group>
-      <Progress value={percent} size="sm" color={TONE_COLOR[warnWhenFull && percent >= 90 ? "bad" : "good"]} aria-label={label} />
-    </div>
-  );
-}
-
-const TASK_STATES: TaskState[] = ["succeeded", "running", "pending", "lost", "failed", "cancelled"];
-
-/** A job's tasks by state: a segmented bar with the counts spelled out next to it. */
-export function TaskCounts({ counts }: { counts: Partial<Record<TaskState, number>> }) {
-  const present = TASK_STATES.filter((s) => counts[s]);
-  const total = present.reduce((n, s) => n + counts[s]!, 0);
-  const text = present.map((s) => `${counts[s]} ${s}`).join(", ");
-  return (
-    <Box miw={120}>
-      <Progress.Root size="sm" aria-label={text}>
-        {present.map((s) => <Progress.Section key={s} value={(counts[s]! / total) * 100} color={TONE_COLOR[toneOf(s)]} />)}
-      </Progress.Root>
-      <Text size="xs" c="dimmed" mt={2}>{text}</Text>
-    </Box>
   );
 }
 
@@ -138,6 +98,7 @@ interface NumberFieldProps {
   label: string;
   placeholder?: string;
   width?: number;
+  size?: "xs" | "sm";
 }
 
 /**
@@ -146,7 +107,7 @@ interface NumberFieldProps {
  * Enter) commits the edit if it differs from the server's value. An edit
  * that is not a number is dropped, with a message.
  */
-export function NumberField({ value, onCommit, onClear, label, placeholder, width = 90 }: NumberFieldProps) {
+export function NumberField({ value, onCommit, onClear, label, placeholder, width = 90, size = "sm" }: NumberFieldProps) {
   const [draft, setDraft] = useState<string | null>(null);
   const [rejected, setRejected] = useState(false);
   const shown = value === null ? "" : String(value);
@@ -173,6 +134,7 @@ export function NumberField({ value, onCommit, onClear, label, placeholder, widt
       type="number"
       step="any"
       w={width}
+      size={size}
       aria-label={label}
       placeholder={placeholder}
       value={draft ?? shown}

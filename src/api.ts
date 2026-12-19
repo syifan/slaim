@@ -11,16 +11,17 @@ import type { LanguageModel } from "ai";
 import { z } from "zod";
 import { newSecret, type Auth } from "./auth.ts";
 import { GITHUB_LOGIN, type Config } from "./config.ts";
-import { capacity, jobDir, runDir, userKey, type Job, type Machine, type Store, type Task, type User } from "./db.ts";
-import { schedulerInput, targetOf, type Dispatcher } from "./dispatcher.ts";
+import { JOB_FILTER_STATES, jobDir, runDir, userKey, type Job, type Machine, type Store, type User } from "./db.ts";
+import { targetOf, usageInput, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
 import { joinScript } from "./join.ts";
 import type { Monitor } from "./monitor.ts";
 import { emitOpenRequests, type PolicyEngine } from "./policy/engine.ts";
 import { testModel } from "./policy/model.ts";
-import { fingerprint, observedPeaks, runningUsage, scheduledMemoryMb } from "./scheduler.ts";
+import { fingerprint, observedPeaks, scheduledMemoryMb } from "./scheduler.ts";
 import { agentView, auditChanges, isSection, sshUserSchema, workDirSchema, type AgentSettings, type Settings } from "./settings.ts";
+import { clusterSummary, machineViews } from "./views.ts";
 
 export interface ApiContext {
   config: Config;
@@ -120,7 +121,43 @@ const id = (c: Context, name = "id") => {
   return n;
 };
 
-const limit = (c: Context, fallback: number) => Math.min(Math.max(Number(c.req.query("limit")) || fallback, 1), 10_000);
+/** `?limit=`: a whole number, at least 1 and at most 10,000; `fallback` when absent. */
+const limit = (c: Context, fallback: number) => {
+  const raw = c.req.query("limit");
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n)) throw new HTTPException(400, { message: "limit must be a whole number" });
+  return Math.min(Math.max(n || fallback, 1), 10_000);
+};
+
+const TASK_STATES = ["pending", "running", "succeeded", "failed", "lost", "cancelled"] as const;
+
+/** The filters of the job list; `active=true` is the older spelling of `state=unfinished`. */
+const jobQuery = z.object({
+  user: z.string().optional(),
+  active: z.string().optional(),
+  state: z.enum(JOB_FILTER_STATES).optional(),
+  label: z.string().optional(),
+  q: z.string().optional(),
+  days: z.coerce.number().positive().optional(),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+/**
+ * The filters of task lists. `failure` is a failure group's key, from the
+ * job's summary. `machine` is exact; `q` is free text.
+ */
+const taskQuery = z.object({
+  state: z.enum([...TASK_STATES, "waiting"]).optional(),
+  machine: z.string().min(1).optional(),
+  q: z.string().optional(),
+  exitCode: z.coerce.number().int().optional(),
+  failure: z.string().min(1).optional(),
+  sort: z.enum(["index", "newest", "recent"]).optional(),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+const query = <T>(c: Context, schema: z.ZodType<T>): T => parse(schema, c.req.query());
 
 /** The part of the URL path after `marker`, checked to be a plain relative path. */
 function relativePath(c: Context, marker: string): string {
@@ -237,24 +274,34 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     return c.json(store.getJobSummary(jobId), 201);
   });
 
-  app.get("/api/jobs", (c) =>
-    c.json(store.listJobs({ user: c.req.query("user"), active: c.req.query("active") === "true", limit: limit(c, 100) })),
-  );
+  /** Newest first. `X-Total-Count` says how many jobs match, for paging with `offset`. */
+  app.get("/api/jobs", (c) => {
+    const { active, offset, ...rest } = query(c, jobQuery);
+    const filter = { ...rest, state: rest.state ?? (active === "true" ? ("unfinished" as const) : undefined) };
+    c.header("X-Total-Count", String(store.countJobs(filter)));
+    return c.json(store.listJobs({ ...filter, limit: limit(c, 100), offset }));
+  });
+  /** How many jobs each group of the job list holds, under the same filters; finished jobs and jobs with failures within `days` (default 7). */
+  app.get("/api/jobs/counts", (c) => {
+    const { user, label, q, days } = query(c, jobQuery);
+    return c.json(store.jobCounts({ user, label, q }, days ?? 7));
+  });
+  app.get("/api/jobs/:id/summary", (c) => {
+    const progress = store.jobProgress(id(c));
+    if (!progress) throw new HTTPException(404, { message: "no such job" });
+    return c.json(progress);
+  });
   app.get("/api/jobs/:id", (c) => {
     const job = store.getJobSummary(id(c));
     if (!job) throw new HTTPException(404, { message: "no such job" });
     return c.json(job);
   });
-  app.get("/api/jobs/:id/tasks", (c) =>
-    c.json(
-      store.listTasks({
-        jobId: id(c),
-        state: c.req.query("state") as Task["state"] | undefined,
-        limit: limit(c, 1000),
-        offset: Number(c.req.query("offset")) || 0,
-      }),
-    ),
-  );
+  /** In submission order unless `sort` says otherwise. `X-Total-Count` says how many tasks match. */
+  app.get("/api/jobs/:id/tasks", (c) => {
+    const { sort, ...filter } = { ...query(c, taskQuery), jobId: id(c) };
+    c.header("X-Total-Count", String(store.countTasks(filter)));
+    return c.json(store.listTasks({ ...filter, order: sort, limit: limit(c, 1000) }));
+  });
   /** Releases a job that was submitted with `hold`. */
   app.post("/api/jobs/:id/start", (c) => {
     store.releaseJob(ownJob(c).id);
@@ -301,9 +348,12 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     return c.json(files.sort((a, b) => a.path.localeCompare(b.path)));
   });
 
-  app.get("/api/tasks", (c) =>
-    c.json(store.listTasks({ state: c.req.query("state") as Task["state"] | undefined, limit: limit(c, 200) })),
-  );
+  /** Tasks of all jobs, newest first unless `sort` says otherwise. `X-Total-Count` says how many match. */
+  app.get("/api/tasks", (c) => {
+    const { sort, ...filter } = query(c, taskQuery);
+    c.header("X-Total-Count", String(store.countTasks(filter)));
+    return c.json(store.listTasks({ ...filter, order: sort, limit: limit(c, 200) }));
+  });
   app.get("/api/tasks/:id", (c) => {
     const task = store.getTask(id(c));
     if (!task) throw new HTTPException(404, { message: "no such task" });
@@ -344,30 +394,14 @@ export function createApi(ctx: ApiContext): Hono<Env> {
 
   // ---- cluster state for the dashboard
 
-  /**
-   * Machines with what slaim may use of them (`capacity`) and what their
-   * running tasks hold: as declared, and `scheduledMemoryMb` as the
-   * scheduler books it after learning the tasks' real memory use.
-   */
-  const machineViews = () => {
-    const input = schedulerInput(store, Date.now());
-    const booked = runningUsage(input);
-    return store.listMachines().map((m) => {
-      const running = input.running.filter((t) => t.machine === m.name);
-      const sum = (of: (t: (typeof running)[number]) => number) => running.reduce((n, t) => n + of(t), 0);
-      return {
-        ...m,
-        capacity: capacity(m),
-        runningTasks: running.length,
-        usedCores: sum((t) => t.declared.cores),
-        usedMemoryMb: sum((t) => t.declared.memoryMb),
-        scheduledMemoryMb: sum((t) => booked.get(t.id)!.memoryMb),
-        usedGpus: sum((t) => t.declared.gpus),
-      };
-    });
-  };
-  const machineView = (m: Machine) => machineViews().find((v) => v.name === m.name)!;
-  app.get("/api/machines", (c) => c.json(machineViews()));
+  const machineView = (m: Machine) => machineViews(store).find((v) => v.name === m.name)!;
+  app.get("/api/machines", (c) => c.json(machineViews(store)));
+  app.get("/api/cluster/summary", (c) => c.json(clusterSummary(store)));
+  /** The cluster's use every few minutes over the last `hours` (default 24, at most a week). */
+  app.get("/api/cluster/history", (c) => {
+    const { hours } = query(c, z.object({ hours: z.coerce.number().positive().max(24 * 7).default(24) }));
+    return c.json(store.usageHistory(Date.now() - hours * 3_600_000));
+  });
   app.get("/api/reservations", (c) => c.json(store.activeReservations()));
   app.get("/api/params", (c) => c.json(store.getParams()));
 
@@ -379,10 +413,13 @@ export function createApi(ctx: ApiContext): Hono<Env> {
    * considers.
    */
   app.get("/api/memory", (c) => {
-    const input = schedulerInput(store, Date.now());
+    // The scheduler's peaks for the listed groups, also those that only wait:
+    // their learned peak counts though nothing of theirs runs now.
+    const groups = store.memoryGroups(limit(c, 200));
+    const input = usageInput(store, Date.now(), store.memoryHistory({ groups: groups.filter((g) => g.liveTasks > 0) }));
     const observed = observedPeaks(input);
     return c.json(
-      store.memoryGroups(limit(c, 200)).map((g) => {
+      groups.map((g) => {
         const ratio = g.observedPeakMb / g.declaredMb;
         return {
           ...g,

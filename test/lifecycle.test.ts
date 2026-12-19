@@ -492,6 +492,18 @@ describe("memory learning end to end", () => {
     expect((await c.api("alice", "GET", "/api/memory")).body[0]).toMatchObject({ liveTasks: 0, scheduledMb: null, mismatch: "over" });
   });
 
+  it("shows the learned peak for a group that waits with nothing running, as the scheduler books it", async () => {
+    const c = testCluster();
+    // Room for a 1000 MB task, but not for the 4800 MB the scheduler books once it saw a 4000 MB peak.
+    await c.addMachine("m1", { cores: 1, memoryMb: 4000 });
+    const { body: j } = await c.api("alice", "POST", "/api/jobs", job(2));
+    await c.slaim.dispatcher.settled();
+    c.executor.finish(dir("1-0"), 0, 4000);
+    await c.tick();
+    expect(await states(c, j.id)).toEqual(["succeeded", "pending"]);
+    expect((await c.api("alice", "GET", "/api/memory")).body).toMatchObject([{ observedPeakMb: 4000, liveTasks: 1, scheduledMb: 4800 }]);
+  });
+
   it("does not call a command over-declared when its tasks were too short to be measured", async () => {
     const c = testCluster();
     await c.addMachine("m1");

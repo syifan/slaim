@@ -11,8 +11,8 @@ export interface TestCluster {
   executor: FakeExecutor;
   config: Config;
   dataDir: string;
-  /** Calls the API as `user` (logged in through dev mode) and returns status and parsed body. */
-  api(user: string | null, method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<{ status: number; body: any }>;
+  /** Calls the API as `user` (logged in through dev mode) and returns status, parsed body and headers. */
+  api(user: string | null, method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<{ status: number; body: any; headers: Headers }>;
   /** Registers a fake worker as a ready machine. */
   addMachine(name: string, probe?: Parameters<FakeExecutor["addWorker"]>[1], extra?: Record<string, unknown>): Promise<void>;
   /** Polls the workers and schedules, then waits until task starts have been delivered. */
@@ -68,7 +68,7 @@ export function testCluster(
     try {
       parsed = JSON.parse(text);
     } catch {}
-    return { status: res.status, body: parsed };
+    return { status: res.status, body: parsed, headers: res.headers };
   };
 
   return {
