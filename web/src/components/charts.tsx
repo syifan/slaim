@@ -103,15 +103,13 @@ export function StackedArea({ times, series, line, lineLabel, capacity, empty, f
     setHoverAt(Math.abs(times[nearest]! - t) <= sampleMs ? times[nearest]! : null);
   };
   const hover = hoverAt === null ? -1 : times.indexOf(hoverAt); // -1 also when that sample is gone
-  const last = n - 1;
-  const fresh = to - times[last]! <= 2 * sampleMs;
+  // Always with its time: even the latest sample is minutes old, and use may have moved since.
+  const read = hover >= 0 ? hover : n - 1;
 
   return (
     <div>
       <Readout>
-        {hover >= 0
-          ? `${clock(times[hover]!)}: ${cores(totals[hover]!)} cores in use, ${count(line[hover]!)} ${lineLabel}`
-          : `${fresh ? "Now" : `Last recorded at ${clock(times[last]!)}`}: ${cores(totals[last]!)} cores in use, ${count(line[last]!)} ${lineLabel}`}
+        At {clock(times[read]!)}: {cores(totals[read]!)} cores in use, {count(line[read]!)} {lineLabel}
       </Readout>
       <svg className="chart" viewBox={`0 -8 ${W} ${H + 30}`} width="100%" role="img" aria-label="Cores in use by user over time" onPointerMove={onMove} onPointerLeave={() => setHoverAt(null)}>
         {[0, 0.5, 1].map((f) => (

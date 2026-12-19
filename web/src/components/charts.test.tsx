@@ -7,7 +7,7 @@ import { FinishedBars, StackedArea } from "./charts.tsx";
 
 const MIN = 60_000;
 
-test("samples sit at their time, a gap stays empty, and an old last sample is called by its time", () => {
+test("samples sit at their time, a gap stays empty, and the readout gives the last one with its time", () => {
   const to = Date.UTC(2026, 11, 17, 12);
   const from = to - 24 * 60 * MIN;
   // Two runs: the first 10 minutes of the day, and 5 minutes ending two hours ago.
@@ -24,7 +24,7 @@ test("samples sit at their time, a gap stays empty, and an old last sample is ca
   expect(xs[0]).toBeCloseTo(44, 0);
   expect(xs[3]).toBeCloseTo(44 + 672 * ((1440 - 125) / 1440), 0);
   expect(xs[4]).toBeCloseTo(44 + 672 * (22 / 24), 0);
-  expect(screen.getByText(/^Last recorded at/).textContent).toContain("5 cores in use, 9 tasks waiting");
+  expect(screen.getByText(`At ${clock(to - 120 * MIN)}: 5 cores in use, 9 tasks waiting`)).toBeTruthy();
 });
 
 test("the readout stays with the sample under the pointer as the window moves, and returns to the latest when it is gone", () => {
@@ -40,12 +40,12 @@ test("the readout stays with the sample under the pointer as the window moves, a
   const svg = screen.getByRole("img");
   svg.getBoundingClientRect = () => ({ left: 0, width: 760 }) as DOMRect;
   fireEvent.pointerMove(svg, { clientX: 380 }); // the middle: the second sample
-  const readout = `${clock(at(1))}: 2 cores in use, 2 tasks waiting`;
+  const readout = `At ${clock(at(1))}: 2 cores in use, 2 tasks waiting`;
   expect(screen.getByText(readout)).toBeTruthy();
   view.rerender(chart([at(1), at(2), at(3)], [2, 3, 4]));
   expect(screen.getByText(readout)).toBeTruthy();
   view.rerender(chart([at(2), at(3)], [3, 4]));
-  expect(screen.getByText("Now: 4 cores in use, 4 tasks waiting")).toBeTruthy();
+  expect(screen.getByText(`At ${clock(at(3))}: 4 cores in use, 4 tasks waiting`)).toBeTruthy();
 });
 
 test("the bars' readout stays with its interval, and goes when the interval has left the window", () => {
