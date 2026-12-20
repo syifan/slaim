@@ -284,13 +284,17 @@ describe("open jobs", () => {
 
 /** Jobs of every kind, by acceptance, hold and cancellation, with tasks in every mix of states. */
 function everyKindOfJob(store: Store): void {
-  for (const acceptsTasks of [true, false]) for (const held of [true, false]) for (const cancelled of [true, false]) for (let mix = 0; mix < 16; mix++) {
+  for (const acceptsTasks of [true, false]) for (const held of [true, false]) for (const cancelled of [true, false]) for (let mix = 0; mix < 32; mix++) {
     const jobId = store.createJob({
       user: "alice", name: "", intent: "", priority: 0, os: null, arch: null, labels: [], token: `t${acceptsTasks}${held}${cancelled}${mix}`, held, acceptsTasks,
-      tasks: ["pending", "running", "succeeded", "failed"].filter((_, bit) => mix & (1 << bit)).map((command) => ({ command, env: {}, fingerprint: command, cores: 1, memoryMb: 1, gpus: 0, diskMb: 0 })),
+      tasks: ["pending", "running", "succeeded", "failed", "cancelled"].filter((_, bit) => mix & (1 << bit)).map((command) => ({ command, env: {}, fingerprint: command, cores: 1, memoryMb: 1, gpus: 0, diskMb: 0 })),
     });
-    for (const t of store.listTasks({ jobId, limit: 4 })) {
+    for (const t of store.listTasks({ jobId, limit: 5 })) {
       if (t.command === "pending") continue;
+      if (t.command === "cancelled") {
+        store.cancelTask(t.id);
+        continue;
+      }
       store.placeTask(t.id, "m1");
       if (t.command !== "running") store.finishTask(t.id, t.command === "failed" ? 1 : 0);
     }
@@ -302,7 +306,7 @@ it("the state filters and counts agree with each job's own state, for every kind
   const store = testCluster().slaim.store;
   everyKindOfJob(store);
   const all = store.listJobs({ limit: 1000 });
-  expect(all).toHaveLength(128);
+  expect(all).toHaveLength(256);
   const unfinished = ["idle", "held", "pending", "running"];
   for (const state of JOB_FILTER_STATES) {
     const expected = all.filter((j) =>
@@ -315,9 +319,17 @@ it("the state filters and counts agree with each job's own state, for every kind
     expect(store.countJobs({ state }), state).toBe(expected.length);
   }
   expect(store.jobCounts({}, 7)).toMatchObject({ idle: store.countJobs({ state: "idle" }), unfinished: store.countJobs({ state: "unfinished" }) });
+  // Each task was cancelled, not the job: cancelled, unless it may still get tasks. Without any task: succeeded.
+  const one = (counts: object, acceptsTasks: boolean) =>
+    all.filter((j) => !j.cancelled && j.acceptsTasks === acceptsTasks && JSON.stringify(j.taskCounts) === JSON.stringify(counts)).map((j) => j.state);
+  expect(one({ cancelled: 1 }, false)).toEqual(["cancelled", "cancelled"]);
+  expect(one({ cancelled: 1 }, true)).toEqual(["idle", "idle"]);
+  expect(one({ cancelled: 1, succeeded: 1 }, false)).toEqual(["succeeded", "succeeded"]);
+  expect(one({ cancelled: 1, failed: 1 }, false)).toEqual(["failed", "failed"]);
+  expect(one({}, false)).toEqual(["succeeded", "succeeded"]);
   // Idle: open, not cancelled, nothing waiting or running, whether held or with failures.
   const idle = all.filter((j) => j.state === "idle");
-  expect(idle).toHaveLength(8);
+  expect(idle).toHaveLength(16);
   expect(idle.every((j) => j.acceptsTasks && !j.taskCounts.pending && !j.taskCounts.running)).toBe(true);
 });
 

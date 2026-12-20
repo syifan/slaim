@@ -259,6 +259,46 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     expect(wrappers()).toBe("");
   });
 
+  it("cancels single tasks of an open job: only their processes stop, and the job goes on", async () => {
+    const pgrep = (pattern: string) => spawnSync("docker", ["exec", workers[0]!.container, "pgrep", "-f", pattern], { encoding: "utf8" }).stdout.trim();
+    // The third task asks for a machine's every core, so it waits while the others run.
+    const { cores } = (await api("GET", "/api/machines")).body.find((m: any) => m.name === "w1");
+    const { body: job } = await api("POST", "/api/jobs", {
+      open: true,
+      constraints: { labels: ["w1"] },
+      resources: { cores: 1, memoryMb: 100 },
+      tasks: [
+        { command: "echo begun; sh -c 'sleep 321' & sleep 322" },
+        { command: "sleep 323 & while [ ! -e go ]; do sleep 0.1; done; kill $!; echo kept > out.txt" },
+        { command: "echo never; sleep 324", resources: { cores } },
+      ],
+    });
+    const [first, second, queued] = (await api("GET", `/api/jobs/${job.id}/tasks`)).body.map((t: any) => t.id);
+    await waitFor(first, started);
+    await waitFor(second, started);
+    for (let i = 0; i < 50 && pgrep("^sleep 32[123]$").split("\n").length < 3; i++) await new Promise((r) => setTimeout(r, 100));
+    expect(pgrep("^sleep 32[123]$").split("\n")).toHaveLength(3);
+
+    expect((await api("POST", `/api/tasks/${queued}/cancel`)).body).toMatchObject({ state: "cancelled", machine: null });
+    expect((await api("POST", `/api/tasks/${first}/cancel`)).body).toMatchObject({ state: "cancelled", machine: "w1" });
+    expect((await api("POST", `/api/tasks/${first}/cancel`)).status).toBe(200);
+    for (let i = 0; i < 50 && pgrep("^sleep 32[12]$") !== ""; i++) await new Promise((r) => setTimeout(r, 100));
+    expect(pgrep("^sleep 32[12]$")).toBe("");
+    expect(pgrep("^sleep 323$")).not.toBe(""); // the other task runs on
+    expect((await api("GET", `/api/tasks/${first}/files/stdout`)).body).toBe("begun\n");
+
+    await docker("exec", workers[0]!.container, "sh", "-c", `touch /home/slaim/slaim/users/admin/jobs/${job.id}/${second}-0/go`);
+    expect(await waitFor(second, finished)).toMatchObject({ state: "succeeded", attempt: 0 });
+    expect((await api("GET", `/api/tasks/${second}/files/out.txt`)).body).toBe("kept\n");
+    expect((await api("GET", `/api/jobs/${job.id}`)).body).toMatchObject({ state: "idle", taskCounts: { succeeded: 1, cancelled: 2 } });
+
+    expect((await api("POST", `/api/jobs/${job.id}/tasks`, { batchId: "more", tasks: [{ command: "echo again" }] })).status).toBe(201);
+    const [added] = (await api("GET", `/api/jobs/${job.id}/tasks?offset=3`)).body;
+    expect(await waitFor(added.id, finished)).toMatchObject({ state: "succeeded" });
+    expect((await api("GET", `/api/tasks/${queued}`)).body).toMatchObject({ state: "cancelled", machine: null, startedAt: null });
+    expect((await api("POST", `/api/jobs/${job.id}/close`)).body).toMatchObject({ state: "succeeded", taskCounts: { succeeded: 2, cancelled: 2 } });
+  });
+
   it("survives a head restart: the task keeps running and is picked up again", async () => {
     const { taskId } = await submit("sleep 4; echo done > result");
     await waitFor(taskId, started);

@@ -4,6 +4,7 @@ import { encodePath, previewFile } from "../api/client.ts";
 import { POLL, useApiQuery } from "../api/hooks.ts";
 import type { FileEntry, Task } from "../api/types.ts";
 import { CopyBlock, QueryError, StateChip } from "../components/bits.tsx";
+import { CancelTask } from "../components/CancelTask.tsx";
 import { useIsNarrow } from "../components/DataTable.tsx";
 import { DownloadButton, FileList } from "../components/FileList.tsx";
 import { resources, size, when } from "../format.ts";
@@ -51,7 +52,7 @@ const Fact = ({ label, value }: { label: string; value: React.ReactNode }) => (
   </div>
 );
 
-function Details({ task }: { task: Task }) {
+function Details({ task, mayChange }: { task: Task; mayChange: boolean }) {
   // Reading from the worker costs an SSH round trip, so a running task's output is refreshed at the slow rate.
   const live = task.state === "running";
   // Files exist once the task was placed on a machine; they stay on that machine.
@@ -60,7 +61,7 @@ function Details({ task }: { task: Task }) {
   return (
     <Stack gap="md">
       <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="sm">
-        <Fact label="State" value={<StateChip state={task.state} />} />
+        <Fact label="State" value={<Group gap="xs"><StateChip state={task.state} />{mayChange && <CancelTask task={task} />}</Group>} />
         <Fact label="Machine" value={task.machine ?? "not placed"} />
         <Fact label="Attempt" value={task.attempt} />
         <Fact label="Exit code" value={task.exitCode ?? "none"} />
@@ -106,14 +107,18 @@ function Details({ task }: { task: Task }) {
   );
 }
 
-/** One task: its facts, its stdout and stderr, and its output files. */
-export function TaskModal({ taskId, onClose }: { taskId: number; onClose: () => void }) {
+/**
+ * One task: its facts, its stdout and stderr, and its output files.
+ * An address can name a task of any job; it can be cancelled here only if it
+ * is one of the job `cancelFor` (null: none).
+ */
+export function TaskModal({ taskId, cancelFor, onClose }: { taskId: number; cancelFor: number | null; onClose: () => void }) {
   const narrow = useIsNarrow();
   const task = useApiQuery<Task>(`/api/tasks/${taskId}`);
   return (
-    <Modal opened onClose={onClose} title={`Task #${taskId}`} size="xl" fullScreen={narrow}>
+    <Modal opened onClose={onClose} stackId="task" title={`Task #${taskId}`} size="xl" fullScreen={narrow}>
       <QueryError error={task.error} updatedAt={task.dataUpdatedAt} />
-      {task.data ? <Details task={task.data} /> : !task.error && <Text size="sm" c="dimmed">Loading…</Text>}
+      {task.data ? <Details task={task.data} mayChange={task.data.jobId === cancelFor} /> : !task.error && <Text size="sm" c="dimmed">Loading…</Text>}
     </Modal>
   );
 }

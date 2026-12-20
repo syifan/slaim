@@ -113,6 +113,7 @@ export interface Job {
   arch: string | null;
   labels: string[];
   held: boolean;
+  /** The job as a whole was cancelled. Its state is also `cancelled` if each of its tasks was. */
   cancelled: boolean;
   /** Tasks may be added: it was submitted as open, and neither closed nor cancelled since. */
   acceptsTasks: boolean;

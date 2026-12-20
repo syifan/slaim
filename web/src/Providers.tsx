@@ -1,4 +1,4 @@
-import { localStorageColorSchemeManager, MantineProvider } from "@mantine/core";
+import { localStorageColorSchemeManager, MantineProvider, Modal } from "@mantine/core";
 import { ModalsProvider } from "@mantine/modals";
 import { Notifications } from "@mantine/notifications";
 import type { ReactNode } from "react";
@@ -9,12 +9,18 @@ export const COLOR_SCHEME_KEY = "slaim-color-scheme";
 
 const colorSchemeManager = localStorageColorSchemeManager({ key: COLOR_SCHEME_KEY });
 
-/** Theme, confirm modals and notifications. Data fetching is set up per login, in App.tsx. */
+/**
+ * Theme, confirm modals and notifications. Dialogs with a `stackId` form a
+ * stack: only the top one shows and takes Escape, so a question asked from
+ * within a dialog comes before it. Data fetching is set up per login, in App.tsx.
+ */
 export const Providers = ({ children, env }: { children: ReactNode; /** "test" turns Mantine's transitions off. */ env?: "default" | "test" }) => (
   <MantineProvider env={env} theme={theme} cssVariablesResolver={cssVariables} defaultColorScheme="auto" colorSchemeManager={colorSchemeManager}>
-    <ModalsProvider>
-      <Notifications position="top-right" />
-      {children}
-    </ModalsProvider>
+    <Modal.Stack>
+      <ModalsProvider modalProps={{ stackId: "question" }}>
+        <Notifications position="top-right" />
+        {children}
+      </ModalsProvider>
+    </Modal.Stack>
   </MantineProvider>
 );
