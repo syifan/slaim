@@ -16,12 +16,13 @@ const PAGE_SIZE = 25;
 const DAYS = 7;
 
 /** The filter chips, as the `state` the API takes. */
-type Filter = "unfinished" | "running" | "pending" | "held" | "failures" | "finished" | "all";
-const FILTERS: Filter[] = ["unfinished", "running", "pending", "held", "failures", "finished", "all"];
+type Filter = "unfinished" | "running" | "pending" | "idle" | "held" | "failures" | "finished" | "all";
+const FILTERS: Filter[] = ["unfinished", "running", "pending", "idle", "held", "failures", "finished", "all"];
 const LABELS: Record<Filter, string> = {
   unfinished: "Unfinished",
   running: "Running",
   pending: "Waiting",
+  idle: "Idle",
   held: "Held",
   failures: "With failures",
   finished: "Finished",
@@ -139,7 +140,7 @@ export function Jobs({ me }: { me: User }) {
             },
             { header: "Owner", nowrap: true, cell: (j) => <UserName user={j.user} /> },
             { header: "Tasks", nowrap: true, cell: (j) => <Progress job={j} /> },
-            { header: "Per task", nowrap: true, cell: (j) => <span className="muted">{resourceRange(j.taskResources)}</span> },
+            { header: "Per task", nowrap: true, cell: (j) => <span className="muted">{j.taskResources ? resourceRange(j.taskResources) : "no tasks yet"}</span> },
             { header: "Cores now", align: "right", nowrap: true, cell: (j) => <Now job={j} /> },
             { header: "Priority", align: "right", cell: (j) => j.priority },
             { header: "Submitted ↓", nowrap: true, cell: (j) => <span className="muted">{ago(j.createdAt)}</span> },

@@ -110,6 +110,7 @@ const TONES: Record<string, Tone> = {
   succeeded: "good",
   pending: "neutral",
   held: "neutral",
+  idle: "neutral",
   lost: "neutral",
   failed: "bad",
   cancelled: "warning",

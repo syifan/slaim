@@ -1,7 +1,14 @@
 import { createHash } from "node:crypto";
-import { chmodSync } from "node:fs";
+import { chmodSync, existsSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, type Resources, type SchedulerParams } from "./scheduler.ts";
+
+/**
+ * Raise this with every change of SCHEMA: there are no migrations, so a
+ * database of another version is refused. It is kept in the file as SQLite's
+ * `user_version`, which is 0 in those from before versions were counted.
+ */
+export const SCHEMA_VERSION = 1;
 
 /**
  * SQLite schema and data access. Column names are camelCase so rows map
@@ -50,11 +57,22 @@ CREATE TABLE IF NOT EXISTS jobs (
   token TEXT NOT NULL,             -- handed to the job's tasks; grants read access to its inputs only
   held INTEGER NOT NULL DEFAULT 0,
   cancelled INTEGER NOT NULL DEFAULT 0,
-  lastPlacedAt INTEGER,            -- when a task of the job was last placed; stays when that attempt is lost
+  acceptsTasks INTEGER NOT NULL DEFAULT 0, -- submitted as open, and neither closed nor cancelled since
+  defaultResources TEXT NOT NULL,  -- JSON; what its tasks declare unless they say otherwise
+  waitingSince INTEGER NOT NULL,   -- when it last began to have waiting tasks, or last had one placed if that is later
   longWaitNotifiedAt INTEGER,
   createdAt INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_user ON jobs(user COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS batches (   -- tasks added to a job after it was submitted
+  jobId INTEGER NOT NULL REFERENCES jobs(id),
+  batchId TEXT NOT NULL,           -- chosen by the client
+  firstIndex INTEGER NOT NULL,
+  count INTEGER NOT NULL,
+  contentHash TEXT NOT NULL,       -- of the tasks as they were sent, to tell a retry from another batch
+  createdAt INTEGER NOT NULL,
+  PRIMARY KEY (jobId, batchId)
+);
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   jobId INTEGER NOT NULL REFERENCES jobs(id),
@@ -162,7 +180,7 @@ CREATE TABLE IF NOT EXISTS usage_by_user (
 `;
 
 export type TaskState = "pending" | "running" | "succeeded" | "failed" | "lost" | "cancelled";
-export type JobState = "held" | "pending" | "running" | "succeeded" | "failed" | "cancelled";
+export type JobState = "idle" | "held" | "pending" | "running" | "succeeded" | "failed" | "cancelled";
 
 export interface User {
   login: string;
@@ -223,7 +241,12 @@ export interface Job {
   token: string;
   held: boolean;
   cancelled: boolean;
-  lastPlacedAt: number | null;
+  /** Tasks may be added: it was submitted as open, and neither closed nor cancelled since. */
+  acceptsTasks: boolean;
+  /** For its tasks that do not say otherwise, also those added later. */
+  defaultResources: Partial<Resources>;
+  /** When the job last began to have waiting tasks, or last had one placed if that is later. */
+  waitingSince: number;
   longWaitNotifiedAt: number | null;
   createdAt: number;
 }
@@ -237,10 +260,25 @@ export interface ResourceRange {
 export interface JobSummary extends Omit<Job, "token"> {
   state: JobState;
   taskCounts: Partial<Record<TaskState, number>>;
-  taskResources: ResourceRange;
+  /** Null for a job without tasks. */
+  taskResources: ResourceRange | null;
   /** Held by the job's running tasks. */
   coresInUse: number;
 }
+
+/** Tasks that were added to a job together. Their indices follow each other. */
+export interface Batch {
+  batchId: string;
+  firstIndex: number;
+  count: number;
+}
+
+/**
+ * What became of a batch: `added`, or with nothing changed: `replayed` (it
+ * was added before), `conflict` (its id names a batch with other tasks) or
+ * `refused` (the job takes no tasks).
+ */
+export type AppendResult = { outcome: "added" | "replayed"; batch: Batch } | { outcome: "conflict" } | { outcome: "refused" };
 
 /** A task, with the resources it declares. */
 export interface Task extends Resources {
@@ -340,6 +378,10 @@ export interface NewJob {
   labels: string[];
   token: string;
   held: boolean;
+  /** More tasks may be added later (default: no). */
+  acceptsTasks?: boolean;
+  /** Kept for tasks added later; `tasks` have them filled in already. */
+  defaultResources?: Partial<Resources>;
   tasks: NewTask[];
 }
 
@@ -377,11 +419,11 @@ export interface JobFilter {
   days?: number;
 }
 
-export const JOB_FILTER_STATES = ["held", "pending", "running", "succeeded", "failed", "cancelled", "unfinished", "finished", "failures"] as const;
+export const JOB_FILTER_STATES = ["idle", "held", "pending", "running", "succeeded", "failed", "cancelled", "unfinished", "finished", "failures"] as const;
 export type JobFilterState = (typeof JOB_FILTER_STATES)[number];
 
 /** The groups the job list offers as filters, with how many jobs each holds. */
-export type JobCounts = Record<"unfinished" | "running" | "pending" | "held" | "failures" | "finished", number>;
+export type JobCounts = Record<"unfinished" | "running" | "pending" | "idle" | "held" | "failures" | "finished", number>;
 
 /**
  * What a task list can be narrowed to. `waiting` is pending or lost.
@@ -467,7 +509,7 @@ export interface WaitingJob {
   /** Of its waiting tasks. */
   taskResources: ResourceRange;
   waiting: number;
-  /** When a task of it was last placed, or else when it was submitted. */
+  /** When it began to have waiting tasks, or when one was last placed if that is later. */
   since: number;
 }
 
@@ -480,10 +522,20 @@ export function failureKey(exitCode: number, line: string | null): string {
   return createHash("sha256").update(`${exitCode}\n${line ?? ""}`).digest("base64url").slice(0, 16);
 }
 
+const sortedEnv = (env: Record<string, string>) => Object.entries(env).sort(([a], [b]) => (a < b ? -1 : 1));
+
 /** Names a command with its arguments and environment: equal for tasks that run exactly the same thing. */
 export function commandKey(command: string, env: Record<string, string>): string {
-  const sorted = Object.entries(env).sort(([a], [b]) => (a < b ? -1 : 1));
-  return createHash("sha256").update(JSON.stringify([command, sorted])).digest("base64url").slice(0, 16);
+  return createHash("sha256").update(JSON.stringify([command, sortedEnv(env)])).digest("base64url").slice(0, 16);
+}
+
+/**
+ * Of tasks as a client sends them, before the job's defaults are filled in:
+ * equal for the same tasks in the same order, however the JSON is written.
+ */
+export function contentHash(tasks: { command: string; env: Record<string, string>; resources: Partial<Resources> }[]): string {
+  const content = tasks.map(({ command, env, resources: r }) => [command, sortedEnv(env), r.cores, r.memoryMb, r.gpus, r.diskMb]);
+  return createHash("sha256").update(JSON.stringify(content)).digest("base64url");
 }
 
 /** The last non-empty line of a text; what groups failures. */
@@ -530,16 +582,20 @@ const COMPLETED = "state = 'succeeded' AND peakMemoryMb > 0";
 /** A job (`jobs` in the query) has a task in one of these states. */
 const has = (states: string) => `EXISTS (SELECT 1 FROM tasks WHERE jobId = jobs.id AND state IN ${states})`;
 
+/** It has tasks to run, or may still get some. */
+const UNFINISHED = `cancelled = 0 AND (acceptsTasks = 1 OR ${has(LIVE)})`;
+
 /** Each job state, and group of them, in SQL; the same rules as `Store.summarize`. */
 const JOB_STATE_SQL: Record<JobFilterState, string> = {
   cancelled: "cancelled = 1",
   running: `cancelled = 0 AND ${has("('running')")}`,
   held: `cancelled = 0 AND held = 1 AND NOT ${has("('running')")} AND ${has(WAITING)}`,
   pending: `cancelled = 0 AND held = 0 AND NOT ${has("('running')")} AND ${has(WAITING)}`,
-  failed: `cancelled = 0 AND NOT ${has(LIVE)} AND ${has("('failed')")}`,
-  succeeded: `cancelled = 0 AND NOT ${has(LIVE)} AND NOT ${has("('failed')")}`,
-  unfinished: `cancelled = 0 AND ${has(LIVE)}`,
-  finished: `NOT (cancelled = 0 AND ${has(LIVE)})`,
+  idle: `cancelled = 0 AND acceptsTasks = 1 AND NOT ${has(LIVE)}`,
+  failed: `cancelled = 0 AND acceptsTasks = 0 AND NOT ${has(LIVE)} AND ${has("('failed')")}`,
+  succeeded: `cancelled = 0 AND acceptsTasks = 0 AND NOT ${has(LIVE)} AND NOT ${has("('failed')")}`,
+  unfinished: UNFINISHED,
+  finished: `NOT (${UNFINISHED})`,
   failures: has("('failed')"),
 };
 
@@ -568,8 +624,9 @@ interface TasksInState {
   maxCores: number; maxMemoryMb: number; maxGpus: number; maxDiskMb: number;
 }
 
-/** Over the tasks of all these states; there is at least one. */
-function resourceRange(rows: TasksInState[]): ResourceRange {
+/** Over the tasks of all these states; null if there are none. */
+function resourceRange(rows: TasksInState[]): ResourceRange | null {
+  if (rows.length === 0) return null;
   const min = (of: (r: TasksInState) => number) => Math.min(...rows.map(of));
   const max = (of: (r: TasksInState) => number) => Math.max(...rows.map(of));
   return {
@@ -578,15 +635,44 @@ function resourceRange(rows: TasksInState[]): ResourceRange {
   };
 }
 
+/** The database was made by a version of slaim with another schema. The message is for the admin. */
+export class SchemaVersionError extends Error {}
+
+/**
+ * Refuses a database with another schema than this version's; a missing or
+ * empty one passes. Reads only: opened for writing, SQLite might already
+ * change the file, by moving what is left in its write-ahead log into it.
+ */
+function checkSchemaVersion(path: string): void {
+  if (!existsSync(path)) return;
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const { version, tables } = db
+      .prepare("SELECT (SELECT user_version FROM pragma_user_version) AS version, (SELECT count(*) FROM sqlite_master) AS tables")
+      .get() as { version: number; tables: number };
+    if (tables > 0 && version !== SCHEMA_VERSION) {
+      throw new SchemaVersionError(
+        `${path} was made by another version of slaim (its schema is version ${version}, this slaim needs ${SCHEMA_VERSION}), and slaim cannot convert it. ` +
+          "Start slaim with a new data directory. The old one was not changed and still works with the version that made it.",
+      );
+    }
+  } finally {
+    db.close();
+  }
+}
+
 export class Store {
   private db: DatabaseSync;
 
+  /** Throws a `SchemaVersionError` for a database with another schema. */
   constructor(path: string) {
+    checkSchemaVersion(path);
     this.db = new DatabaseSync(path);
     // The settings hold the policy agent's API key: the file is for the head's account only.
     chmodSync(path, 0o600);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
-    this.db.exec(SCHEMA);
+    // Together, so that a head stopped in between leaves no tables without their version.
+    this.transaction(() => this.db.exec(`${SCHEMA}; PRAGMA user_version = ${SCHEMA_VERSION};`));
   }
 
   close(): void {
@@ -761,6 +847,8 @@ export class Store {
     labels: JSON.parse(r.labels as string),
     held: !!r.held,
     cancelled: !!r.cancelled,
+    acceptsTasks: !!r.acceptsTasks,
+    defaultResources: JSON.parse(r.defaultResources as string),
   });
 
   // Rows are fresh objects: parsing in place saves copying tens of thousands of them.
@@ -768,19 +856,64 @@ export class Store {
 
   createJob(j: NewJob): number {
     return this.transaction(() => {
+      const now = Date.now();
       const jobId = this.run(
-        `INSERT INTO jobs (user, name, intent, priority, os, arch, labels, token, held, createdAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO jobs (user, name, intent, priority, os, arch, labels, token, held, acceptsTasks, defaultResources, waitingSince, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         j.user, j.name, j.intent, j.priority, j.os, j.arch,
-        JSON.stringify(j.labels), j.token, j.held ? 1 : 0, Date.now(),
+        JSON.stringify(j.labels), j.token, j.held ? 1 : 0, j.acceptsTasks ? 1 : 0, JSON.stringify(j.defaultResources ?? {}), now, now,
       ).id;
-      const insert = this.prepare(
-        "INSERT INTO tasks (jobId, idx, command, env, cores, memoryMb, gpus, diskMb, fingerprint, commandKey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      );
-      j.tasks.forEach((t, idx) =>
-        insert.run(jobId, idx, t.command, JSON.stringify(t.env), t.cores, t.memoryMb, t.gpus, t.diskMb, t.fingerprint, commandKey(t.command, t.env)));
+      this.insertTasks(jobId, 0, j.tasks);
       return jobId;
     });
+  }
+
+  private insertTasks(jobId: number, firstIndex: number, tasks: NewTask[]): void {
+    const insert = this.prepare(
+      "INSERT INTO tasks (jobId, idx, command, env, cores, memoryMb, gpus, diskMb, fingerprint, commandKey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    tasks.forEach((t, i) =>
+      insert.run(jobId, firstIndex + i, t.command, JSON.stringify(t.env), t.cores, t.memoryMb, t.gpus, t.diskMb, t.fingerprint, commandKey(t.command, t.env)));
+  }
+
+  /**
+   * Adds a batch of tasks to a job, all or none. `hash` is the
+   * `contentHash` of the tasks as they were sent. A batch that was added
+   * before is recognized whether or not the job still takes tasks, so that a
+   * client that missed the answer can always ask again. Only for a batch that
+   * is to be added does `complete` fill in the job's defaults; if it throws,
+   * nothing is added.
+   */
+  appendTasks(jobId: number, batchId: string, hash: string, complete: (defaults: Partial<Resources>) => NewTask[]): AppendResult {
+    return this.transaction(() => {
+      const known = this.get<Batch & { contentHash: string }>(
+        "SELECT batchId, firstIndex, count, contentHash FROM batches WHERE jobId = ? AND batchId = ?", jobId, batchId,
+      );
+      if (known) {
+        const { contentHash, ...batch } = known;
+        return contentHash === hash ? { outcome: "replayed", batch } : { outcome: "conflict" };
+      }
+      const job = this.getJob(jobId);
+      if (!job?.acceptsTasks) return { outcome: "refused" };
+
+      const tasks = complete(job.defaultResources);
+      const now = Date.now();
+      // Tasks are never removed, so their number is the next index.
+      const batch: Batch = { batchId, firstIndex: this.countTasks({ jobId }), count: tasks.length };
+      // Only the first waiting tasks begin a wait: those already waiting have done so for longer.
+      this.run(`UPDATE jobs SET waitingSince = ? WHERE id = ? AND NOT ${has(WAITING)}`, now, jobId);
+      this.run(
+        "INSERT INTO batches (jobId, batchId, firstIndex, count, contentHash, createdAt) VALUES (?, ?, ?, ?, ?, ?)",
+        jobId, batchId, batch.firstIndex, batch.count, hash, now,
+      );
+      this.insertTasks(jobId, batch.firstIndex, tasks);
+      return { outcome: "added", batch };
+    });
+  }
+
+  /** The job takes no more tasks; those it has still run. */
+  closeJob(id: number): void {
+    this.run("UPDATE jobs SET acceptsTasks = 0 WHERE id = ?", id);
   }
 
   getJob(id: number): Job | undefined {
@@ -807,6 +940,7 @@ export class Store {
     if (job.cancelled) state = "cancelled";
     else if (taskCounts.running) state = "running";
     else if (waiting) state = job.held ? "held" : "pending";
+    else if (job.acceptsTasks) state = "idle";
     else state = taskCounts.failed ? "failed" : "succeeded";
     const { token: _token, ...rest } = job;
     const coresInUse = byState.find((r) => r.state === "running")?.cores ?? 0;
@@ -868,6 +1002,7 @@ export class Store {
       unfinished: count("unfinished"),
       running: count("running"),
       pending: count("pending"),
+      idle: count("idle"),
       held: count("held"),
       failures: count("failures", days),
       finished: count("finished", days),
@@ -884,14 +1019,15 @@ export class Store {
 
   /**
    * Cancels a job: waiting tasks become cancelled; running ones too, and each
-   * gets a pending kill for the monitor to carry out on its worker.
+   * gets a pending kill for the monitor to carry out on its worker. An open
+   * job takes no more tasks.
    */
   cancelJob(id: number): void {
     this.transaction(() => {
       const job = this.getJob(id);
       if (!job) return;
       const now = Date.now();
-      this.run("UPDATE jobs SET cancelled = 1 WHERE id = ?", id);
+      this.run("UPDATE jobs SET cancelled = 1, acceptsTasks = 0 WHERE id = ?", id);
       for (const t of this.listTasks({ jobId: id, state: "running", limit: -1 })) this.addKill(t.machine!, runDir(job, t));
       this.run(
         `UPDATE tasks SET state = 'cancelled', finishedAt = ? WHERE jobId = ? AND state IN ('pending', 'lost', 'running')`,
@@ -989,7 +1125,7 @@ export class Store {
         `UPDATE tasks SET state = 'running', machine = ?, placedAt = ?, startedAt = NULL, peakMemoryMb = NULL WHERE id = ? AND state IN ${WAITING}`,
         machine, now, id,
       ).changes > 0;
-      if (placed) this.run("UPDATE jobs SET lastPlacedAt = ? WHERE id = (SELECT jobId FROM tasks WHERE id = ?)", now, id);
+      if (placed) this.run("UPDATE jobs SET waitingSince = ? WHERE id = (SELECT jobId FROM tasks WHERE id = ?)", now, id);
       return placed;
     });
   }
@@ -1053,14 +1189,14 @@ export class Store {
   }
 
   /**
-   * Jobs with waiting tasks where nothing has been placed for `waitMs`, and
+   * Jobs that have had waiting tasks for `waitMs` with none placed, and
    * which were not reported within that time. Marks them as reported.
    */
   takeLongWaitingJobs(waitMs: number): number[] {
     const cutoff = Date.now() - waitMs;
     const ids = this.all<{ id: number }>(
       `SELECT j.id FROM jobs j
-       WHERE j.held = 0 AND j.cancelled = 0 AND coalesce(j.lastPlacedAt, j.createdAt) < ?1
+       WHERE j.held = 0 AND j.cancelled = 0 AND j.waitingSince < ?1
          AND coalesce(j.longWaitNotifiedAt, 0) < ?1
          AND EXISTS (SELECT 1 FROM tasks WHERE jobId = j.id AND state IN ${WAITING})`,
       cutoff,
@@ -1204,17 +1340,17 @@ export class Store {
 
   /**
    * Jobs that wait with nothing running, and were reported for waiting long
-   * (see `takeLongWaitingJobs`) during this wait: a report from before the
-   * last placement was about an earlier one.
+   * (see `takeLongWaitingJobs`) during this wait: a report from before it
+   * began was about an earlier one.
    */
   waitingJobs(limit: number): WaitingJob[] {
     return this.all<Omit<WaitingJob, "waiting" | "taskResources">>(
-      `SELECT jobs.id AS jobId, user, name, intent, coalesce(lastPlacedAt, createdAt) AS since
-       FROM jobs WHERE longWaitNotifiedAt > since AND ${JOB_STATE_SQL.pending} ORDER BY since LIMIT ?`,
+      `SELECT jobs.id AS jobId, user, name, intent, waitingSince AS since
+       FROM jobs WHERE longWaitNotifiedAt > waitingSince AND ${JOB_STATE_SQL.pending} ORDER BY since LIMIT ?`,
       limit,
     ).map((job) => {
       const waiting = this.tasksByState(job.jobId).filter((r) => r.state === "pending" || r.state === "lost");
-      return { ...job, waiting: waiting.reduce((n, r) => n + r.n, 0), taskResources: resourceRange(waiting) };
+      return { ...job, waiting: waiting.reduce((n, r) => n + r.n, 0), taskResources: resourceRange(waiting)! };
     });
   }
 
@@ -1286,12 +1422,14 @@ export class Store {
     // In a sweep hardly any command has run before: one lookup per live task
     // tells, and only those that have are looked at further. The index is
     // named because SQLite would otherwise read the whole job for `inJob`.
+    // LIMIT 1 matters too: without it SQLite makes the EXISTS a join, and reads
+    // every success of a command again for each live task that runs it.
     const completed = `tasks INDEXED BY tasks_completed_command WHERE commandKey = l.commandKey AND ${COMPLETED}`;
     for (const r of this.all<{ jobId: number; commandKey: string; inJob: number | null; inAnyJob: number }>(
       `SELECT l.jobId, l.commandKey,
          (SELECT max(peakMemoryMb) FROM ${completed} AND jobId = l.jobId) AS inJob,
          (SELECT max(peakMemoryMb) FROM (SELECT peakMemoryMb FROM ${completed} ORDER BY finishedAt DESC LIMIT ?)) AS inAnyJob
-       FROM (SELECT DISTINCT jobId, commandKey FROM tasks l WHERE state IN ${live} AND EXISTS (SELECT 1 FROM ${completed})) l`,
+       FROM (SELECT DISTINCT jobId, commandKey FROM tasks l WHERE state IN ${live} AND EXISTS (SELECT 1 FROM ${completed} LIMIT 1)) l`,
       recent,
     )) {
       if (r.inJob !== null) sameJob.set(`${r.jobId}|${r.commandKey}`, r.inJob);

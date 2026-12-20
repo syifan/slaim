@@ -35,6 +35,8 @@ export function snapshot(store: Store) {
       intent: j.intent,
       priority: j.priority,
       state: j.state,
+      /** Its owner may add tasks to it later. */
+      acceptsTasks: j.acceptsTasks,
       taskCounts: j.taskCounts,
       perTask: j.taskResources,
       constraints: { os: j.os, arch: j.arch, labels: j.labels },
@@ -99,6 +101,10 @@ export function agentTools(store: Store, runId: number) {
           command: t.command,
           state: t.state,
           machine: t.machine,
+          cores: t.cores,
+          memoryMb: t.memoryMb,
+          gpus: t.gpus,
+          diskMb: t.diskMb,
           exitCode: t.exitCode,
           peakMemoryMb: t.peakMemoryMb,
         }));

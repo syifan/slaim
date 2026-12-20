@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { createSlaim, type Slaim } from "./app.ts";
 import { configPath, loadConfig, type Config } from "./config.ts";
+import { SchemaVersionError } from "./db.ts";
 import { SshExecutor } from "./executor/ssh.ts";
 import { ensureHeadKey } from "./keys.ts";
 
@@ -27,13 +28,20 @@ if (config.auth.devMode) console.warn("Dev mode is on: anyone who can reach this
 if (config.auth.admins.length === 0) console.warn("auth.admins is empty: nobody can administer this cluster.");
 
 const webDir = fileURLToPath(new URL("../web/dist", import.meta.url));
-const slaim: Slaim = createSlaim(config, {
-  dataDir,
-  // The settings live in the database, which `createSlaim` opens; no ssh command runs before that.
-  executor: new SshExecutor({ keyPath: key.keyPath, extraArgs: () => slaim.settings.get("ssh").extraArgs }),
-  headPublicKey: key.publicKey,
-  webDir: existsSync(webDir) ? webDir : undefined,
-});
+let slaim: Slaim;
+try {
+  slaim = createSlaim(config, {
+    dataDir,
+    // The settings live in the database, which `createSlaim` opens; no ssh command runs before that.
+    executor: new SshExecutor({ keyPath: key.keyPath, extraArgs: () => slaim.settings.get("ssh").extraArgs }),
+    headPublicKey: key.publicKey,
+    webDir: existsSync(webDir) ? webDir : undefined,
+  });
+} catch (e) {
+  if (!(e instanceof SchemaVersionError)) throw e;
+  console.error(e.message);
+  process.exit(1);
+}
 if (!slaim.policy.enabled) console.warn("The policy agent has no API key: it is off, and requests will stay open. Set one in the Admin console.");
 
 const server = serve({ fetch: slaim.app.fetch, hostname: config.listen.host, port: config.listen.port }, (info) => {

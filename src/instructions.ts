@@ -83,6 +83,48 @@ A task's command is a shell command line; this job needs no input files:
 
 The response is the job, with its \`id\`.
 
+### Adding tasks later
+
+If you choose later tasks from the results of earlier ones, submit the job
+with \`"open": true\`. It then takes more tasks until you close it, and may
+start with none:
+
+    # 1. Create the job and keep its id. Its resources are the defaults for every batch.
+    JOB_ID=$(curl -sS -X POST "${url}/api/jobs" \\
+      -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
+      -d '{"name": "search", "open": true, "resources": {"cores": 1, "memoryMb": 2000}}' | jq .id)
+
+    # 2. Add a batch, look at its results, add the next one, and so on.
+    curl -X POST "${url}/api/jobs/$JOB_ID/tasks" \\
+      -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
+      -d '{"batchId": "round-1", "tasks": [{"command": "./sim --size 64"}, {"command": "./sim --size 128"}]}'
+
+    # 3. No more tasks will come.
+    curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" "${url}/api/jobs/$JOB_ID/close"
+
+- A batch is added in full or not at all, and scheduled at once unless the
+  job is held. The response is \`{"batch": {"batchId", "firstIndex",
+  "count"}, "job": {...}}\`. Indices go on across batches: the batch's tasks
+  are \`GET /api/jobs/<id>/tasks?offset=<firstIndex>&limit=<count>\`.
+  One call returns at most 10,000 tasks: read a larger batch in pages,
+  raising \`offset\` by 10,000 each time.
+- \`batchId\` is required: any text of up to 200 characters (valid
+  Unicode) that you use once per job. If you got no answer, send the same batch again under the
+  same id. Status 201 means it was added now, 200 that it had been before
+  and nothing changed; that also works after the job was closed or
+  cancelled. Status 409 means that the id was used for other tasks, or that
+  the job takes no more: it was closed or cancelled, or not submitted as
+  open.
+- An open job without waiting or running tasks is \`idle\`: unfinished, but
+  it uses nothing. \`acceptsTasks\` in the job says whether it is open.
+- After closing, the job's remaining tasks still run, and it ends as
+  succeeded or failed as any other; an idle job ends at once. Closing twice does no
+  harm. Cancelling also ends the intake. Please close jobs you are done with.
+- Creating a job is not safe to repeat: if you got no answer, you may end up
+  with two. An extra empty open job does no harm; close it when you see it.
+- JSON Lines work here too: \`{"batchId": "..."}\` on the first line, then
+  one task per line.
+
 Memory is not enforced but measured, and later tasks are scheduled by what
 slaim has seen, though never below their declaration. A command that has
 succeeded before with the same arguments and environment is booked by its own
@@ -143,9 +185,10 @@ have only standard tools: sh, curl, tar and the like.
 
 ## 4. Watch a job
 
-- \`GET /api/jobs/<id>\`: \`state\` (held, pending, running, succeeded,
+- \`GET /api/jobs/<id>\`: \`state\` (held, pending, running, idle, succeeded,
   failed, cancelled), \`taskCounts\` by task state, \`taskResources\` (the
-  \`min\` and \`max\` any task declares) and \`coresInUse\`.
+  \`min\` and \`max\` any task declares; null without tasks), \`coresInUse\`
+  and \`acceptsTasks\` (see "Adding tasks later").
 - \`GET /api/jobs/<id>/summary\`: counts by task state, finished tasks per
   10 minutes, an estimate of the time left, and failures grouped by exit code
   and the last line of stderr: the 20 largest groups, each with a \`key\`,

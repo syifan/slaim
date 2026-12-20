@@ -54,8 +54,8 @@ describe("paged and filtered lists", () => {
     }
     expect(states).toMatchObject({ 1: "failed", 2: "held", 3: "running", 4: "pending" });
     expect((await c.api("alice", "GET", "/api/jobs?state=failures")).body.map((j: any) => j.id)).toEqual([1]);
-    expect((await c.api("alice", "GET", "/api/jobs/counts")).body).toEqual({ unfinished: 3, running: 1, pending: 1, held: 1, failures: 1, finished: 1 });
-    expect((await c.api("alice", "GET", "/api/jobs/counts?user=bob")).body).toEqual({ unfinished: 0, running: 0, pending: 0, held: 0, failures: 0, finished: 0 });
+    expect((await c.api("alice", "GET", "/api/jobs/counts")).body).toEqual({ unfinished: 3, running: 1, pending: 1, idle: 0, held: 1, failures: 1, finished: 1 });
+    expect((await c.api("alice", "GET", "/api/jobs/counts?user=bob")).body).toEqual({ unfinished: 0, running: 0, pending: 0, idle: 0, held: 0, failures: 0, finished: 0 });
   });
 
   it("filters tasks by their exact machine, apart from text in their commands", async () => {

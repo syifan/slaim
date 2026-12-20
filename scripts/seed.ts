@@ -6,7 +6,7 @@
  * step happened. Deterministic: the same `now` gives the same data.
  */
 import { fingerprint, type Resources } from "../src/scheduler.ts";
-import { USAGE_SAMPLE_MS, type Store } from "../src/db.ts";
+import { contentHash, USAGE_SAMPLE_MS, type Store } from "../src/db.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -370,6 +370,40 @@ export function seed(store: Store, now = Date.now()): Seeded {
         }
       }
 
+      // Two open jobs of a dispatcher that picks its next runs from the last results: one waits for it, one still runs.
+      const project = PROJECTS.find((p) => p.name === "cache-policy")!;
+      const openJob = (hoursAgo: number, name: string, batches: number[], runningOfLast: number) => {
+        const createdAt = now - hoursAgo * HOUR;
+        const jobId = at(createdAt, () =>
+          store.createJob({
+            user: "syifan", name, intent: "Search the cache design space, each round around the best of the last one", priority: 0,
+            os: "linux", arch: null, labels: [], token: `slaim_job_demo_${name}`, held: false, acceptsTasks: true, tasks: [],
+          }),
+        );
+        batches.forEach((n, b) => {
+          const addedAt = createdAt + b * HOUR;
+          const sent = Array.from({ length: n }, (_, i) => ({ command: `./akita-cache --round ${b} --candidate ${i}`, env: {}, resources: declares(project, i) }));
+          const tasks = sent.map(({ resources, ...t }) => ({ ...t, ...resources, fingerprint: fingerprint(t.command) }));
+          at(addedAt, () => store.appendTasks(jobId, `round-${b}`, contentHash(sent), () => tasks));
+          const added = store.listTasks({ jobId, limit: n, offset: taskCountOf(jobId) - n });
+          const last = b === batches.length - 1;
+          for (const t of last ? added.slice(0, runningOfLast || n) : added) {
+            const machine = ledger.place(project, t);
+            if (!machine) break;
+            at(addedAt + MINUTE, () => {
+              store.placeTask(t.id, machine);
+              store.confirmTaskStart(t.id);
+              store.recordTaskPeak(t.id, t.memoryMb * 0.6);
+            });
+            if (!last || !runningOfLast) at(addedAt + (10 + t.idx % 40) * MINUTE, () => store.finishTask(t.id, 0, null));
+          }
+          taskCount += n;
+        });
+      };
+      const taskCountOf = (jobId: number) => store.countTasks({ jobId });
+      openJob(5, "cache-search-a", [16, 8, 8], 0);
+      openJob(2.5, "cache-search-b", [16, 12, 12], 6);
+
       // A few tasks of the big job were lost with epyc-112 and wait to run again.
       const lost = store.listTasks({ jobId: bigJobId, state: "pending", limit: 2, order: "index" });
       for (const t of lost) {
@@ -415,7 +449,7 @@ export function seed(store: Store, now = Date.now()): Seeded {
         store.addUsageSample(t, samples.filter((s) => s.cores > 0 || s.waiting > 0));
       }
       clock = now;
-      return { machines, bigJobId, jobs: plans.length, tasks: taskCount };
+      return { machines, bigJobId, jobs: plans.length + 2, tasks: taskCount };
     });
   } finally {
     Date.now = realNow;
