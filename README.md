@@ -170,12 +170,15 @@ users can read the record on the Policy agent page. A job's page links to
 the runs that were woken by an event about the job or changed something
 about it; a run that only looked at the job is not among them. Everyone can
 thus read the admins' policies and the list of users with their quotas,
-which the prompt contains. The providers' API keys are blanked out of the
-record and of what the model is given; the text of a request or a policy
-itself stays as its author wrote it, where requests and policies are listed.
-The record is kept for good: expect up to some 300 kB per run for 200
-machines and 200 unfinished jobs, and more if the agent asks for the state
-several times.
+which the prompt contains. A run blanks out the providers' API keys, those
+configured when it started and those configured at the moment something is
+recorded or sent to the model; what is already recorded or already in the
+conversation stays as it is. The text of a request or a policy itself also
+stays as its author wrote it, where requests and policies are listed. Any
+other secret that somebody writes into free text (an intent, a request, a
+command) can be read in the record by every user. The record is kept for
+good: expect up to some 300 kB per run for 200 machines and 200 unfinished
+jobs, and more if the agent asks for the state several times.
 
 ## Configuration
 

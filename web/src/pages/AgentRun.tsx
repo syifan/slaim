@@ -96,7 +96,7 @@ export function AgentRunPage({ id }: { id: string }) {
             />
           </Section>
 
-          <Section title="What it was given" hint="Exactly as sent to the model; an API key would be blanked out.">
+          <Section title="What it was given" hint="Exactly as sent to the model. The API keys configured when the run started, and those configured when something was recorded or sent, are blanked out; what was already recorded or in the conversation by then stays as it was.">
             <Long name="instructions" text={r.instructions} open={false} />
             <Long name="prompt" text={r.prompt} open={false} />
           </Section>

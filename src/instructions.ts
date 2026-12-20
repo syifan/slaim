@@ -75,6 +75,8 @@ A task's command is a shell command line; this job needs no input files:
 - \`priority\` is -100 to 100, default 0. Higher runs first.
 - \`intent\` is free text for slaim's policy agent, which may change the
   job's priority because of it. Leave it out if there is nothing to say.
+  Put no secrets into an intent, a request or a command: the agent's runs are
+  on record, and every user can read them there.
 - \`hold: true\` keeps the job from starting until you call
   \`POST /api/jobs/<id>/start\`. Use it when you upload input files (section 3).
 - For many tasks you can send JSON Lines instead
@@ -250,7 +252,8 @@ declined), \`resolution\` (the agent's answer) and \`agentChanges\` (what it
 changed, each with a reason). While the agent's model cannot be reached
 (\`GET /api/agent/status\` says whether it is \`failing\`), requests wait and are
 answered later; do not send them again. If \`GET /api/info\` says
-\`"agentEnabled": false\`, nobody will answer requests.
+\`"agentEnabled": false\`, nobody will answer requests. Put no secrets into a
+request: every user can read it.
 
 ## Other endpoints
 

@@ -200,8 +200,12 @@ Two layers.
   failed ones before it had changed.
 - **Audit**: of every attempt, what the agent was given (events, exact
   instructions and prompt), each step (text, tool calls, results, tokens) and
-  what it changed is kept without limit and readable by every user. It never
-  holds an API key or a job token.
+  what it changed is kept without limit and readable by every user. A run
+  blanks out the agent's API keys, those configured when it started and those
+  configured at the moment something is recorded or sent. Job tokens are never
+  part of what the agent is given, so they are not in the record. Secrets that
+  somebody writes into free text (an intent, a request, a command) can be
+  read there by every user.
 - Model: OpenAI `gpt-6.2-sol` by default; provider, model, base URL and API
   key are set in the admin console. The key is write-only there (only its
   last four characters are shown) and is never read from the environment.
