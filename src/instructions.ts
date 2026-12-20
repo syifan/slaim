@@ -200,7 +200,8 @@ have only standard tools: sh, curl, tar and the like.
   \`agentHold\` is null unless the policy agent keeps the job's waiting tasks
   from starting: \`{"state", "since", "reason"}\`, where \`state\` is
   "waiting" until the agent has first decided about the job, and "held" if it
-  decided to hold it. The job's own \`state\` is "pending" meanwhile. There is
+  decided to hold it. The job's own \`state\` goes on describing its tasks
+  (pending, but also running, idle, or held by you), so look at \`agentHold\`. There is
   no need to submit it again: while the agent's model cannot be reached
   (\`GET /api/agent/status\` says whether it is \`failing\`), new jobs wait.
   \`machines\` lists the machines the agent allows, null for any, and
@@ -265,7 +266,8 @@ wait until tonight":
 The policy agent reads it and may hold, release, cancel or limit your jobs to
 some machines, change priorities, reserve a machine or set quotas. Say until
 when a wish holds, if it ends; times are read in the cluster's time zone
-unless you name another. \`GET /api/requests/<id>\` shows \`status\` (open,
+unless you name another. They are not exact: tasks may still start for a while
+after the time at which they should not, and then run to their end. \`GET /api/requests/<id>\` shows \`status\` (open,
 done, declined, lasting, ended, withdrawn), \`resolution\` (the agent's answer) and \`agentChanges\` (what it
 changed, each with a reason). \`lasting\` means that the request stays in force,
 also for jobs you submit later, until \`endsAt\` or, if that is null, until

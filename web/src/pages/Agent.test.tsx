@@ -191,7 +191,8 @@ test("a job the agent holds shows the reason, and the decisions behind it", asyn
   vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs/7": held, "GET /api/agent/runs?job=7&limit=5": { body: [run(3, { changes: [change, other] })] }, "GET /api/agent/status": { body: well } }));
   openJob();
   expect(await screen.findByText(/^Held by the policy agent since/)).toBeTruthy();
-  expect(screen.getByText(/request 3 of alice/)).toBeTruthy();
+  expect(screen.getByText("request 3 of alice")).toBeTruthy();
+  expect(screen.getByText("Tasks that run already go on.")).toBeTruthy();
   expect(await screen.findByText("hold job: because of request 3")).toBeTruthy();
   expect(screen.queryByText(/another job/)).toBeNull();
 });

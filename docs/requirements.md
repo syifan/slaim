@@ -189,7 +189,9 @@ Two layers.
 - For a job it may also set the machines that tasks may start on, and the
   priority. Holds and machine limits do not affect running tasks. Cancelling
   kills them, and must name a request of the job's owner, an admin policy or
-  the job's intent as its ground, which is checked. Further tools: machine
+  the job's intent as its ground. The code checks that the ground exists and
+  that a request is the owner's and still counts; whether its text calls for
+  cancelling is the agent's judgment. Further tools: machine
   reservations (exclusive use for a time window), user quotas, slow-start
   settings. It has no shell or file-system access.
 - **Lasting requests**: the agent may answer a request by keeping it in
@@ -201,7 +203,9 @@ Two layers.
 - **Wake-ups**: for rules that depend on time the agent schedules when it is
   to be woken next. One that was missed fires as soon as the head is up and
   the agent on. Times are meant in the head's time zone unless the text says
-  otherwise.
+  otherwise. They are not exact: until the agent has answered a wake-up, tasks
+  of released jobs may start under the old settings, and then run to their
+  end.
 - While the agent is off, jobs start at once, and its holds and machine
   limits are suspended until it is on again.
 - Users submit natural-language requests that are not tied to one job (e.g.
@@ -230,7 +234,7 @@ Two layers.
   read there by every user.
 - Model: OpenAI `gpt-6.2-sol` by default; provider, model, base URL and API
   key are set in the admin console. The key is write-only there (only its
-  last four characters are shown) and is never read from the environment.
+  last four characters are shown, if it has at least 12) and is never read from the environment.
   Without a key the agent is off. A change of these settings, also setting
   or removing the key, applies from the agent's next run; a run in progress
   finishes with the settings it started with. Tests use a fake model.

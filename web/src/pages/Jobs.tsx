@@ -8,7 +8,7 @@ import { Page, StateChip } from "../components/bits.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
-import { ago, clock, cores, count, resourceRange } from "../format.ts";
+import { ago, cores, count, resourceRange } from "../format.ts";
 import { pageOf, useQueryParams } from "../useQueryParams.ts";
 
 const PAGE_SIZE = 25;
@@ -33,7 +33,7 @@ const LABELS: Record<Filter, string> = {
 function Now({ job }: { job: Job }) {
   const running = job.taskCounts.running ?? 0;
   if (running > 0) return <>{cores(job.coresInUse)}</>;
-  if (job.agentHold) return <StateChip state="held" label={job.agentHold.state === "waiting" ? `waits for the policy agent since ${clock(job.agentHold.since)}` : "held by the policy agent"} />;
+  if (job.agentHold) return <StateChip state="held" label={job.agentHold.state === "waiting" ? "waits for agent" : "held by agent"} />;
   return <StateChip state={job.state} label={job.state === "pending" ? "waiting" : job.state} />;
 }
 

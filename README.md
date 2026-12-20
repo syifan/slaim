@@ -144,7 +144,8 @@ The agent is off until an admin gives it an API key: Admin > Policy agent.
 It uses OpenAI's `gpt-6.2-sol` by default; choose Anthropic and a model
 there, or point either provider at a compatible server with a base URL.
 "Test connection" makes one small call to the model. The key is write-only:
-the site shows only its last four characters. It is stored in the database
+the site shows only its last four characters, and none of a key shorter than
+12 characters. It is stored in the database
 in plain text, so keep the data directory readable by the head's account
 only. slaim does not read `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` from the
 environment. A change of these settings, also setting
@@ -157,8 +158,10 @@ submission thus costs a run of the model, or a share of one, as what arrives
 during a run is handled together in the next. The agent may also hold a job,
 limit the machines its tasks may start on, set its priority, reserve machines
 and set quotas. It cancels a job only if the job's owner, a policy or the
-job's own intent calls for it, which is checked. Its decisions and their
-reasons are on the job's page.
+job's own intent calls for it. slaim checks that the request, policy or
+intent it names exists, and that a request is the job owner's and still
+counts; whether the text calls for cancelling is the model's judgment. Its
+decisions and their reasons are on the job's page.
 
 A request can stay in force ("lasting"): the agent then sees it in every run
 until it ends, at a given time or because its user or an admin withdraws it
@@ -166,6 +169,11 @@ on the Policy agent page. For rules that depend on the time, the agent
 schedules its own wake-ups; they are listed there too. It takes times as
 meant in the time zone of the head's process, unless the text says otherwise;
 set `TZ` for the service if that is not the team's.
+
+Times are not exact. When a wake-up is due, also one missed while the head was
+down, tasks of jobs that were already released may still start under the old
+settings until the agent has answered, which takes longer while its provider
+fails. Such tasks then run to their end.
 
 Without a key, jobs start at once, and requests and policies get no answer.
 Turning the agent off also suspends its holds and machine limits, as nobody

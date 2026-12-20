@@ -1788,7 +1788,7 @@ export class Store {
    * only: of events that say the same it keeps the first, as the next run
    * sees the state after all of them. A request that a successful run has
    * answered meanwhile, or a job it has decided, needs no other run. Left
-   * out are new requests that were withdrawn and all about jobs that were
+   * out are new requests that are over by now and all about jobs that were
    * cancelled: so a text that a provider refuses can be taken out of the way.
    */
   takeAgentEvents(limit: number): AgentEvent[] {
@@ -1805,7 +1805,7 @@ export class Store {
         `SELECT id, at, event FROM agent_events WHERE runId IS NULL
            AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id = json_extract(event, '$.jobId') AND cancelled = 1)
            AND NOT (json_extract(event, '$.type') = 'request_submitted'
-             AND EXISTS (SELECT 1 FROM requests WHERE requests.id = json_extract(event, '$.requestId') AND status = 'withdrawn'))
+             AND EXISTS (SELECT 1 FROM requests WHERE requests.id = json_extract(event, '$.requestId') AND status IN ('withdrawn', 'ended')))
          ORDER BY id LIMIT ?`,
         limit,
       ).map((r) => ({

@@ -474,6 +474,31 @@ describe("a text the provider refuses", () => {
     expect(await runs(c)).toHaveLength(1);
   });
 
+  it("leaves the prompt, too, when it was a lasting request of a failed attempt and has ended since", async () => {
+    at("2027-03-01T06:00:00Z");
+    const answers = [
+      call(["resolve_request", { requestId: 1, status: "lasting", endsAt: "2027-03-02T00:00:00Z", reason: "Until tomorrow." }]), new Error("down"),
+      release(1), say("Released."),
+    ];
+    const model = scripted();
+    model.doGenerate = async (options) => {
+      if (answers.length <= 2 && JSON.stringify(options.prompt).includes("forbidden")) throw new Error("content policy");
+      const next = answers.shift()!;
+      if (next instanceof Error) throw next;
+      return next;
+    };
+    const c = testCluster({ model, agentRetry: AT_ONCE });
+    await c.addMachine("m1");
+    await c.api("alice", "POST", "/api/requests", { text: "forbidden" });
+    await refused(c);
+    await c.api("bob", "POST", "/api/jobs", job(1));
+    at("2027-03-02T00:00:00Z");
+    await c.tick();
+    expect(await getRequest(c, 1)).toMatchObject({ status: "ended" });
+    await started(c, 1);
+    expect((await runs(c))[0]).toMatchObject({ summary: "Released.", events: [{ type: "job_submitted", jobId: 1 }, { type: "request_ended", requestId: 1 }] });
+  });
+
   it("leaves the prompt after one more attempt if the agent had acted on the request, which it then undoes", async () => {
     let strict = false;
     const quota = (maxCores: number | null) => call(["set_user_quota", { user: "bob", maxCores, reason: "request 1" }]);

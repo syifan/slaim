@@ -6,7 +6,7 @@ import type { Redact } from "./redact.ts";
 
 const reason = z.string().min(1).describe("Why you make this change. Shown to users and admins.");
 const time = z.iso.datetime({ offset: true });
-/** What calls for a change that takes something from a user. */
+/** What the model says calls for a change that takes something from a user. The tools check that it exists and may count, not what its text says. */
 const ground = z.union([z.object({ requestId: z.number().int() }), z.object({ policyId: z.number().int() })]);
 const fail = (error: string) => ({ ok: false as const, error });
 
@@ -125,7 +125,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     return UNFINISHED_STATES.includes(job.state) ? job : `job ${jobId} is finished: ${job.state}`;
   };
 
-  /** Checks what is said to call for a change to a job or a request of `user`; a message if it does not hold. */
+  /** Checks that what is said to call for a change to a job or a request of `user` exists and may count for it; a message if not. Whether its text calls for the change is the model's judgment. */
   const checkGround = (g: z.infer<typeof ground>, user: string): string | null => {
     if ("policyId" in g) return store.listPolicies().some((p) => p.id === g.policyId) ? null : `no policy ${g.policyId}`;
     const request = store.getRequest(g.requestId);

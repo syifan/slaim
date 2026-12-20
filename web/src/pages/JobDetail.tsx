@@ -246,7 +246,8 @@ function AgentDecision({ job }: { job: Job }) {
     <Stack gap="xs" mt="sm">
       {hold && (
         <Notice tone="warning" title={hold.state === "waiting" ? `Waits for the policy agent since ${when(hold.since)}` : `Held by the policy agent since ${when(hold.since)}`}>
-          {hold.state === "waiting" ? "The agent decides about every new job before it starts." : hold.reason} Tasks that run already go on.
+          {hold.state === "waiting" ? "The agent decides about every new job before it starts." : hold.reason}
+          <div>Tasks that run already go on.</div>
         </Notice>
       )}
       {hold && status.data?.failing && <Failing failing={status.data.failing} />}
