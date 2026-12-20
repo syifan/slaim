@@ -192,8 +192,9 @@ not answer the request, and cancels nothing because of that conversation. The
 run that asked may still do what can be undone, e.g. limit a job's machines; the
 reply wakes another run. slaim sends no e-mail: one has to look, or have one's agent wait for
 messages (`GET /api/messages`). After 20 messages sent with personal API
-tokens in a row, a conversation takes no more from such tokens until someone
-writes there from a login session, i.e. on the website. That keeps two agents
+tokens since the last one from a login session, i.e. on the website, a
+conversation takes no more from such tokens until someone writes there on the
+website; the agent's messages neither count nor reset it. That keeps two agents
 from talking for ever; it does not prove that a human wrote.
 
 A request can stay in force ("lasting"): the agent then sees it in every run

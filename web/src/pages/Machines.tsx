@@ -5,7 +5,7 @@ import { useState } from "react";
 import { api, ApiError } from "../api/client.ts";
 import { POLL, useAction, useApiQuery } from "../api/hooks.ts";
 import type { JoinInfo, Machine, MemoryGroup, Reservation, User } from "../api/types.ts";
-import { CopyBlock, NumberField, Page, Section, StateChip } from "../components/bits.tsx";
+import { CopyBlock, Notice, NumberField, Page, Section, StateChip } from "../components/bits.tsx";
 import { SegmentBar } from "../components/marks.tsx";
 import { TONE_COLOR } from "../theme.ts";
 import { confirmDestructive } from "../components/confirm.tsx";
@@ -119,10 +119,13 @@ function SshSettings({ machine: m, onClose }: { machine: Machine; onClose: () =>
 /** What the policy agent and everybody should know about a machine, in plain words. */
 function NoteEditor({ machine: m, onClose }: { machine: Machine; onClose: () => void }) {
   const [note, setNote] = useState(m.note);
+  // The note as it was when the editor opened: saving fails if it has changed since.
+  const [expected] = useState(m.note);
   const save = useAction({
-    run: () => api<Machine>("PUT", `${ADMIN}/${m.name}/note`, { note: note.trim() }),
+    run: () => api<Machine>("PUT", `${ADMIN}/${m.name}/note`, { note: note.trim(), expected }),
     success: `Note on ${m.name} saved`,
     invalidates: [MACHINES, "/api/admin/audit"],
+    onError: () => true, // shown in the editor, which keeps the draft
   });
   return (
     <Modal opened onClose={onClose} title={`Note on ${m.name}`}>
@@ -130,6 +133,7 @@ function NoteEditor({ machine: m, onClose }: { machine: Machine; onClose: () => 
         <Stack gap="sm" align="flex-start">
           <Text size="sm">The policy agent keeps to it as it does to the policies, and every user sees it.</Text>
           <Textarea w="100%" label="Note" placeholder="e.g. Only usable from 8 pm to 8 am" autosize minRows={3} maxLength={4000} value={note} readOnly={save.isPending} onChange={(e) => setNote(e.currentTarget.value)} />
+          {save.error && <Notice tone="bad" title="Not saved">{save.error.message}</Notice>}
           <Button type="submit" loading={save.isPending}>Save</Button>
         </Stack>
       </form>

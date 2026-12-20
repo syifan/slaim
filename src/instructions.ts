@@ -302,8 +302,8 @@ tonight":
 
 and the same at \`/api/requests/<id>/messages\`. Status 409 has two causes; the
 \`error\` says which. Either the job is finished or the request over: submit a new
-request. Or the last 20 messages there were sent with personal API tokens: ask
-your user to go on on the website. A message to a request
+request. Or 20 messages there were sent with personal API tokens since the last
+one from a login session: ask your user to go on on the website. A message to a request
 that was done or declined opens it again.
 
 \`GET /api/messages\` lists messages, oldest first: \`id\`, \`jobId\` or
@@ -342,9 +342,10 @@ Handle what it printed, then start it again with \`SEEN\` set to the last id.
   for you, newest first; without \`limit\` (at most 10000) they return up to 100.
 - Other messages need no answer. Send no thanks or confirmations: each message
   costs a run of the agent.
-- After 20 messages sent with personal API tokens in a row, a conversation takes no
-  more from such tokens (status 409) until someone writes there from a login
-  session, i.e. on the website: ask your user to go on at the address in the error.
+- After 20 messages sent with personal API tokens since the last one written from
+  a login session, i.e. on the website, a conversation takes no more from such
+  tokens (status 409); the policy agent's replies do not count and do not reset
+  it. Ask your user to go on at the address in the error.
 
 ## Other endpoints
 

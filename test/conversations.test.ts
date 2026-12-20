@@ -339,9 +339,8 @@ describe("the agent and a conversation", () => {
       expect(outputs(c, 4)).toMatchObject([{ ok: true }]);
     });
 
-    it("is not hidden by a question that the same run asks after it", async () => {
+    it("cannot be hidden by a question of the same run, which is refused there too", async () => {
       const end = (because: object): Call => ["end_request", { requestId: 1, because, reason: "x" }];
-      const WAITS = expect.stringContaining("still waits for a reply");
       const c: TestCluster = testCluster({
         model: interrupted(
           release(1), say("Ok."), call(resolve(1, "lasting", "Kept.")), say("Kept."), // 1
@@ -357,11 +356,11 @@ describe("the agent and a conversation", () => {
       await submit(c, job(1, { intent: "cancel it if m1 is busy" }));
       await ask(c, "keep off m1");
       await post(c, "/api/admin/policies", { text: "no requests" }, "admin");
-      expect(outputs(c, 3).map((o) => o.error ?? "ok")).toEqual([NEWER, "ok", NEWER, WAITS, "ok", WAITS, WAITS, WAITS]);
+      expect(outputs(c, 3).map((o) => o.error ?? "ok")).toEqual(Array(8).fill(NEWER));
       expect(run(c, 3).steps[1]!.toolCalls[0]!.output).toEqual({ ok: false, error: NEWER });
-      // The next run has read them: the policy need not wait for the answer, all else does.
+      // The next run has read them.
       expect(run(c, 4).events).toMatchObject([{ messageId: 2 }, { messageId: 3 }]);
-      expect(outputs(c, 4).map((o) => o.error ?? "ok")).toEqual([WAITS, "ok", WAITS]);
+      expect(outputs(c, 4).map((o) => o.error ?? "ok")).toEqual(["ok", "no lasting request 1", "ok"]);
     });
   });
 
@@ -482,6 +481,37 @@ describe("the agent and a conversation", () => {
     expect(run(c, 4).steps[2]!.toolCalls[0]!.output).toMatchObject({ ok: true }); // the model has it in hand now
   });
 
+  it("counts what a tool shows only from the next step, when the model has seen it", async () => {
+    const queryJob: Call = ["query_job", { jobId: 1 }];
+    const cancel: Call = ["cancel_job", { jobId: 1, because: { intent: true }, reason: "its intent" }];
+    const c = testCluster({ model: scripted(release(1), say("Ok."), say("Seen."), call(queryJob, cancel), call(cancel), say("Cancelled.")) });
+    await submit(c, job(1, { intent: "cancel it at once if m1 is busy" }));
+    await write(c, "jobs/1", "still so");
+    await post(c, "/api/admin/policies", { text: "p" }, "admin");
+    const [first, second] = run(c, 3).steps.map((s) => s.toolCalls.map((x) => x.output as any));
+    expect(first![1]).toEqual({ ok: false, error: expect.stringContaining("call query_job first") });
+    expect(second).toMatchObject([{ ok: true }]);
+  });
+
+  it("writes nothing into a conversation with a message that the run was not given", async () => {
+    const answers: (Answer | (() => Promise<Answer>))[] = [
+      call(question({ requestId: 1 }, "Which machine?")),
+      async () => (await c.api("alice", "POST", "/api/requests/1/messages", { text: "m1" }), call(resolve(1, "done", "Kept off m1."), question({ requestId: 1 }, "Sure?"), note({ requestId: 1 }, "Ok."))),
+      say("Asked."),
+      call(resolve(1, "lasting", "Kept off m1.")), say("Kept."),
+    ];
+    const model = scripted();
+    model.doGenerate = async () => {
+      const next = answers.shift()!;
+      return typeof next === "function" ? next() : next;
+    };
+    const c: TestCluster = testCluster({ model });
+    await ask(c, "keep my jobs off the slow machine");
+    expect(run(c, 1).steps[1]!.toolCalls.map((x) => (x.output as any).error)).toEqual(Array(3).fill(expect.stringContaining("that this run was not given")));
+    expect(outputs(c, 2)).toMatchObject([{ ok: true, status: "lasting" }]);
+    expect(await texts(c, "request=1")).toEqual(["Which machine?", "m1", "Kept off m1."]);
+  });
+
   it("is given every message that the events name, however many came after them; none once the job is finished and an attempt failed", async () => {
     const model = scripted();
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
@@ -568,17 +598,18 @@ describe("the agent and a conversation", () => {
     expect(await get(c, "/api/requests/1")).toMatchObject({ status: "open", resolution: null, runId: null, resolvedAt: null, endsAt: null });
   });
 
-  it("is told of a message that came while it answered, and can answer again", async () => {
+  it("is given a message that came after its answer, in the same run, with the request open again, and answers again", async () => {
     const answers: Answer[] = [call(resolve(1, "done", "Done.")), say("Done."), call(resolve(1, "declined", "That I cannot.")), say("Declined.")];
     const model = scripted();
     const c = testCluster({ model });
     model.doGenerate = async () => {
-      if (answers.length === 4) await c.api("alice", "POST", "/api/requests/1/messages", { text: "and the moon" });
+      // After the answer, before the run ends.
+      if (answers.length === 3) await c.api("alice", "POST", "/api/requests/1/messages", { text: "and the moon" });
       return answers.shift()!;
     };
     await ask(c, "x");
-    expect(run(c, 2).events).toMatchObject([{ type: "message_posted", messageId: 1 }]);
-    expect(state(c, 2).answeredRequests).toMatchObject([{ id: 1, status: "done", yourAnswer: "Done.", conversation: [{ text: "and the moon" }, { text: "Done." }] }]);
+    expect(run(c, 2).events).toMatchObject([{ type: "message_posted", messageId: 2 }]);
+    expect(state(c, 2).openRequests).toMatchObject([{ id: 1, conversation: [{ text: "Done." }, { text: "and the moon" }] }]);
     expect(await get(c, "/api/requests/1")).toMatchObject({ status: "declined", resolution: "That I cannot." });
   });
 
@@ -691,7 +722,7 @@ describe("a message that the provider refuses", () => {
     const answers = [
       call(["set_machine_note", { machine: "m1", replaces: null, note: "forbidden", because: { requestId: 1 }, reason: "forbidden" }], ["set_machine_note", { machine: "m1", replaces: "forbidden", note: null, because: { requestId: 1 }, reason: "forbidden" }]),
       call(resolve(1, "done", "What is forbidden is done.")), new Error("down"),
-      say("Seen."),
+      call(["query_request", { requestId: 1 }]), say("Seen."),
     ];
     const c = testCluster({ model: squeamish(answers, 3), agentRetry: NEVER });
     await c.addMachine("m1");
@@ -701,6 +732,8 @@ describe("a message that the provider refuses", () => {
     expect(run(c, 2)).toMatchObject({ summary: "Seen." });
     expect(run(c, 2).prompt).toMatch(/set_machine_note[^]*resolve_request/); // what was changed is told
     expect(state(c, 2).answeredRequests).toEqual([{ id: 1, user: "admin", status: "done", text: "(left out after a failed attempt)" }]);
+    expect(outputs(c, 2)).toEqual([expect.objectContaining({ id: 1, status: "done", text: "(left out after a failed attempt)" })]);
+    expect(JSON.stringify(run(c, 2).steps)).not.toContain("forbidden");
   });
 
   it("leaves it once its request, in force until then, has ended", async () => {
@@ -728,6 +761,10 @@ describe("a machine's note", () => {
     await put("only from 8 pm"); // no change
     await settle(c);
     expect((await get(c, "/api/machines"))[0]).toMatchObject({ note: "only from 8 pm", paused: null });
+    // An editor that opened the note before this change cannot overwrite it.
+    const stale = await c.api("admin", "PUT", "/api/admin/machines/m1/note", { note: "free", expected: "" });
+    expect([stale.status, stale.body.error]).toEqual([409, expect.stringContaining("was changed meanwhile")]);
+    expect((await c.api("admin", "PUT", "/api/admin/machines/m1/note", { note: "only from 8 pm", expected: "only from 8 pm" })).status).toBe(200);
     expect((await c.api("admin", "GET", "/api/admin/audit")).body).toMatchObject([{ user: "admin", key: "machines.m1.note", oldValue: '""', newValue: '"only from 8 pm"' }]);
     expect(c.slaim.store.countAgentRuns({})).toBe(1);
     expect(run(c, 1).events).toEqual([{ type: "machine_note_changed", machine: "m1" }]);

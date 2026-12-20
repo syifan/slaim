@@ -104,11 +104,19 @@ export interface Concerned {
   requests: Map<number, boolean>;
   /** The messages that the events name. */
   messages: number[];
-  /** The conversations that the run has been shown whole, as `key` names them. */
+  /** The conversations that the run has been shown whole, as `key` names them: in its prompt, or by a tool in an earlier step. */
   shown: Set<string>;
+  /** Those that tools of the current step show. The model sees them only in its next step: `stepEnded` adds them to `shown`. */
+  queried: Set<string>;
 }
 
-export const concernedWith = (shown = new Set<string>()): Concerned => ({ jobs: new Map(), requests: new Map(), messages: [], shown });
+export const concernedWith = (shown = new Set<string>()): Concerned => ({ jobs: new Map(), requests: new Map(), messages: [], shown, queried: new Set() });
+
+/** Call when a step of the run has ended: what its tools showed, the model has seen now. */
+export function stepEnded(about: Concerned): void {
+  for (const k of about.queried) about.shown.add(k);
+  about.queried.clear();
+}
 
 /** A job that the events are about, as the agent sees it. */
 function concernedJob(store: Store, j: JobSummary, about: Concerned) {
@@ -288,9 +296,11 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
    * Every tool that writes into a conversation checks this first; a message if
    * it may not. After a question of the agent's own nothing goes there before
    * the reply: the question would no longer count as open, and what waits for
-   * the reply would go ahead.
+   * the reply would go ahead. Nor while a message there has not been given to
+   * the run, e.g. a reply that came while it thought: what the run would write
+   * is from before it.
    */
-  const mayNotWrite = (to: Subject): string | null => (unanswered(to) ? WAITS : null);
+  const mayNotWrite = (to: Subject): string | null => (unanswered(to) ? WAITS : store.hasUnread(to, runId) ? NEWER : null);
 
   /** A machine's note is the admins' word: checks that one of them said what it is changed for. */
   const checkAdmin = (g: z.infer<typeof ground>): string | null => {
@@ -306,7 +316,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     query_state: tool({
       description: "The current state, as in the prompt: machines, unfinished jobs, requests in force and open, wake-ups, users and quotas, reservations and scheduler parameters.",
       inputSchema: z.object({}),
-      execute: async () => snapshot(store, concernedWith(about.shown)),
+      execute: async () => snapshot(store, concernedWith(about.queried)),
     }),
     list_jobs: tool({
       description: `All unfinished jobs, or one user's, by id: ${LISTED_JOBS} at a time, with the fields of activeJobs. For the next page pass the last id as afterId.`,
@@ -339,7 +349,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           peakMemoryMb: t.peakMemoryMb,
         }));
         if (about.jobs.get(jobId)) return { job: { ...job, name: LEFT_OUT, intent: LEFT_OUT, ...(job.machinesReason ? { machinesReason: LEFT_OUT } : {}) }, tasks };
-        return { job, ...conversation(store, { jobId }, job.messages, [], about.shown, QUERIED_MESSAGES), tasks };
+        return { job, ...conversation(store, { jobId }, job.messages, [], about.queried, QUERIED_MESSAGES), tasks };
       },
     }),
     query_request: tool({
@@ -348,9 +358,10 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       execute: async ({ requestId }) => {
         const r = store.getRequest(requestId);
         if (!r) return fail(`no request ${requestId}`);
-        const what = { id: r.id, user: r.user, status: r.status, submittedAt: iso(r.createdAt), yourAnswer: r.resolution, endsAt: r.endsAt === null ? null : iso(r.endsAt) };
+        const what = { id: r.id, user: r.user, status: r.status, submittedAt: iso(r.createdAt), endsAt: r.endsAt === null ? null : iso(r.endsAt) };
+        // An answer may repeat the text.
         if (about.requests.get(requestId)) return { ...what, text: LEFT_OUT };
-        return { ...what, text: r.text, ...conversation(store, { requestId }, r.messages, [], about.shown, QUERIED_MESSAGES), awaitingReply: r.awaitingReply };
+        return { ...what, text: r.text, yourAnswer: r.resolution, ...conversation(store, { requestId }, r.messages, [], about.queried, QUERIED_MESSAGES), awaitingReply: r.awaitingReply };
       },
     }),
     release_jobs: tool({

@@ -260,5 +260,22 @@ test("everybody sees a machine's note and why it is paused; an admin edits the n
   await userEvent.clear(field);
   await userEvent.type(field, "free to use ");
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
-  await waitFor(() => expect(writes.at(-1)).toEqual({ path: "PUT /api/admin/machines/marin-1/note", body: { note: "free to use" } }));
+  await waitFor(() => expect(writes.at(-1)).toEqual({ path: "PUT /api/admin/machines/marin-1/note", body: { note: "free to use", expected: "only from 8 pm" } }));
+});
+
+test("an admin's old draft of a note does not overwrite a newer one: the editor keeps it and says why", async () => {
+  const noted: Machine = { ...machine, draining: false, note: "only from 8 pm" };
+  serve({
+    "GET /api/machines": () => json([noted]),
+    "GET /api/admin/join": () => json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", workDir: "slaim", command: "curl | sudo sh" }),
+    "PUT /api/admin/machines/marin-1/note": () => json({ error: "the note on marin-1 was changed meanwhile, by someone else or the policy agent: look at it again" }, 409),
+  });
+  renderApp(<Machines me={user(true)} />, "/machines");
+  await userEvent.click(await screen.findByRole("button", { name: "Actions for marin-1" }));
+  await userEvent.click(await screen.findByRole("menuitem", { name: "Note" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  await userEvent.type(dialog.getByLabelText("Note"), ", and weekends");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  expect(await dialog.findByText(/was changed meanwhile/)).toBeTruthy();
+  expect((dialog.getByLabelText("Note") as HTMLTextAreaElement).value).toBe("only from 8 pm, and weekends");
 });

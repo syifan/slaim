@@ -223,9 +223,10 @@ Two layers.
   request, and cancels nothing because of that conversation. The run that asked
   may still do what can be undone; the reply wakes another run.
   A client can wait for new messages with a request that stays open for up to
-  a minute. After 20 messages sent with personal API tokens in a row, the
-  conversation takes no more from such tokens until someone writes there from a
-  login session, which counts as the website.
+  a minute. After 20 messages sent with personal API tokens since the last
+  one from a login session (the website), the conversation takes no more from
+  such tokens until someone writes there from one. The agent's messages neither
+  count nor reset it.
 - **Notes on machines**: admins describe a machine in their own words; the
   agent keeps to it as to a policy. It may change a note itself only on the
   word of an admin, which it names and the code checks.

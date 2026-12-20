@@ -3,7 +3,7 @@ import { UNFINISHED_STATES, type AgentEvent, type AgentLogEntry, type AgentToolC
 import type { PolicyEvent } from "./events.ts";
 import { modelError } from "./model.ts";
 import type { Redact } from "./redact.ts";
-import { LEFT_OUT, agentTools, concernedWith, localTime, requestState, snapshot, type Concerned } from "./tools.ts";
+import { LEFT_OUT, agentTools, concernedWith, stepEnded, localTime, requestState, snapshot, type Concerned } from "./tools.ts";
 
 const INSTRUCTIONS = `
 You are the policy agent of slaim, a job scheduler for a small team that shares a few machines.
@@ -223,6 +223,7 @@ export async function runAgent(store: Store, events: AgentEvent[], options: Agen
         // A failed call fails the attempt, so that every one is on record; the engine tries again.
         maxRetries: 0,
         onStepEnd: ({ reasoningText, text, content, usage }) => {
+          stepEnded(about);
           if (signal.aborted) return;
           try {
             store.addAgentStep(runId, {

@@ -415,7 +415,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     if (token !== null && store.tokenMessages(about) >= TOKEN_MESSAGES) {
       const page = "jobId" in about ? `jobs/${about.jobId}` : `agent/requests/${about.requestId}`;
       throw new HTTPException(409, {
-        message: `the last ${TOKEN_MESSAGES} messages here were sent with personal API tokens: go on on the website, then they are taken again: ${config.publicUrl}/${page}`,
+        message: `${TOKEN_MESSAGES} messages here were sent with personal API tokens since the last one from a login session (the agent's messages do not count): write on the website, then they are taken again: ${config.publicUrl}/${page}`,
       });
     }
     const message = store.addMessage(about, { author: c.get("user").login, token, text });
@@ -798,9 +798,13 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   });
   /** What the policy agent and everybody should know about the machine, in plain words; may be empty. */
   app.put("/api/admin/machines/:name/note", async (c) => {
-    const { note } = parse(z.strictObject({ note: z.string().trim().max(4000) }), await json(c));
+    // `expected`: the note as the editor showed it, so that an old draft does not overwrite a newer note.
+    const { note, expected } = parse(z.strictObject({ note: z.string().trim().max(4000), expected: z.string().optional() }), await json(c));
     store.transaction(() => {
       const m = machine(c);
+      if (expected !== undefined && expected !== m.note) {
+        throw new HTTPException(409, { message: `the note on ${m.name} was changed meanwhile, by someone else or the policy agent: look at it again` });
+      }
       if (note === m.note) return;
       store.updateMachine(m.name, { note });
       auditChanges(store, c.get("user").login, `machines.${m.name}`, { note: m.note }, { note });
