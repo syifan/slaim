@@ -60,9 +60,16 @@ function earlierAttempts(store: Store, events: AgentEvent[]): string[] {
 /** Of a request that has ended, the prompt names this many changes, the latest ones. */
 const ENDED_CHANGES = 50;
 
-/** What the agent needs to undo what it set for requests that are no longer in force. */
+/**
+ * What the agent needs to undo what it set for requests that are no longer in
+ * force. A request's own text is given once only: after a failed attempt it is
+ * left out, as it may be what the provider refuses, and can no longer be withdrawn.
+ */
 function endedRequests(store: Store, events: AgentEvent[]): string[] {
-  const ended = events.flatMap(({ event }) => (event.type === "request_ended" ? (store.getRequest(event.requestId) ?? []) : []));
+  const ended = events.flatMap(({ id, event }) => {
+    const request = event.type === "request_ended" && store.getRequest(event.requestId);
+    return request ? { ...request, text: store.wasTried(id) ? "(left out after a failed attempt)" : request.text } : [];
+  });
   if (ended.length === 0) return [];
   return [
     "## Requests that are no longer in force",

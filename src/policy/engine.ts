@@ -19,7 +19,7 @@ const BATCH = 100;
 /** Whether the agent is on, and whether it is failing: `GET /api/agent/status`. */
 export interface AgentStatus {
   enabled: boolean;
-  /** Set from the first failed attempt until a run succeeds. */
+  /** Set from the first failed attempt until a run succeeds or nothing is left to try. */
   failing: {
     since: number;
     attempts: number;
@@ -76,7 +76,8 @@ export class PolicyEngine {
   }
 
   get status(): AgentStatus {
-    const failing = this.enabled ? this.store.agentFailures(INTERRUPTED) : null;
+    // Once nothing waits any more, e.g. as a request was withdrawn, nothing fails either.
+    const failing = this.enabled && this.running ? this.store.agentFailures(INTERRUPTED) : null;
     return { enabled: this.enabled, failing: failing && { ...failing, nextAttemptAt: this.pause?.until ?? null } };
   }
 

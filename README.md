@@ -170,8 +170,7 @@ set `TZ` for the service if that is not the team's.
 Without a key, jobs start at once, and requests and policies get no answer.
 Turning the agent off also suspends its holds and machine limits, as nobody
 could lift them; they apply again when it is turned on, and jobs that still
-wait for a first decision are handed to it again. Turning it off is therefore
-the way out if its model is gone for good and jobs wait.
+wait for a first decision are handed to it again.
 
 What wakes the agent (a new job, a request, the end of one, a changed policy,
 a wake-up, a job's first failure, ...) waits in the database until a run that was given it succeeds, also across a
@@ -183,6 +182,12 @@ ends a pause at once. An attempt is told what failed ones before it had
 already changed, at most the 200 latest changes. A run that uses up its
 steps, or whose answer is cut off, counts as failed too. While attempts fail,
 the Policy agent page says so, since when and why.
+
+New jobs wait as long as attempts fail. If the same error comes back for ever
+because of a text, e.g. one the provider refuses, take that text out of the
+way: withdraw the request, remove the policy or cancel the job. The next
+attempt goes without it. Turning the agent off is the last way out, e.g. if
+its model is gone for good.
 
 Every attempt is on record: the events, the exact instructions and prompt,
 each step with its tool calls and their results, the model's reasoning if

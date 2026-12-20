@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MockLanguageModelV4 } from "ai/test";
 import { dir, job, testCluster, type TestCluster } from "./helpers.ts";
-import { call, release, say, scripted } from "./model.ts";
+import { call, release, say, scripted, type Answer } from "./model.ts";
 
 /** The policy agent decides which jobs start, when and where. */
 
@@ -417,6 +417,85 @@ describe("a lasting request", () => {
     await request(c, "and m2");
     for (const id of [1, 2]) expect((await c.api("alice", "POST", `/api/requests/${id}/withdraw`)).body).toMatchObject({ status: "withdrawn" });
     await turn(true);
-    expect((await runs(c))[0]).toMatchObject({ summary: "Undone.", events: [{ type: "request_ended", requestId: 1 }, { type: "request_ended", requestId: 2 }] });
+    expect((await runs(c))[0]).toMatchObject({ summary: "Undone.", events: [{ type: "request_ended", requestId: 1 }] }); // nothing was done about 2
+  });
+});
+
+describe("a text the provider refuses", () => {
+  /** Refuses every prompt with the word "forbidden"; else takes the next answer. */
+  const squeamish = (...answers: Answer[]) => {
+    const model = scripted(...answers);
+    const answer = model.doGenerate;
+    model.doGenerate = async (options) => {
+      if (JSON.stringify(options.prompt).includes("forbidden")) throw new Error("content policy");
+      return answer(options);
+    };
+    return model;
+  };
+  const refused = (c: TestCluster) => vi.waitFor(async () => expect((await runs(c)).filter((r) => r.error === "content policy").length).toBeGreaterThan(1));
+  const started = (c: TestCluster, jobId: number) => vi.waitFor(() => expect(places(c, jobId)).toEqual(["m1"]));
+
+  it("no longer blocks new jobs once its request is withdrawn, of which no later prompt speaks", async () => {
+    const c = testCluster({ model: squeamish(release(1), say("Released.")), agentRetry: AT_ONCE });
+    await c.addMachine("m1");
+    await c.api("alice", "POST", "/api/requests", { text: "forbidden" });
+    await c.api("bob", "POST", "/api/jobs", job(1));
+    await refused(c);
+    expect(places(c)).toEqual(["pending"]);
+    // Between two attempts: one that is under way might still act on the request.
+    await vi.waitFor(() => expect(c.slaim.store.mayHaveActedOn(1)).toBe(false), { interval: 0 });
+    expect((await c.api("alice", "POST", "/api/requests/1/withdraw")).body).toMatchObject({ status: "withdrawn" });
+    await started(c, 1);
+    const [last] = await runs(c);
+    expect(last).toMatchObject({ summary: "Released.", events: [{ type: "job_submitted", jobId: 1 }] });
+    expect(c.slaim.policy.status.failing).toBeNull();
+    expect((await runs(c)).at(-1).events).toMatchObject([{ type: "request_submitted", requestId: 1 }]); // still on record
+  });
+
+  it("no longer blocks them once the job with it as its intent is cancelled", async () => {
+    const c = testCluster({ model: squeamish(release(2), say("Released.")), agentRetry: AT_ONCE });
+    await c.addMachine("m1");
+    await c.api("alice", "POST", "/api/jobs", job(1, { intent: "forbidden" }));
+    await c.api("bob", "POST", "/api/jobs", job(1));
+    await refused(c);
+    await c.api("alice", "POST", "/api/jobs/1/cancel");
+    await started(c, 2);
+    expect((await runs(c))[0]).toMatchObject({ summary: "Released.", events: [{ type: "job_submitted", jobId: 2 }] });
+  });
+
+  it("is not reported as a failure any more when nothing else waits", async () => {
+    const c = testCluster({ model: squeamish(), agentRetry: NEVER });
+    await c.api("alice", "POST", "/api/jobs", job(1, { intent: "forbidden" }));
+    await c.slaim.policy.idle();
+    expect(c.slaim.policy.status.failing).toMatchObject({ error: "content policy" });
+    await c.api("alice", "POST", "/api/jobs/1/cancel");
+    c.slaim.policy.settingsChanged(); // ends the pause
+    await vi.waitFor(() => expect(c.slaim.policy.status.failing).toBeNull());
+    expect(await runs(c)).toHaveLength(1);
+  });
+
+  it("leaves the prompt after one more attempt if the agent had acted on the request, which it then undoes", async () => {
+    let strict = false;
+    const quota = (maxCores: number | null) => call(["set_user_quota", { user: "bob", maxCores, reason: "request 1" }]);
+    const answers = [quota(4), new Error("down"), quota(null), say("Undone.")];
+    const model = scripted();
+    model.doGenerate = async (options) => {
+      if (strict && JSON.stringify(options.prompt).includes("forbidden")) throw new Error("content policy");
+      const next = answers.shift()!;
+      if (next instanceof Error) throw next;
+      return next;
+    };
+    const c = testCluster({ model, agentRetry: { pausesMs: [1e9, 1], roundPauseMs: 1 } });
+    await request(c, "forbidden");
+    strict = true;
+    await c.api("alice", "POST", "/api/requests/1/withdraw");
+    c.slaim.policy.settingsChanged(); // ends the pause; this attempt is refused and the next one, too, waits
+    await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ error: "content policy" }));
+    await c.slaim.policy.idle();
+    c.slaim.policy.settingsChanged();
+    await vi.waitFor(async () => expect((await runs(c))[0].summary).toBe("Undone."));
+    expect((await runs(c))[0]).toMatchObject({ events: [{ type: "request_ended", requestId: 1 }] });
+    expect(c.slaim.store.getAgentRun(3)!.prompt).toMatch(/left out after a failed attempt[^]*set_user_quota/);
+    expect(c.slaim.store.getUser("bob")!.quotaCores).toBeNull();
   });
 });

@@ -1787,7 +1787,9 @@ export class Store {
    * The events the next run is given, oldest first. Call it between runs
    * only: of events that say the same it keeps the first, as the next run
    * sees the state after all of them. A request that a successful run has
-   * answered meanwhile, or a job it has decided, needs no other run.
+   * answered meanwhile, or a job it has decided, needs no other run. Left
+   * out are new requests that were withdrawn and all about jobs that were
+   * cancelled: so a text that a provider refuses can be taken out of the way.
    */
   takeAgentEvents(limit: number): AgentEvent[] {
     return this.transaction(() => {
@@ -1799,7 +1801,14 @@ export class Store {
            WHERE runId IS NULL AND json_extract(event, '$.type') = '${type}'`,
         );
       }
-      return this.all<Row>("SELECT id, at, event FROM agent_events WHERE runId IS NULL ORDER BY id LIMIT ?", limit).map((r) => ({
+      return this.all<Row>(
+        `SELECT id, at, event FROM agent_events WHERE runId IS NULL
+           AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id = json_extract(event, '$.jobId') AND cancelled = 1)
+           AND NOT (json_extract(event, '$.type') = 'request_submitted'
+             AND EXISTS (SELECT 1 FROM requests WHERE requests.id = json_extract(event, '$.requestId') AND status = 'withdrawn'))
+         ORDER BY id LIMIT ?`,
+        limit,
+      ).map((r) => ({
         id: r.id as number,
         at: r.at as number,
         event: JSON.parse(r.event as string),
@@ -1853,6 +1862,11 @@ export class Store {
     return r.since === null ? null : { since: r.since, attempts: r.attempts, error: r.error };
   }
 
+  /** Whether a run was given the event before. */
+  wasTried(eventId: number): boolean {
+    return this.get("SELECT 1 FROM agent_run_events WHERE eventId = ?", eventId) !== undefined;
+  }
+
   /** What failed runs that were given any of these events had changed, oldest first. */
   changesOfFailedRuns(eventIds: number[]): AgentLogEntry[] {
     return this.all<Row>(
@@ -1895,6 +1909,11 @@ export class Store {
       if (named.test(r.reason as string)) byId.set(r.id as number, this.toAgentLogEntry(r));
     }
     return [...byId.values()].sort((a, b) => a.id - b.id);
+  }
+
+  /** Whether the agent may have changed something because of a request, or may be about to: a run in progress may have read it. */
+  mayHaveActedOn(requestId: number): boolean {
+    return this.get("SELECT 1 FROM agent_runs WHERE finishedAt IS NULL") !== undefined || this.changesForRequest(requestId).length > 0;
   }
 
   /** The columns of a run as listed: without what it was given, which may be long. */

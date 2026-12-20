@@ -539,7 +539,8 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       if (!store.endRequest(request.id, "withdrawn", `withdrawn by ${user.login}`)) {
         throw new HTTPException(409, { message: `the request is ${request.status}: only an open or a lasting one can be withdrawn` });
       }
-      policy.emit({ type: "request_ended", requestId: request.id, user: request.user });
+      // An open request that the agent has not acted on leaves nothing to undo.
+      if (request.status === "lasting" || store.mayHaveActedOn(request.id)) policy.emit({ type: "request_ended", requestId: request.id, user: request.user });
     });
     return c.json(store.getRequest(request.id));
   });
