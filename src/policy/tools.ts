@@ -20,7 +20,7 @@ export const LEFT_OUT = "(left out after a failed attempt)";
 
 const WAITS = "your question there still waits for a reply";
 const NOT_SHOWN = "its texts were left out of your prompt after a failed attempt: do nothing that cannot be undone on the strength of them";
-const NEWER = "someone has written there since this run began: leave this to the next run, which that message wakes and which is given it";
+const NEWER = "there is a message there that this run was not given: leave this to a later run, which is woken by it and is given it";
 
 /** The agent is shown this many messages of a conversation, the latest. */
 const SHOWN_MESSAGES = 20;

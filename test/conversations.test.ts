@@ -272,7 +272,7 @@ describe("the agent and a conversation", () => {
   });
 
   describe("a message that comes during a run", () => {
-    const NEWER = expect.stringContaining("since this run began");
+    const NEWER = expect.stringContaining("that this run was not given");
     const cancel = (because: object, jobId = 1): Call => ["cancel_job", { jobId, because, reason: "x" }];
     /** Gives the answers in turn; a function is called first, while the model thinks. */
     const interrupted = (...answers: (Answer | (() => Promise<Answer>))[]) => {
@@ -361,7 +361,7 @@ describe("the agent and a conversation", () => {
       await vi.waitFor(() => expect(run(c, 3)).toMatchObject({ summary: "Cancelled." }));
       expect(run(c, 2).events).toHaveLength(100);
       expect(JSON.stringify(run(c, 2).events)).not.toContain('"messageId":102');
-      expect(outputs(c, 2)).toEqual(Array(2).fill({ ok: false, error: expect.stringContaining("leave this to the next run") }));
+      expect(outputs(c, 2)).toEqual(Array(2).fill({ ok: false, error: expect.stringContaining("leave this to a later run") }));
       expect(JSON.stringify(run(c, 3).events)).toContain('"messageId":102');
       expect(outputs(c, 3)).toMatchObject([{ ok: true }]);
     });
