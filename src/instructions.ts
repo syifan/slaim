@@ -300,8 +300,10 @@ tonight":
       -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
       -d '{"text": "this is urgent now"}'
 
-and the same at \`/api/requests/<id>/messages\`. Status 409 means that the job
-is finished or the request over: submit a new request. A message to a request
+and the same at \`/api/requests/<id>/messages\`. Status 409 has two causes; the
+\`error\` says which. Either the job is finished or the request over: submit a new
+request. Or the last 20 messages there were sent with personal API tokens: ask
+your user to go on on the website. A message to a request
 that was done or declined opens it again.
 
 \`GET /api/messages\` lists messages, oldest first: \`id\`, \`jobId\` or

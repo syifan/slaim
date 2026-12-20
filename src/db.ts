@@ -1824,6 +1824,11 @@ export class Store {
     return (filter.latest ? found.reverse() : found).map(this.toMessage);
   }
 
+  /** The id of the newest message of all; 0 without any. */
+  lastMessageId(): number {
+    return this.get<{ id: number }>("SELECT coalesce(max(id), 0) AS id FROM messages")!.id;
+  }
+
   /** How many messages of a conversation were sent with API tokens since the last one from the website. */
   tokenMessages(subject: Subject): number {
     const [key, id] = "jobId" in subject ? ["jobId", subject.jobId] : ["requestId", subject.requestId];

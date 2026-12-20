@@ -129,7 +129,7 @@ function NoteEditor({ machine: m, onClose }: { machine: Machine; onClose: () => 
       <form onSubmit={(e) => (e.preventDefault(), save.mutate(undefined, { onSuccess: onClose }))}>
         <Stack gap="sm" align="flex-start">
           <Text size="sm">The policy agent keeps to it as it does to the policies, and every user sees it.</Text>
-          <Textarea w="100%" label="Note" placeholder="e.g. Only usable from 8 pm to 8 am" autosize minRows={3} maxLength={4000} value={note} onChange={(e) => setNote(e.currentTarget.value)} />
+          <Textarea w="100%" label="Note" placeholder="e.g. Only usable from 8 pm to 8 am" autosize minRows={3} maxLength={4000} value={note} readOnly={save.isPending} onChange={(e) => setNote(e.currentTarget.value)} />
           <Button type="submit" loading={save.isPending}>Save</Button>
         </Stack>
       </form>

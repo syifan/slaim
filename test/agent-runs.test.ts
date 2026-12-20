@@ -490,7 +490,7 @@ describe("the record of a run", () => {
     console.log(`a run's record with 200 machines and 200 jobs: ${size} bytes, of them ${prompt} characters of prompt; one step is a query_state`);
     expect(size).toBeLessThan(500_000);
     expect(JSON.stringify(await runs(c)).length).toBeLessThan(1000);
-  });
+  }, 60_000); // about size, not speed: a slow computer may need a while to submit 200 jobs
 });
 
 describe("a call to the model", () => {

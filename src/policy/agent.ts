@@ -34,7 +34,8 @@ reservation, a job that waits long.
 - Ask (send_message with question) only if the answer would change what you do: one short message,
   which also says what you do meanwhile. Go on with what can be undone under a sensible reading, and
   still decide a new job in this run; hold it only if whether it may start is the question. While
-  awaitingReply is true, write nothing more there, and wait with what cannot be undone.
+  awaitingReply is true, write nothing more there, and wait with what cannot be undone. The reply
+  wakes another run, which is given it; a reply that comes during this run is not for this run.
 - If a message was left out after a failed attempt, ask its author to write it again in other words.
 - A rule that depends on time needs a wake-up at each change: apply it as it is now, and schedule
   the next change; when that wake-up fires, apply it and schedule the one after. The same for a
@@ -89,7 +90,7 @@ const ENDED_CHANGES = 50;
  * failed attempt it is left out, as it may be what the provider refuses, and
  * the request can no longer be withdrawn.
  */
-function endedRequests(store: Store, events: AgentEvent[]): string[] {
+function endedRequests(store: Store, events: AgentEvent[], about: Concerned): string[] {
   const ended = events.flatMap(({ id, event }) => {
     const request = event.type === "request_ended" && store.getRequest(event.requestId);
     return request ? { ...request, tried: store.wasTried(id) } : [];
@@ -102,7 +103,7 @@ function endedRequests(store: Store, events: AgentEvent[]): string[] {
     ...ended.flatMap((r) => [
       JSON.stringify({
         id: r.id, user: r.user, status: r.status,
-        ...(r.tried ? { text: LEFT_OUT } : { ...requestState(store, r), yourAnswer: r.resolution, why: r.endReason }),
+        ...(r.tried ? { text: LEFT_OUT } : { ...requestState(store, r, about), yourAnswer: r.resolution, why: r.endReason }),
       }),
       ...store.changesForRequest(r.id).slice(-ENDED_CHANGES).map((c) => `  ${(r.tried ? bareChangeLine : changeLine)(c)}`),
     ]),
@@ -129,9 +130,10 @@ function eventGiven(store: Store, { event }: AgentEvent, about: Concerned): Poli
 
 /** What the events are about; each is marked if a failed attempt was given any event about it. */
 function concerned(store: Store, events: AgentEvent[]): Concerned {
-  const about: Concerned = { jobs: new Map(), requests: new Map() };
+  const about: Concerned = { jobs: new Map(), requests: new Map(), messages: [] };
   for (const { id, event } of events) {
     const tried = store.wasTried(id);
+    if (event.type === "message_posted") about.messages.push(event.messageId);
     if ("jobId" in event) about.jobs.set(event.jobId, tried || (about.jobs.get(event.jobId) ?? false));
     if ("requestId" in event) about.requests.set(event.requestId, tried || (about.requests.get(event.requestId) ?? false));
   }
@@ -150,7 +152,7 @@ function prompt(store: Store, events: AgentEvent[]): string {
     "## Events",
     ...events.map((e) => `${new Date(e.at).toISOString()} ${JSON.stringify(eventGiven(store, e, about))}`),
     "",
-    ...endedRequests(store, events),
+    ...endedRequests(store, events, about),
     ...earlierAttempts(store, events),
     "## Admin policies",
     ...(policies.length ? policies.map((p) => `- policy ${p.id}: ${p.text} (by ${p.author})`) : ["(none)"]),
@@ -195,10 +197,12 @@ export interface AgentOptions {
 export async function runAgent(store: Store, events: AgentEvent[], options: AgentOptions): Promise<boolean> {
   const { model, provider, modelName, maxSteps, redact, signal } = options;
   // The model gets what is recorded: a key someone pasted into a request must not reach the other provider.
+  // Together with the prompt: nothing can come in between.
+  const seen = store.lastMessageId();
   const given = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events)) };
   const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: redact(provider), model: redact(modelName), ...given });
 
-  const tools = agentTools(store, runId, redact, signal);
+  const tools = agentTools(store, runId, redact, signal, seen);
   let steps = 0;
   let unrecorded: unknown;
   // Also for a model that does not heed the signal: whatever it answers later, the tools refuse and no step is recorded.

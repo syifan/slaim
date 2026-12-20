@@ -172,8 +172,9 @@ and set quotas. It cancels a job only if a request of the job's owner, a
 message, a policy or the job's own intent calls for it, which it names. slaim
 checks that this exists, that a request is the job owner's and still counts, that
 a message was written by a user about the owner's own jobs or requests, and
-that no question of the agent's about the job, or in the conversation it names,
-waits for a reply. Whether the text calls for cancelling is the model's
+that in the job's conversation and in the one it names, no question of the
+agent's waits for a reply and nobody has written since the agent's run began: such
+a message wakes the next run, which then decides. Whether the text calls for cancelling is the model's
 judgment. Its decisions and their reasons are on the job's page.
 
 Each job and each request has a **conversation**. It opens with the job's intent
@@ -184,8 +185,9 @@ declined opens it again; a lasting one stays in force while the agent looks at
 it again. The agent may ask something back: the job or request
 is then marked as waiting for a reply, its owner finds it at the top of the
 Policy agent page. Until the reply the agent writes nothing more there, does
-not answer the request, and cancels nothing because of that conversation.
-slaim sends no e-mail: one has to look, or have one's agent wait for
+not answer the request, and cancels nothing because of that conversation. The
+run that asked may still do what can be undone, e.g. limit a job's machines; the
+reply wakes another run. slaim sends no e-mail: one has to look, or have one's agent wait for
 messages (`GET /api/messages`). After 20 messages sent with personal API
 tokens in a row, a conversation takes no more from such tokens until someone
 writes there from a login session, i.e. on the website. That keeps two agents
@@ -195,8 +197,9 @@ A request can stay in force ("lasting"): the agent then sees it in every run
 until it ends, at a given time or because its user or an admin withdraws it
 on the Policy agent page. The agent itself ends it only for a policy, or for a
 later request of the same user or a message about that user's jobs or requests.
-slaim checks these as for cancelling, and that the agent did not already have
-the message when it answered the request.
+slaim checks these as for cancelling, also the request's own conversation (but a
+policy need not wait for a reply), and that the agent did not already have the
+message when it answered the request.
 
 For rules that depend on the time, the agent
 schedules its own wake-ups; they are listed there too. It takes times as
@@ -214,7 +217,7 @@ could lift them; they apply again when it is turned on, and jobs that still
 wait for a first decision are handed to it again.
 
 What wakes the agent (a new job, a request, a message, the end of a request, a
-changed policy or note, a wake-up, a job's first failure, ...) waits in the database until a run that was given it succeeds, also across a
+changed policy, a note changed by an admin, a wake-up, a job's first failure, ...) waits in the database until a run that was given it succeeds, also across a
 restart of the head. A run has no time limit. One that fails is tried again:
 three attempts, 10 s and 1 min apart, then three with the backup provider if
 Admin > Policy agent has one (with its own provider, model, base URL and

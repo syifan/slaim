@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Store } from "../src/db.ts";
 import { wakesAgent, type PolicyEvent } from "../src/policy/events.ts";
 import { INTERRUPTED } from "../src/policy/agent.ts";
@@ -311,14 +311,18 @@ describe("agent", () => {
     c.slaim.store.setUserQuota("alice", 0.5); // alice's job cannot start until the agent lifts this
     await c.api("alice", "POST", "/api/jobs", job(1));
     const realStart = c.executor.startTask.bind(c.executor);
-    const moment = () => new Promise((r) => setTimeout(r, 30));
+    const gate = () => {
+      let open!: () => void;
+      return { opened: new Promise<void>((r) => (open = r)), open };
+    };
+    const [answer, session] = [gate(), gate()];
     c.executor.startTask = async (target, spec, stillWanted) => {
       if (spec.runDir === dir("2-0", 2, "bob")) {
-        const sent = await realStart(target, spec, stillWanted); // sent at once; the answer takes a moment
-        await moment();
+        const sent = await realStart(target, spec, stillWanted); // sent at once; the answer takes its time
+        await answer.opened;
         return sent;
       }
-      await moment(); // waits for a free session to the worker
+      await session.opened; // waits for a free session to the worker
       return realStart(target, spec, stillWanted);
     };
     await c.api("bob", "POST", "/api/jobs", job(1)); // task 2: its start command is sent
@@ -327,9 +331,12 @@ describe("agent", () => {
     c.slaim.policy.settingsChanged();
     await c.api("alice", "POST", "/api/requests", { text: "please lift my quota" });
 
-    await new Promise((r) => setTimeout(r, 5));
-    expect(model.doGenerateCalls).toHaveLength(1);
-    await c.slaim.stop(); // the agent is still thinking; must not close the database under the start
+    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+    const stopped = c.slaim.stop(); // the agent is still thinking; must not close the database under the start
+    session.open();
+    await vi.waitFor(() => expect(c.slaim.store.listAgentRuns({ limit: 10 })).toMatchObject([{ error: INTERRUPTED }]));
+    answer.open();
+    await stopped;
 
     const steps = [call(["set_user_quota", { user: "alice", maxCores: null, reason: "lift the limit" }]), say("Lifted.")];
     const again = testCluster({ dataDir: c.dataDir, executor: c.executor, model: scripted(...steps) });

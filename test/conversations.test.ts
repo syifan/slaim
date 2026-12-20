@@ -255,7 +255,7 @@ describe("the agent and a conversation", () => {
     expect(await get(c, "/api/jobs/1")).toMatchObject({ state: "cancelled" });
   });
 
-  it("ends a request in force on no word from a conversation that waits for a reply, but for a policy or a later request", async () => {
+  it("ends a request in force on no word while a question waits for a reply, but for a policy", async () => {
     const end = (requestId: number, because: object): Call => ["end_request", { requestId, because, reason: "x" }];
     const c = testCluster({ model: scripted(release(1), say("Ok."), call(end(1, { messageId: 1 }), end(1, { requestId: 3 }), ["cancel_job", { jobId: 1, because: { messageId: 1 }, reason: "x" }], end(2, { policyId: 1 })), say("Ended.")) });
     await submit(c);
@@ -268,7 +268,105 @@ describe("the agent and a conversation", () => {
     }
     store.addRequest("alice", "forget request 1");
     await post(c, "/api/admin/policies", { text: "no requests" }, "admin");
-    expect(outputs(c, 2).map((o) => o.error ?? "ok")).toEqual(["your question there still waits for a reply", "ok", "request 1 no longer counts: it is ended", "ok"]);
+    expect(outputs(c, 2).map((o) => o.error ?? "ok")).toEqual(["your question there still waits for a reply", "your question there still waits for a reply", "your question there still waits for a reply", "ok"]);
+  });
+
+  describe("a message that comes during a run", () => {
+    const NEWER = expect.stringContaining("since this run began");
+    const cancel = (because: object, jobId = 1): Call => ["cancel_job", { jobId, because, reason: "x" }];
+    /** Gives the answers in turn; a function is called first, while the model thinks. */
+    const interrupted = (...answers: (Answer | (() => Promise<Answer>))[]) => {
+      const model = scripted();
+      model.doGenerate = async () => {
+        const next = answers.shift()!;
+        return typeof next === "function" ? next() : next;
+      };
+      return model;
+    };
+
+    it.each<[string, object, Call[]]>([
+      ["the job's intent", { intent: true }, []],
+      ["the job's intent, after a question to which it is the reply", { intent: true }, [question({ jobId: 1 })]],
+      ["a policy", { policyId: 1 }, []],
+    ])("keeps that run from cancelling the job on %s; the next run may", async (_, because, before) => {
+      const c: TestCluster = testCluster({
+        model: interrupted(
+          call(["release_jobs", { jobIds: [1], reason: "x" }], ...before),
+          async () => ((await c.api("alice", "POST", "/api/jobs/1/messages", { text: "keep the job" })), call(cancel(because), cancel({ messageId: before.length + 1 }), ["set_job_priority", { jobId: 1, priority: 3, reason: "x" }])),
+          say("Left to the next run."),
+          call(cancel(because)), say("Cancelled."),
+        ),
+      });
+      c.slaim.store.addPolicy("cancel what is old", "admin");
+      await submit(c, job(1, { intent: "cancel it if m1 is busy" }));
+      expect(run(c, 1).steps[1]!.toolCalls.map((x) => x.output)).toMatchObject([{ ok: false, error: NEWER }, { ok: false, error: NEWER }, { ok: true }]);
+      expect(run(c, 2).events).toMatchObject([{ type: "message_posted", messageId: before.length + 1 }]);
+      expect(state(c, 2).activeJobs[0].conversation.at(-1)).toMatchObject({ text: "keep the job" });
+      expect(outputs(c, 2)).toMatchObject([{ ok: true }]);
+    });
+
+    it("keeps that run from cancelling on the word of a request or message in that conversation", async () => {
+      const c: TestCluster = testCluster({
+        model: interrupted(
+          release(1), say("Ok."), say("Seen."), say("Seen."),
+          async () => ((await c.api("alice", "POST", "/api/requests/1/messages", { text: "no, keep them" })), call(cancel({ requestId: 1 }), cancel({ messageId: 1 }))), say("Left."),
+          call(cancel({ requestId: 1 })), say("Cancelled."),
+        ),
+      });
+      await submit(c);
+      await ask(c, "cancel my jobs");
+      await write(c, "requests/1", "all of them"); // 1
+      await post(c, "/api/admin/policies", { text: "p" }, "admin");
+      expect(outputs(c, 4).map((o) => o.error)).toEqual([NEWER, NEWER]);
+      expect(outputs(c, 5)).toMatchObject([{ ok: true }]);
+    });
+
+    it("keeps that run from ending the request, whatever the ground", async () => {
+      const end = (because: object): Call => ["end_request", { requestId: 1, because, reason: "x" }];
+      const c: TestCluster = testCluster({
+        model: interrupted(
+          call(resolve(1, "lasting", "Kept.")), say("Kept."), say("Seen."), // 1
+          async () => ((await c.api("alice", "POST", "/api/requests/1/messages", { text: "after all, keep it" })), call(end({ messageId: 2 }), end({ requestId: 2 }), end({ policyId: 1 }))), say("Left."),
+          call(end({ policyId: 1 })), say("Ended."), say("Undone."),
+        ),
+      });
+      await ask(c, "keep off m1");
+      await write(c, "requests/1", "no longer"); // 2
+      c.slaim.store.addRequest("alice", "forget request 1");
+      await post(c, "/api/admin/policies", { text: "p" }, "admin");
+      expect(outputs(c, 3).map((o) => o.error)).toEqual([NEWER, NEWER, NEWER]);
+      expect(outputs(c, 4)).toMatchObject([{ ok: true }]);
+    });
+  });
+
+  it("is given every message that the events name, however many came after them; none once the job is finished and an attempt failed", async () => {
+    const model = scripted();
+    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
+    const { store } = c.slaim;
+    await submit(c); // without a machine: its task waits
+    await ask(c, "x");
+    for (let i = 1; i <= 5; i++) store.addMessage({ jobId: 1 }, { author: "alice", text: `handled long ago ${i}` }); // 1 to 5
+    await write(c, "jobs/1", "never on m1"); // 6
+    store.addMessage({ jobId: 1 }, { text: "Noted." }); // 7
+    await write(c, "requests/1", "elsewhere"); // 8
+    for (let i = 9; i <= 32; i++) await write(c, "jobs/1", `part ${i}`);
+    model.doGenerate = async () => {
+      throw new Error("down");
+    };
+    await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: "sk-test-0123456789" });
+    await vi.waitFor(() => expect(run(c, 1)).toMatchObject({ error: "down" }));
+    const named = run(c, 1).events.flatMap((e) => (e.type === "message_posted" ? e.messageId : []));
+    expect(named).toEqual([6, ...Array.from({ length: 25 }, (_, i) => i + 8)]);
+    const [shownJob] = state(c, 1).activeJobs;
+    expect(shownJob.conversation.map((m: any) => m.id)).toEqual(named.filter((id) => id !== 8)); // once each, in order
+    expect(shownJob.conversation[0]).toMatchObject({ text: "never on m1" });
+    expect(shownJob).toMatchObject({ messages: 31, earlierMessagesNotShown: 6 }); // 1 to 5, and 7
+    expect(state(c, 1).openRequests[0].conversation.map((m: any) => m.id)).toEqual([8]);
+
+    store.cancelTask(1);
+    c.slaim.policy.settingsChanged();
+    await vi.waitFor(() => expect(run(c, 2)).toMatchObject({ error: "down" }));
+    expect(run(c, 2).prompt).not.toMatch(/never on m1|part 32/);
   });
 
   it("takes no word from a finished job's conversation whose question was never answered", async () => {

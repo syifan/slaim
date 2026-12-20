@@ -191,9 +191,10 @@ Two layers.
   kills them, and must name as its ground a request of the job's owner, a
   message, an admin policy or the job's intent. The code checks that the ground
   exists, that a request is the owner's and still counts, that a message was
-  written by a user about the owner's own jobs or requests, and that no question
-  of the agent's about the job, or in the ground's conversation, waits for a
-  reply. Whether its text calls for cancelling is the agent's judgment. After any cancel, the machine takes new
+  written by a user about the owner's own jobs or requests, and that in
+  the job's and the ground's conversations no question of the agent's waits for
+  a reply and no user has written since the run began. Such a message wakes the
+  next run, which decides with it. Whether its text calls for cancelling is the agent's judgment. After any cancel, the machine takes new
   tasks once the termination signal has been delivered; a process that ignores
   it may overlap with its replacement until it is killed 5 s later. Further tools: machine
   reservations (exclusive use for a time window), user quotas, slow-start
@@ -203,8 +204,9 @@ Two layers.
   at that time, when its user or an admin withdraws it, or when the agent
   ends it for a policy, or for a later request of the same user or a message
   about that user's jobs or requests. A message must not be one the agent already
-  had when it answered the request, and no question of the agent's may wait for a
-  reply in the conversation it names. The agent is
+  had when it answered the request. The same must hold as for cancelling, of the
+  request's own conversation and the ground's; only a policy need not wait for a
+  reply. The agent is
   woken to undo what it had set because of it. Policies take precedence over
   requests.
 - **Conversations**: a job's intent and a request's text each open a
@@ -214,7 +216,8 @@ Two layers.
   while the agent looks at it again. It makes no difference whether a person writes on the
   website or an agent with an API token, whose name is shown. The agent can ask
   a question; until the reply it writes nothing more there, does not answer the
-  request, and cancels nothing because of that conversation.
+  request, and cancels nothing because of that conversation. The run that asked
+  may still do what can be undone; the reply wakes another run.
   A client can wait for new messages with a request that stays open for up to
   a minute. After 20 messages sent with personal API tokens in a row, the
   conversation takes no more from such tokens until someone writes there from a
@@ -239,8 +242,8 @@ Two layers.
 - Every change the agent makes is logged with a reason and shown on the
   website.
 - It is **event-triggered**, not periodic. A rule-based filter decides which
-  events wake it: new job or request, a message, end of a lasting request, change of
-  the admins' policies or of a machine's note, a wake-up, task failure, reservation expiry, long-waiting jobs. Ordinary task completion
+  events wake it: new job or request, a message, end of a lasting request, an admin's
+  change of a policy or of a machine's note, a wake-up, task failure, reservation expiry, long-waiting jobs. Ordinary task completion
   does not wake it.
 - Events are coalesced: at most one agent run at a time; events arriving
   during a run are batched into the next run. They wait in the database until

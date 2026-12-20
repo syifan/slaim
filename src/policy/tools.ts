@@ -19,15 +19,27 @@ export const localTime = (ms: number): string =>
 export const LEFT_OUT = "(left out after a failed attempt)";
 
 const WAITS = "your question there still waits for a reply";
+const NEWER = "someone has written there since this run began: leave this to the next run, which that message wakes and which is given it";
 
 /** The agent is shown this many messages of a conversation, the latest. */
 const SHOWN_MESSAGES = 20;
 
-/** What was said after the opening words, oldest first; nothing if that is nothing. */
-function conversation(store: Store, of: Subject, total: number) {
+const inConversation = (of: Subject) => ("jobId" in of ? { job: of.jobId } : { request: of.requestId });
+
+/**
+ * What was said after the opening words, oldest first; nothing if that is
+ * nothing. Of a long conversation the latest, and before them those that the
+ * events name (`named`): the run counts as having been given them.
+ */
+function conversation(store: Store, of: Subject, total: number, named: number[] = []) {
   if (total === 0) return {};
-  const filter = "jobId" in of ? { job: of.jobId } : { request: of.requestId };
-  const messages = store.listMessages({ ...filter, latest: true, limit: SHOWN_MESSAGES }).map((m) => ({
+  const latest = store.listMessages({ ...inConversation(of), latest: true, limit: SHOWN_MESSAGES });
+  const earlier = named
+    .filter((id) => id < latest[0]!.id)
+    .sort((a, b) => a - b)
+    .map((id) => store.getMessage(id)!)
+    .filter((m) => ("jobId" in of ? m.jobId === of.jobId : m.requestId === of.requestId));
+  const messages = [...earlier, ...latest].map((m) => ({
     id: m.id,
     from: m.author ?? "you",
     at: iso(m.at),
@@ -38,12 +50,12 @@ function conversation(store: Store, of: Subject, total: number) {
 }
 
 /** A request with what was said about it. */
-export const requestState = (store: Store, r: Request) => ({
+export const requestState = (store: Store, r: Request, about?: Concerned) => ({
   id: r.id,
   user: r.user,
   text: r.text,
   submittedAt: iso(r.createdAt),
-  ...conversation(store, { requestId: r.id }, r.messages),
+  ...conversation(store, { requestId: r.id }, r.messages, about?.messages),
   awaitingReply: r.awaitingReply,
 });
 
@@ -81,16 +93,19 @@ const LISTED_REQUESTS = 100;
 export interface Concerned {
   jobs: Map<number, boolean>;
   requests: Map<number, boolean>;
+  /** The messages that the events name. */
+  messages: number[];
 }
 
 /** A job that the events are about, as the agent sees it. Once it is finished, its owner can no longer take its texts back. */
-function concernedJob(store: Store, j: JobSummary, tried: boolean) {
-  if (!tried || UNFINISHED_STATES.includes(j.state)) return { ...jobState(j), ...conversation(store, { jobId: j.id }, j.messages) };
+function concernedJob(store: Store, j: JobSummary, about: Concerned) {
+  const tried = about.jobs.get(j.id);
+  if (!tried || UNFINISHED_STATES.includes(j.state)) return { ...jobState(j), ...conversation(store, { jobId: j.id }, j.messages, about.messages) };
   return { ...jobState(j), name: LEFT_OUT, intent: LEFT_OUT, ...(j.machinesReason ? { machinesReason: LEFT_OUT } : {}) };
 }
 
 /** A compact picture of the cluster for the agent, with the jobs and requests that its events are about, whether or not they are listed anyway. */
-export function snapshot(store: Store, about: Concerned = { jobs: new Map(), requests: new Map() }) {
+export function snapshot(store: Store, about: Concerned = { jobs: new Map(), requests: new Map(), messages: [] }) {
   const running = store.runningTasks();
   const jobs = new Map(store.listJobs({ state: "unfinished", limit: LISTED_JOBS }).map((j) => [j.id, j]));
   for (const id of about.jobs.keys()) {
@@ -104,7 +119,7 @@ export function snapshot(store: Store, about: Concerned = { jobs: new Map(), req
     if (r?.status !== "done" && r?.status !== "declined") return [];
     return tried
       ? { id, user: r.user, status: r.status, text: LEFT_OUT }
-      : { ...requestState(store, r), status: r.status, yourAnswer: r.resolution };
+      : { ...requestState(store, r, about), status: r.status, yourAnswer: r.resolution };
   });
   const unfinishedJobs = store.countJobs({ state: "unfinished" });
   return {
@@ -112,7 +127,7 @@ export function snapshot(store: Store, about: Concerned = { jobs: new Map(), req
     nowLocal: localTime(Date.now()),
     /** In force until they end; `text` is the user's. */
     lastingRequests: store.lastingRequests().map((r) => ({
-      ...requestState(store, r),
+      ...requestState(store, r, about),
       yourAnswer: r.resolution,
       endsAt: r.endsAt === null ? null : iso(r.endsAt),
     })),
@@ -141,7 +156,7 @@ export function snapshot(store: Store, about: Concerned = { jobs: new Map(), req
     unfinishedJobs,
     unfinishedJobsNotListed: unfinishedJobs - [...jobs.values()].filter((j) => UNFINISHED_STATES.includes(j.state)).length,
     /** The newest of them, if there are many, and those that the events are about, finished or not. */
-    activeJobs: [...jobs.values()].map((j) => (about.jobs.has(j.id) ? concernedJob(store, j, about.jobs.get(j.id)!) : jobState(j))),
+    activeJobs: [...jobs.values()].map((j) => (about.jobs.has(j.id) ? concernedJob(store, j, about) : jobState(j))),
     users: store.listUsers().map((u) => ({ login: u.login, isAdmin: u.isAdmin, quotaCores: u.quotaCores })),
     reservations: store.activeReservations().map((r) => ({
       id: r.id,
@@ -153,7 +168,7 @@ export function snapshot(store: Store, about: Concerned = { jobs: new Map(), req
     })),
     schedulerParams: store.getParams(),
     /** The newest, if there are many, and those that the events are about. */
-    openRequests: [...open.values()].map((r) => requestState(store, r)),
+    openRequests: [...open.values()].map((r) => requestState(store, r, about)),
     /** Those that the events are about, e.g. as a message came while you answered. */
     ...(answered.length ? { answeredRequests: answered } : {}),
   };
@@ -164,9 +179,10 @@ export function snapshot(store: Store, about: Concerned = { jobs: new Map(), req
  * reason and writes it to the agent log of the current run. The tools say
  * which jobs may start, where and in which order; none places a task, runs a
  * command or reads a file. Once the run is stopped (`signal`) they do nothing any more. What
- * they return to the model has no API keys in it.
+ * they return to the model has no API keys in it. `seen` is the newest message
+ * there was when the run's prompt was made.
  */
-export function agentTools(store: Store, runId: number, redact: Redact, signal: AbortSignal) {
+export function agentTools(store: Store, runId: number, redact: Redact, signal: AbortSignal, seen: number) {
   /**
    * Makes one change together with its log entry, or neither: no change
    * without a recorded reason. `apply` returns the details to log, or a
@@ -214,15 +230,23 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
   };
 
   /** Whether the last word in a conversation is a question of the agent's; also where nobody can reply any more, as then it was never answered. */
-  const unanswered = (of: Subject): boolean =>
-    store.listMessages({ ...("jobId" in of ? { job: of.jobId } : { request: of.requestId }), latest: true, limit: 1 })[0]?.question ?? false;
+  const unanswered = (of: Subject): boolean => store.listMessages({ ...inConversation(of), latest: true, limit: 1 })[0]?.question ?? false;
+
+  /**
+   * What cannot be undone checks this of each conversation that it is about or
+   * named as its ground; a message if it must wait. A user's message that came
+   * after the run's prompt may say the opposite, also one that answers the
+   * question asked in this run.
+   */
+  const unsettled = (of: Subject): string | null =>
+    unanswered(of) ? WAITS : store.listMessages({ ...inConversation(of), after: seen, limit: 1000 }).some((m) => m.author !== null) ? NEWER : null;
 
   /** The same of the conversation that a ground is in, if any. */
-  const groundUnanswered = (g: z.infer<typeof ground>): boolean => {
-    if ("policyId" in g) return false;
-    if ("requestId" in g) return unanswered(g);
+  const groundUnsettled = (g: z.infer<typeof ground>): string | null => {
+    if ("policyId" in g) return null;
+    if ("requestId" in g) return unsettled(g);
     const { jobId, requestId } = store.getMessage(g.messageId)!;
-    return unanswered(jobId !== null ? { jobId } : { requestId: requestId! });
+    return unsettled(jobId !== null ? { jobId } : { requestId: requestId! });
   };
 
   /**
@@ -331,7 +355,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         }),
     }),
     cancel_job: tool({
-      description: "Cancel a job for good and kill its running tasks. Only if its owner's request, a message about the owner's jobs or requests, an admin policy or the job's own intent calls for it, which you name. Not while a question of yours about it waits for a reply.",
+      description: "Cancel a job for good and kill its running tasks. Only if its owner's request, a message about the owner's jobs or requests, an admin policy or the job's own intent calls for it, which you name. Not while a question of yours about it, or in the conversation you name, waits for a reply, nor once someone has written there since this run began.",
       inputSchema: z.object({ jobId: z.number().int(), because: z.union([ground, z.object({ intent: z.literal(true) })]), reason }),
       execute: async ({ jobId, because, reason }) =>
         change("cancel_job", reason, () => {
@@ -339,7 +363,8 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           if (typeof job === "string") return job;
           const refused = "intent" in because ? (job.intent.trim() ? null : `job ${jobId} has no intent`) : checkGround(because, job.user);
           if (refused) return refused;
-          if (unanswered({ jobId }) || (!("intent" in because) && groundUnanswered(because))) return "your question still waits for a reply: cancel nothing before it comes";
+          const wait = unsettled({ jobId }) ?? ("intent" in because ? null : groundUnsettled(because));
+          if (wait) return wait;
           store.cancelJob(jobId);
           return { jobId, because };
         }),
@@ -451,7 +476,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         }),
     }),
     end_request: tool({
-      description: "End a lasting request because a later request or message of the same user, also one about this request since your answer, or an admin policy says so, which you name; a request or message not while a question of yours in its conversation waits for a reply. You are woken once more to undo what was set for it.",
+      description: "End a lasting request because a later request or message of the same user, also one about this request since your answer, or an admin policy says so, which you name; not once someone has written about the request since this run began, and, but for a policy, not while a question of yours about it or in the conversation you name waits for a reply. You are woken once more to undo what was set for it.",
       inputSchema: z.object({ requestId: z.number().int(), because: ground, reason }),
       execute: async ({ requestId, because, reason }) =>
         change("end_request", reason, (reason) => {
@@ -459,7 +484,9 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           if (request?.status !== "lasting") return `no lasting request ${requestId}`;
           const refused = "requestId" in because && because.requestId <= requestId ? `request ${because.requestId} is not a later one` : checkGround(because, request.user);
           if (refused) return refused;
-          if (groundUnanswered(because)) return WAITS;
+          const wait = groundUnsettled(because) ?? unsettled({ requestId });
+          // A policy needs no word from the user: it does not wait for an answer, only for what the run has not read.
+          if (wait && !("policyId" in because && wait === WAITS)) return wait;
           // What the run that answered it was given, the answer has taken into account.
           if ("messageId" in because && store.wasGiven(store.getMessage(because.messageId)!, request.runId!)) return `message ${because.messageId} is from before your answer`;
           store.endRequest(requestId, "ended", reason);
