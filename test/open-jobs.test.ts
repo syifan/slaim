@@ -133,6 +133,24 @@ describe("open jobs", () => {
     expect((await append(c, "empty", [])).status).toBe(400);
   });
 
+  it("keeps unusual batch ids apart, and refuses those that could not be stored as they are", async () => {
+    const c = testCluster();
+    await open(c);
+    const ids = ["a", "a\0b", "a\0c", "😀", "😁", "\ufffd"];
+    for (const [i, id] of ids.entries()) {
+      expect(await append(c, id, tasks("./sim"))).toMatchObject({ status: 201, body: { batch: { batchId: id, firstIndex: i } } });
+    }
+    for (const [i, id] of ids.entries()) {
+      expect(await append(c, id, tasks("./sim"))).toMatchObject({ status: 200, body: { batch: { batchId: id, firstIndex: i } } });
+    }
+    for (const id of ["\ud800", "\udbff", "x\udc00"]) {
+      const refused = await append(c, id, tasks("./sim"));
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toContain("valid Unicode");
+    }
+    expect(c.slaim.store.countTasks({ jobId: 1 })).toBe(ids.length);
+  });
+
   it("looks at a batch's id and at the job before it asks for missing resources", async () => {
     const c = testCluster();
     await open(c, { resources: {} });

@@ -89,25 +89,27 @@ If you choose later tasks from the results of earlier ones, submit the job
 with \`"open": true\`. It then takes more tasks until you close it, and may
 start with none:
 
-    # 1. Create the job. Its resources are the defaults for every batch.
-    curl -X POST ${url}/api/jobs \\
+    # 1. Create the job and keep its id. Its resources are the defaults for every batch.
+    JOB_ID=$(curl -sS -X POST "${url}/api/jobs" \\
       -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
-      -d '{"name": "search", "open": true, "resources": {"cores": 1, "memoryMb": 2000}}'
+      -d '{"name": "search", "open": true, "resources": {"cores": 1, "memoryMb": 2000}}' | jq .id)
 
     # 2. Add a batch, look at its results, add the next one, and so on.
-    curl -X POST ${url}/api/jobs/<id>/tasks \\
+    curl -X POST "${url}/api/jobs/$JOB_ID/tasks" \\
       -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
       -d '{"batchId": "round-1", "tasks": [{"command": "./sim --size 64"}, {"command": "./sim --size 128"}]}'
 
     # 3. No more tasks will come.
-    curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" ${url}/api/jobs/<id>/close
+    curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" "${url}/api/jobs/$JOB_ID/close"
 
 - A batch is added in full or not at all, and scheduled at once unless the
   job is held. The response is \`{"batch": {"batchId", "firstIndex",
   "count"}, "job": {...}}\`. Indices go on across batches: the batch's tasks
   are \`GET /api/jobs/<id>/tasks?offset=<firstIndex>&limit=<count>\`.
-- \`batchId\` is required: any text of up to 200 characters that you use
-  once per job. If you got no answer, send the same batch again under the
+  One call returns at most 10,000 tasks: read a larger batch in pages,
+  raising \`offset\` by 10,000 each time.
+- \`batchId\` is required: any text of up to 200 characters (valid
+  Unicode) that you use once per job. If you got no answer, send the same batch again under the
   same id. Status 201 means it was added now, 200 that it had been before
   and nothing changed; that also works after the job was closed or
   cancelled. Status 409 means that the id was used for other tasks, or that

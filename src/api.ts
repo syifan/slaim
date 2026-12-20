@@ -76,7 +76,9 @@ const jobSchema = z.strictObject({
 
 const batchSchema = z.strictObject({
   /** Chosen by the client and unique within the job: sending a batch again under its id adds nothing. */
-  batchId: z.string().min(1).max(200),
+  batchId: z.string().min(1).max(200)
+    // SQLite stores half a surrogate pair as U+FFFD: different ids would become the same.
+    .refine((s) => s.isWellFormed(), "must be valid Unicode, without lone surrogates"),
   tasks: z.array(taskSchema).min(1),
 });
 
