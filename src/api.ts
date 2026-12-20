@@ -416,8 +416,8 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const task = store.getTask(id(c));
     if (!task) throw new HTTPException(404, { message: "no such task" });
     requireOwner(c, store.getJob(task.jobId)!);
-    store.cancelTask(task.id);
-    void monitor.requestTick().catch((e) => console.error(e)); // as when a job is cancelled
+    // Kills it and reuses its resources right away, as when a job is cancelled.
+    if (store.cancelTask(task.id)) void monitor.requestTick().catch((e) => console.error(e));
     return c.json(store.getTask(task.id));
   });
 

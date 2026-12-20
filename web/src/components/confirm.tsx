@@ -1,4 +1,4 @@
-import { getDefaultZIndex, Text } from "@mantine/core";
+import { Text } from "@mantine/core";
 import { modals } from "@mantine/modals";
 import type { ReactNode } from "react";
 import { DANGER } from "../theme.ts";
@@ -8,7 +8,6 @@ export function confirmDestructive({ title, message, confirmLabel, onConfirm }: 
   modals.openConfirmModal({
     title,
     centered: true,
-    zIndex: getDefaultZIndex("modal") + 1, // also when asked from within a dialog, which it would else open behind
     children: <Text size="sm">{message}</Text>,
     labels: { confirm: confirmLabel, cancel: "Go back" },
     confirmProps: { color: DANGER },

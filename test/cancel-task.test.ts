@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { dir, job, testCluster as baseCluster, type TestCluster } from "./helpers.ts";
 
 /** A test cluster that starts all tasks of a new command at once, without the slow start. */
@@ -61,16 +61,22 @@ describe("cancelling one task", () => {
     await c.addMachine("m1");
     const m1 = c.executor.workers.get("m1")!;
     await submit(c, 3);
+    const ticks = vi.spyOn(c.slaim.monitor, "requestTick");
     const first = (await cancel(c, 1)).body;
+    expect(ticks).toHaveBeenCalledTimes(1);
     await c.tick();
+    ticks.mockClear();
     expect(await cancel(c, 1)).toMatchObject({ status: 200, body: first });
+    expect(ticks).not.toHaveBeenCalled(); // nothing to tell the workers
     c.executor.finish(dir("2-0"), 0);
     c.executor.finish(dir("3-0"), 4);
     await c.tick();
+    ticks.mockClear();
     for (const id of [2, 3]) {
       const before = await getTask(c, id);
       expect(await cancel(c, id)).toMatchObject({ status: 200, body: before });
     }
+    expect(ticks).not.toHaveBeenCalled();
     await c.tick();
     expect(m1.killed).toEqual([dir("1-0")]);
     expect(await getJob(c)).toMatchObject({ state: "failed", taskCounts: { cancelled: 1, succeeded: 1, failed: 1 } });

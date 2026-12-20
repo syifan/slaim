@@ -1042,13 +1042,14 @@ export class Store {
   /**
    * Cancels one task, if it is not finished: it will not run, or not again,
    * and a running attempt gets a pending kill. The rest of the job goes on.
+   * Returns false, changing nothing, if the task is finished or unknown.
    */
-  cancelTask(id: number): void {
-    this.transaction(() => {
+  cancelTask(id: number): boolean {
+    return this.transaction(() => {
       const t = this.getTask(id);
-      if (!t) return;
+      if (!t) return false;
       if (t.state === "running") this.addKill(t.machine!, runDir(this.getJob(t.jobId)!, t));
-      this.run(`UPDATE tasks SET state = 'cancelled', finishedAt = ? WHERE id = ? AND state IN ${LIVE}`, Date.now(), id);
+      return this.run(`UPDATE tasks SET state = 'cancelled', finishedAt = ? WHERE id = ? AND state IN ${LIVE}`, Date.now(), id).changes > 0;
     });
   }
 

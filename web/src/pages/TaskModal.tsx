@@ -1,5 +1,4 @@
 import { Code, Group, Modal, ScrollArea, SimpleGrid, Stack, Text, Title } from "@mantine/core";
-import { useModals } from "@mantine/modals";
 import { useQuery } from "@tanstack/react-query";
 import { encodePath, previewFile } from "../api/client.ts";
 import { POLL, useApiQuery } from "../api/hooks.ts";
@@ -115,11 +114,9 @@ function Details({ task, mayChange }: { task: Task; mayChange: boolean }) {
  */
 export function TaskModal({ taskId, cancelFor, onClose }: { taskId: number; cancelFor: number | null; onClose: () => void }) {
   const narrow = useIsNarrow();
-  const asking = useModals().modals.length > 0;
   const task = useApiQuery<Task>(`/api/tasks/${taskId}`);
   return (
-    // Escape answers an open question, and does not close this page under it as well.
-    <Modal opened onClose={onClose} closeOnEscape={!asking} title={`Task #${taskId}`} size="xl" fullScreen={narrow}>
+    <Modal opened onClose={onClose} stackId="task" title={`Task #${taskId}`} size="xl" fullScreen={narrow}>
       <QueryError error={task.error} updatedAt={task.dataUpdatedAt} />
       {task.data ? <Details task={task.data} mayChange={task.data.jobId === cancelFor} /> : !task.error && <Text size="sm" c="dimmed">Loading…</Text>}
     </Modal>

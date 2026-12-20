@@ -1,5 +1,6 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { flushSync } from "react-dom";
 import { expect, test, vi } from "vitest";
 import type { Job, JobProgress, Task, User } from "../api/types.ts";
 import { renderApp } from "../test/render.tsx";
@@ -299,8 +300,8 @@ test("a task that is not finished can be cancelled from the list and from its pa
   const page = await screen.findByRole("dialog", { name: "Task #2" });
   await userEvent.click(await within(page).findByRole("button", { name: "Cancel task 2" }));
   const question = await screen.findByRole("dialog", { name: "Cancel task #2" });
-  const layer = (dialog: HTMLElement) => Number(dialog.closest<HTMLElement>(".mantine-Modal-root")!.style.getPropertyValue("--mb-z-index"));
-  expect(layer(question)).toBeGreaterThan(layer(page)); // not hidden behind the task's page
+  // In place of the task's page until it is answered; Mantine's stylesheet, not loaded here, hides what is marked.
+  expect([page, question].map((dialog) => dialog.hasAttribute("data-hidden"))).toEqual([true, false]);
   await userEvent.click(within(question).getByRole("button", { name: "Cancel task" }));
   expect(await screen.findByText("Task #2 had already succeeded")).toBeTruthy();
   await waitFor(() => expect(within(page).queryByRole("button", { name: "Cancel task 2" })).toBeNull());
@@ -341,7 +342,24 @@ test("a link to a task of another job shows the task, but does not offer to canc
   expect(screen.queryByRole("button", { name: "Cancel task 9" })).toBeNull();
 });
 
+/**
+ * A browser lets React render between two listeners of one key press, as it
+ * runs microtasks after each; jsdom does not for events sent by a script.
+ * This makes React render after every keydown listener on the window.
+ */
+function renderBetweenKeyListeners() {
+  const { addEventListener: add, removeEventListener: remove } = window;
+  const wrapped = new Map<unknown, (e: Event) => void>();
+  vi.spyOn(window, "addEventListener").mockImplementation((type: string, listener: unknown, options?: unknown) => {
+    if (type === "keydown") wrapped.set(listener, (e) => flushSync(() => (listener as (e: Event) => void)(e)));
+    add.call(window, type, (wrapped.get(listener) ?? listener) as EventListener, options as AddEventListenerOptions);
+  });
+  vi.spyOn(window, "removeEventListener").mockImplementation((type: string, listener: unknown, options?: unknown) =>
+    remove.call(window, type, (wrapped.get(listener) ?? listener) as EventListener, options as EventListenerOptions));
+}
+
 test("Escape closes the question first, then the task's page", async () => {
+  renderBetweenKeyListeners();
   const posts = serveCancel([task(1, {})]);
   renderApp(<JobDetail id="1" me={me} />, "/jobs/1?task=1");
   const page = await screen.findByRole("dialog", { name: "Task #1" });
@@ -349,7 +367,13 @@ test("Escape closes the question first, then the task's page", async () => {
   await screen.findByRole("dialog", { name: "Cancel task #1" });
   await userEvent.keyboard("{Escape}");
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Cancel task #1" })).toBeNull());
-  expect(screen.getByRole("dialog", { name: "Task #1" })).toBeTruthy();
+  expect(await screen.findByRole("dialog", { name: "Task #1" })).toBeTruthy();
+  await userEvent.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  // A question without a page under it, after that page: Escape closes it too.
+  await userEvent.click(screen.getByRole("button", { name: "Cancel task 1" }));
+  await screen.findByRole("dialog", { name: "Cancel task #1" });
   await userEvent.keyboard("{Escape}");
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(posts).toEqual([]);
