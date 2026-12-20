@@ -1,7 +1,14 @@
 import { createHash } from "node:crypto";
-import { chmodSync } from "node:fs";
+import { chmodSync, existsSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, type Resources, type SchedulerParams } from "./scheduler.ts";
+
+/**
+ * Raise this with every change of SCHEMA: there are no migrations, so a
+ * database of another version is refused. It is kept in the file as SQLite's
+ * `user_version`, which is 0 in those from before versions were counted.
+ */
+export const SCHEMA_VERSION = 1;
 
 /**
  * SQLite schema and data access. Column names are camelCase so rows map
@@ -628,15 +635,44 @@ function resourceRange(rows: TasksInState[]): ResourceRange | null {
   };
 }
 
+/** The database was made by a version of slaim with another schema. The message is for the admin. */
+export class SchemaVersionError extends Error {}
+
+/**
+ * Refuses a database with another schema than this version's; a missing or
+ * empty one passes. Reads only: opened for writing, SQLite might already
+ * change the file, by moving what is left in its write-ahead log into it.
+ */
+function checkSchemaVersion(path: string): void {
+  if (!existsSync(path)) return;
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const { version, tables } = db
+      .prepare("SELECT (SELECT user_version FROM pragma_user_version) AS version, (SELECT count(*) FROM sqlite_master) AS tables")
+      .get() as { version: number; tables: number };
+    if (tables > 0 && version !== SCHEMA_VERSION) {
+      throw new SchemaVersionError(
+        `${path} was made by another version of slaim (its schema is version ${version}, this slaim needs ${SCHEMA_VERSION}), and slaim cannot convert it. ` +
+          "Start slaim with a new data directory. The old one was not changed and still works with the version that made it.",
+      );
+    }
+  } finally {
+    db.close();
+  }
+}
+
 export class Store {
   private db: DatabaseSync;
 
+  /** Throws a `SchemaVersionError` for a database with another schema. */
   constructor(path: string) {
+    checkSchemaVersion(path);
     this.db = new DatabaseSync(path);
     // The settings hold the policy agent's API key: the file is for the head's account only.
     chmodSync(path, 0o600);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
-    this.db.exec(SCHEMA);
+    // Together, so that a head stopped in between leaves no tables without their version.
+    this.transaction(() => this.db.exec(`${SCHEMA}; PRAGMA user_version = ${SCHEMA_VERSION};`));
   }
 
   close(): void {
@@ -844,9 +880,11 @@ export class Store {
    * Adds a batch of tasks to a job, all or none. `hash` is the
    * `contentHash` of the tasks as they were sent. A batch that was added
    * before is recognized whether or not the job still takes tasks, so that a
-   * client that missed the answer can always ask again.
+   * client that missed the answer can always ask again. Only for a batch that
+   * is to be added does `complete` fill in the job's defaults; if it throws,
+   * nothing is added.
    */
-  appendTasks(jobId: number, batchId: string, hash: string, tasks: NewTask[]): AppendResult {
+  appendTasks(jobId: number, batchId: string, hash: string, complete: (defaults: Partial<Resources>) => NewTask[]): AppendResult {
     return this.transaction(() => {
       const known = this.get<Batch & { contentHash: string }>(
         "SELECT batchId, firstIndex, count, contentHash FROM batches WHERE jobId = ? AND batchId = ?", jobId, batchId,
@@ -855,8 +893,10 @@ export class Store {
         const { contentHash, ...batch } = known;
         return contentHash === hash ? { outcome: "replayed", batch } : { outcome: "conflict" };
       }
-      if (!this.getJob(jobId)?.acceptsTasks) return { outcome: "refused" };
+      const job = this.getJob(jobId);
+      if (!job?.acceptsTasks) return { outcome: "refused" };
 
+      const tasks = complete(job.defaultResources);
       const now = Date.now();
       // Tasks are never removed, so their number is the next index.
       const batch: Batch = { batchId, firstIndex: this.countTasks({ jobId }), count: tasks.length };

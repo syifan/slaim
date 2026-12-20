@@ -133,6 +133,23 @@ describe("open jobs", () => {
     expect((await append(c, "empty", [])).status).toBe(400);
   });
 
+  it("looks at a batch's id and at the job before it asks for missing resources", async () => {
+    const c = testCluster();
+    await open(c, { resources: {} });
+    const full = [{ command: "./sim 0", resources: { cores: 1, memoryMb: 10 } }];
+    const incomplete = tasks("./sim 1");
+    await append(c, "known", full);
+    expect((await append(c, "known", incomplete)).status).toBe(409);
+    expect((await append(c, "new", incomplete)).status).toBe(400);
+    expect(c.slaim.store.countTasks({ jobId: 1 })).toBe(1);
+    expect((await append(c, "new", full)).body.batch).toEqual({ batchId: "new", firstIndex: 1, count: 1 }); // the id was still free
+    await close(c);
+    const refused = await append(c, "late", incomplete);
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toContain("takes no more tasks");
+    expect((await append(c, "known", full)).status).toBe(200);
+  });
+
   it("accepts a batch racing a close in full, or refuses it in full", async () => {
     const c = testCluster();
     const batch = Array.from({ length: 50 }, (_, i) => ({ command: `./sim ${i}` }));

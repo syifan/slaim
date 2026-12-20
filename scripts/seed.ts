@@ -384,7 +384,7 @@ export function seed(store: Store, now = Date.now()): Seeded {
           const addedAt = createdAt + b * HOUR;
           const sent = Array.from({ length: n }, (_, i) => ({ command: `./akita-cache --round ${b} --candidate ${i}`, env: {}, resources: declares(project, i) }));
           const tasks = sent.map(({ resources, ...t }) => ({ ...t, ...resources, fingerprint: fingerprint(t.command) }));
-          at(addedAt, () => store.appendTasks(jobId, `round-${b}`, contentHash(sent), tasks));
+          at(addedAt, () => store.appendTasks(jobId, `round-${b}`, contentHash(sent), () => tasks));
           const added = store.listTasks({ jobId, limit: n, offset: taskCountOf(jobId) - n });
           const last = b === batches.length - 1;
           for (const t of last ? added.slice(0, runningOfLast || n) : added) {

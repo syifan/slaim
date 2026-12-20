@@ -341,7 +341,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.post("/api/jobs/:id/tasks", async (c) => {
     const job = ownJob(c);
     const { batchId, tasks } = parse(batchSchema, await bodyWithTasks(c));
-    const result = store.appendTasks(job.id, batchId, contentHash(tasks), newTasks(tasks, job.defaultResources));
+    const result = store.appendTasks(job.id, batchId, contentHash(tasks), (defaults) => newTasks(tasks, defaults));
     if (result.outcome === "conflict") throw new HTTPException(409, { message: `batch ${batchId} was already added with other tasks` });
     if (result.outcome === "refused") {
       throw new HTTPException(409, { message: "the job takes no more tasks: it was closed or cancelled, or not submitted as open" });
