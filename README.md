@@ -158,19 +158,22 @@ three attempts, 10 s and 1 min apart, then three with the backup provider if
 Admin > Policy agent has one (with its own provider, model, base URL and
 key), then after 10 min from the start, for ever. A change of the settings
 ends a pause at once. An attempt is told what failed ones before it had
-already changed, at most the 200 latest changes. A run that uses up its steps, or whose answer is cut off,
-counts as failed too. While attempts fail, the Policy agent page says so,
-since when and why.
+already changed, at most the 200 latest changes. A run that uses up its
+steps, or whose answer is cut off, counts as failed too. While attempts fail,
+the Policy agent page says so, since when and why.
 
 Every attempt is on record: the events, the exact instructions and prompt,
 each step with its tool calls and their results, token use, the changes, and
-the summary or the error. All users can read it on the Policy agent page,
-and a job's page links to the runs about it. So everyone can
-read there the admins' policies and the list of users with their quotas,
-which the prompt contains; API keys (of at least 8 characters) are blanked
-out. The record is kept for
-good: expect up to some 300 kB per run for 200 machines and 200 unfinished
-jobs, and more if the agent asks for the state several times.
+the summary or the error. The definitions of the tools the model was offered
+are not in it. All users can read the record on the Policy agent page. A
+job's page links to the runs that were woken by an event about the job or
+changed something about it; a run that only looked at the job is not among
+them. Everyone can thus read the admins' policies and the list of users with
+their quotas, which the prompt contains. API keys (of at least 8 characters)
+are blanked out, both in the record and in what the model is given. The
+record is kept for good: expect up to some 300 kB per run for 200 machines
+and 200 unfinished jobs, and more if the agent asks for the state several
+times.
 
 ## Configuration
 

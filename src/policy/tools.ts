@@ -66,7 +66,8 @@ export function snapshot(store: Store) {
  * The policy agent's whole reach. Every tool that changes something takes a
  * reason and writes it to the agent log of the current run. The tools only
  * set scheduler parameters; none places a task, runs a command or reads a
- * file. Once the run is stopped (`signal`) they do nothing any more.
+ * file. Once the run is stopped (`signal`) they do nothing any more. What
+ * they return to the model has no API keys in it.
  */
 export function agentTools(store: Store, runId: number, redact: Redact, signal: AbortSignal) {
   /**
@@ -204,9 +205,13 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
   };
   for (const t of Object.values(tools) as { execute?: (...args: unknown[]) => unknown }[]) {
     const execute = t.execute!;
-    t.execute = (...args) => {
+    t.execute = async (...args) => {
       signal.throwIfAborted();
-      return execute(...args);
+      try {
+        return redact(await execute(...args));
+      } catch (e) {
+        throw new Error(redact((e as Error).message));
+      }
     };
   }
   return tools;

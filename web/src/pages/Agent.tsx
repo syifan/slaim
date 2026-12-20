@@ -53,24 +53,20 @@ function Runs() {
 }
 
 /** Says that the agent's attempts fail, since when, and what happens next. */
-function Failing() {
-  const status = useApiQuery<AgentStatus>("/api/agent/status");
-  const failing = status.data?.failing;
+function Failing({ failing }: { failing: NonNullable<AgentStatus["failing"]> }) {
   return (
-    <>
-      <QueryError error={status.error} updatedAt={status.dataUpdatedAt} />
-      {failing && (
-        <Notice tone="bad" title={`The policy agent has been failing since ${when(failing.since)}`}>
-          {failing.attempts === 1 ? "An attempt has" : `${count(failing.attempts)} attempts have`} failed, the latest with: {failing.error}
-          <br />
-          {failing.nextAttemptAt ? `It tries again at ${clock(failing.nextAttemptAt)}.` : "It is trying again now."} Nothing is lost: what it was asked waits until an attempt succeeds.
-        </Notice>
-      )}
-    </>
+    <Notice tone="bad" title={`The policy agent has been failing since ${when(failing.since)}`}>
+      {failing.attempts === 1 ? "An attempt has" : `${count(failing.attempts)} attempts have`} failed, the latest with: {failing.error}
+      <br />
+      {failing.nextAttemptAt ? `It tries again at ${clock(failing.nextAttemptAt)}.` : "It is trying again now."} Nothing is lost: what it was asked waits until an attempt succeeds.
+    </Notice>
   );
 }
 
+/** `agentEnabled`: what `/api/info` said when it was last read, for the time until the agent's own status is known. */
 export function Agent({ agentEnabled }: { agentEnabled: boolean }) {
+  const status = useApiQuery<AgentStatus>("/api/agent/status");
+  const { enabled, failing } = status.data ?? { enabled: agentEnabled, failing: null };
   const requests = useApiQuery<AgentRequest[]>(`${REQUESTS}?limit=50`);
   const [text, setText] = useState("");
   const submit = useAction({
@@ -80,10 +76,11 @@ export function Agent({ agentEnabled }: { agentEnabled: boolean }) {
   });
 
   return (
-    <Page title="Policy agent" actions={<StateChip state={agentEnabled ? "enabled" : "disabled"} />}>
-      {agentEnabled ? (
+    <Page title="Policy agent" actions={<StateChip state={enabled ? "enabled" : "disabled"} />}>
+      <QueryError error={status.error} updatedAt={status.dataUpdatedAt} />
+      {enabled ? (
         <>
-          <Failing />
+          {failing && <Failing failing={failing} />}
           <Text size="sm" c="dimmed">
             The agent turns requests and the admins' policies into scheduler settings: priorities, reservations and quotas. It never places tasks itself.
           </Text>

@@ -256,8 +256,9 @@ answered later; do not send them again. If \`GET /api/info\` says
 
 - \`GET /api/machines\`: machines with OS, arch, labels, size and current use
 - \`GET /api/tasks?state=running\`: tasks across all jobs, newest first
-- \`GET /api/agent/runs?job=<jobId>\`: the policy agent's runs about a job,
-  newest first; also \`?request=<id>\` and \`?user=<login>\`.
+- \`GET /api/agent/runs?job=<jobId>\`: the policy agent's runs that were woken
+  by an event about the job or changed something about it, newest first;
+  also \`?request=<id>\` and \`?user=<login>\`.
   \`GET /api/agent/runs/<id>\`: one run in full, with what the agent was given,
   each step and every change. Any user can read them
 - \`GET /api/cluster/summary\`: capacity and use, per-user use, and what

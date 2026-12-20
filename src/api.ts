@@ -298,21 +298,25 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.post("/api/jobs", async (c) => {
     const j = parse(jobSchema, await bodyWithTasks(c));
     const user = c.get("user").login;
-    const jobId = store.createJob({
-      user,
-      name: j.name,
-      intent: j.intent,
-      priority: j.priority,
-      os: j.constraints.os ?? null,
-      arch: j.constraints.arch ?? null,
-      labels: j.constraints.labels,
-      token: newSecret("job"),
-      held: j.hold,
-      acceptsTasks: j.open,
-      defaultResources: j.resources,
-      tasks: newTasks(j.tasks, j.resources),
+    // With its event or not at all; so it is with everything that wakes the policy agent.
+    const jobId = store.transaction(() => {
+      const jobId = store.createJob({
+        user,
+        name: j.name,
+        intent: j.intent,
+        priority: j.priority,
+        os: j.constraints.os ?? null,
+        arch: j.constraints.arch ?? null,
+        labels: j.constraints.labels,
+        token: newSecret("job"),
+        held: j.hold,
+        acceptsTasks: j.open,
+        defaultResources: j.resources,
+        tasks: newTasks(j.tasks, j.resources),
+      });
+      policy.emit({ type: "job_submitted", jobId, user, intent: j.intent });
+      return jobId;
     });
-    policy.emit({ type: "job_submitted", jobId, user, intent: j.intent });
     dispatcher.schedule();
     return c.json(store.getJobSummary(jobId), 201);
   });
@@ -508,8 +512,11 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.post("/api/requests", async (c) => {
     const { text } = parse(z.object({ text: z.string().min(1).max(4000) }), await json(c));
     const user = c.get("user").login;
-    const requestId = store.addRequest(user, text);
-    policy.emit({ type: "request_submitted", requestId, user, text });
+    const requestId = store.transaction(() => {
+      const requestId = store.addRequest(user, text);
+      policy.emit({ type: "request_submitted", requestId, user, text });
+      return requestId;
+    });
     return c.json(store.getRequest(requestId), 201);
   });
   app.get("/api/requests", (c) => c.json(store.listRequests({ user: c.req.query("user"), limit: limit(c, 100) })));
@@ -538,13 +545,18 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.get("/api/admin/policies", (c) => c.json(store.listPolicies()));
   app.post("/api/admin/policies", async (c) => {
     const { text } = parse(z.object({ text: z.string().min(1).max(4000) }), await json(c));
-    const policyId = store.addPolicy(text, c.get("user").login);
-    policy.emit({ type: "policy_changed" });
+    const policyId = store.transaction(() => {
+      const policyId = store.addPolicy(text, c.get("user").login);
+      policy.emit({ type: "policy_changed" });
+      return policyId;
+    });
     return c.json({ id: policyId }, 201);
   });
   app.delete("/api/admin/policies/:id", (c) => {
-    if (!store.deletePolicy(id(c))) throw new HTTPException(404, { message: "no such policy" });
-    policy.emit({ type: "policy_changed" });
+    store.transaction(() => {
+      if (!store.deletePolicy(id(c))) throw new HTTPException(404, { message: "no such policy" });
+      policy.emit({ type: "policy_changed" });
+    });
     return c.json({ ok: true });
   });
 

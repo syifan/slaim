@@ -109,6 +109,26 @@ test("whether the agent is failing is not passed over when it cannot be read; wh
   expect(screen.getByText(/latest with: provider down/)).toBeTruthy();
 });
 
+test("the agent's own status decides whether it is on; what the rest of the site knew counts only until then", async () => {
+  let answer!: () => void;
+  const asked = new Promise<void>((r) => (answer = r));
+  const routes = fakeFetch({
+    "GET /api/agent/status": failing,
+    "GET /api/requests?limit=50": { body: [] },
+    "GET /api/agent/runs?limit=20": { body: [] },
+  });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === "/api/agent/status") await asked;
+    return routes(input, init);
+  });
+  renderApp(<Agent agentEnabled={false} />, "/agent");
+  expect(await screen.findByText("The policy agent is off")).toBeTruthy();
+  answer();
+  expect(await screen.findByText(/latest with: provider down/)).toBeTruthy();
+  expect(screen.getByText("enabled")).toBeTruthy();
+  expect(screen.queryByText("The policy agent is off")).toBeNull();
+});
+
 const one = { cores: 1, memoryMb: 512, gpus: 0, diskMb: 0 };
 const jobRoute = { body: { id: 7, user: "me", name: "sweep", state: "pending", intent: "", priority: 0, taskResources: { min: one, max: one }, coresInUse: 0, os: null, arch: null, labels: [], held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, createdAt: 1, taskCounts: { pending: 1 } } };
 const openJob = () => renderApp(<JobDetail id="7" me={{ login: "me", isAdmin: false, quotaCores: null, createdAt: 0 }} />, "/jobs/7");

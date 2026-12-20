@@ -61,7 +61,7 @@ function prompt(store: Store, events: AgentEvent[]): string {
   ].join("\n");
 }
 
-/** The tool calls of one step, each with what came back, without API keys. */
+/** The tool calls of one step, each with what came back, without API keys; the tools have taken them out of their results. */
 function toolCalls(content: ContentPart<ToolSet>[], tools: ToolSet, redact: Redact): AgentToolCall[] {
   return content
     .filter((part) => part.type === "tool-call")
@@ -70,9 +70,9 @@ function toolCalls(content: ContentPart<ToolSet>[], tools: ToolSet, redact: Reda
       const tool = Object.hasOwn(tools, toolName) ? toolName : redact(toolName);
       const input = redact(given);
       const result = content.find((part) => (part.type === "tool-result" || part.type === "tool-error") && part.toolCallId === toolCallId);
-      if (result?.type === "tool-result") return { tool, input, output: redact(result.output) };
+      if (result?.type === "tool-result") return { tool, input, output: result.output };
       const error = result?.type === "tool-error" ? result.error : "no result";
-      return { tool, input, error: redact(error instanceof Error ? error.message : String(error)) };
+      return { tool, input, error: redact(String(error)) };
     });
 }
 
@@ -95,8 +95,9 @@ export interface AgentOptions {
  */
 export async function runAgent(store: Store, events: AgentEvent[], options: AgentOptions): Promise<boolean> {
   const { model, provider, modelName, maxSteps, redact, signal } = options;
-  const text = prompt(store, events);
-  const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: redact(provider), model: redact(modelName), instructions: redact(INSTRUCTIONS), prompt: redact(text) });
+  // The model gets what is recorded: a key someone pasted into a request must not reach the other provider.
+  const given = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events)) };
+  const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: redact(provider), model: redact(modelName), ...given });
 
   const tools = agentTools(store, runId, redact, signal);
   let steps = 0;
@@ -108,8 +109,7 @@ export async function runAgent(store: Store, events: AgentEvent[], options: Agen
       stopped,
       generateText({
         model,
-        instructions: INSTRUCTIONS,
-        prompt: text,
+        ...given,
         tools,
         // Nobody sees an answer past a step that could not be recorded: no more steps then.
         stopWhen: [isStepCount(maxSteps), () => unrecorded !== undefined],

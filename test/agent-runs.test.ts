@@ -120,6 +120,40 @@ describe("events that wait for the agent", () => {
     expect(c.slaim.store.takeAgentEvents(10_000).map((e) => (e.event as any).requestId)).toEqual(Array.from({ length: 905 }, (_, i) => i + 101));
   });
 
+  it("are recorded together with what they are about, or neither is", async () => {
+    const model = scripted(say("One."), say("Two."));
+    const c = testCluster({ model });
+    const { store, policy } = c.slaim;
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const add = store.addAgentEvent.bind(store);
+    const full = () => {
+      throw new Error("database is full");
+    };
+    try {
+      store.addAgentEvent = full;
+      expect((await c.api("alice", "POST", "/api/jobs", job(2, { intent: "urgent" }))).status).toBe(500);
+      expect(store.countJobs({})).toBe(0);
+      expect(store.countTasks({})).toBe(0);
+      await c.addMachine("m1");
+      store.addReservation({ machine: "m1", user: "alice", startsAt: 1, endsAt: 2, reason: "x" });
+      await c.tick();
+      expect(store.activeReservations()).toHaveLength(1);
+
+      // It expires, with its event, once that can be recorded.
+      store.addAgentEvent = add;
+      await vi.waitFor(async () => (await c.tick(), expect(store.activeReservations()).toEqual([])));
+      await policy.idle();
+      expect((await runs(c)).map((r) => r.events)).toMatchObject([[{ type: "reservation_expired" }]]);
+
+      // The agent is woken after the transaction, not within it.
+      expect(() => store.transaction(() => (policy.emit({ type: "policy_changed" }), full()))).toThrow("database is full");
+      await policy.idle();
+      expect(model.doGenerateCalls).toHaveLength(1);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
   it("are not recorded while the agent is off; those that waited when it was turned off wait on", async () => {
     const model = scripted(new Error("down"), say("Done."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
@@ -380,6 +414,30 @@ describe("the record of a run", () => {
     expect(seen).toContain('"model":"model-[API key]"');
     for (const secret of [MAIN_KEY, BACKUP_KEY, token]) expect(seen).not.toContain(secret);
     expect(redactor(["ab", "abc", undefined, ""])({ abc: ["xabcx", 1, null] })).toEqual({ "[API key]": ["x[API key]x", 1, null] });
+  });
+
+  it("is what the model was given: neither key in a request, a policy or a job reaches a provider", async () => {
+    const leak = `${MAIN_KEY} and ${BACKUP_KEY}`;
+    const main = scripted(call(["query_state", {}], ["query_job", { jobId: 1 }], ["set_user_quota", { user: "bob", maxCores: 4, reason: "x" }]), new Error("down"), new Error("down"), new Error("down"));
+    const backup = scripted(say("Done."));
+    const c = await twoProviders(main, backup);
+    const { store } = c.slaim;
+    store.logAgentAction = () => {
+      throw new Error(`cannot write ${leak}`);
+    };
+    store.addPolicy(`policy ${leak}`, "admin");
+    await c.api("alice", "POST", "/api/jobs", job(1, { name: leak, tasks: [{ command: `./sim ${leak}` }] }));
+    await ask(c, `request ${leak}`);
+    await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ summary: "Done." }));
+
+    const received = JSON.stringify([...main.doGenerateCalls, ...backup.doGenerateCalls].map((x) => x.prompt));
+    for (const text of ["policy", "request", "./sim", "cannot write"]) expect(received).toContain(`${text} [API key] and [API key]`);
+    for (const key of [MAIN_KEY, BACKUP_KEY]) expect(received).not.toContain(key);
+    const results = main.doGenerateCalls[1]!.prompt.flatMap((m) => (m.role === "tool" ? m.content : [])).map((part: any) => part.output.value);
+    const recorded = store.getAgentRun(1)!.steps[0]!.toolCalls;
+    expect(recorded.map((x) => x.output ?? x.error)).toEqual(results);
+    const [system, user] = backup.doGenerateCalls[0]!.prompt;
+    expect((await c.api("bob", "GET", "/api/agent/runs/4")).body).toMatchObject({ instructions: system!.content, prompt: (user!.content as { text: string }[])[0]!.text });
   });
 
   it.each(["toolCalls", "requestId", "request_submitted", "set_user_quota", "maxCores"])("keeps its shape when a key is the word %s", async (key) => {

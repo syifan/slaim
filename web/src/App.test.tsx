@@ -77,6 +77,8 @@ test("whether the policy agent is on is read again now and then: another admin m
     switch (`${init?.method} ${String(input)}`) {
       case "GET /api/info":
         return json({ devMode: false, agentEnabled });
+      case "GET /api/agent/status":
+        return json({ enabled: agentEnabled, failing: null });
       case "GET /api/me":
         return json(user("alice"));
       default:

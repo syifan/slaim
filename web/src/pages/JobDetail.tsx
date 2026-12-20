@@ -242,7 +242,7 @@ function AgentRuns({ jobId }: { jobId: number }) {
   const runs = usePagedQuery<AgentRun>(withQuery("/api/agent/runs", { job: jobId, limit: 5 }), { poll: POLL.slow });
   if (!runs.error && !runs.data?.total) return null;
   return (
-    <Section title="Policy agent" hint="Runs about this job: what the agent decided, and why.">
+    <Section title="Policy agent" hint="The agent's runs that were woken by an event about this job, or that changed something about it.">
       <QueryError error={runs.error} updatedAt={runs.dataUpdatedAt} />
       <div className="rule-list">
         {runs.data?.items.map((r) => (

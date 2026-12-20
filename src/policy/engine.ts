@@ -79,7 +79,11 @@ export class PolicyEngine {
     return { enabled: this.enabled, failing: failing && { ...failing, nextAttemptAt: this.pause?.until ?? null } };
   }
 
-  /** Records the event for the agent. While the agent is off, events are dropped. */
+  /**
+   * Records the event for the agent. While the agent is off, events are
+   * dropped. To be called in the transaction that makes the change the event
+   * is about; a run starts only after that, as transactions are synchronous.
+   */
   emit(event: PolicyEvent): void {
     if (!wakesAgent(event) || !this.enabled) return;
     this.store.addAgentEvent(redactEvent(event, this.redact));

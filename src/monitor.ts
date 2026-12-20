@@ -60,6 +60,7 @@ export class Monitor {
   private store: Store;
   private executor: Executor;
   private dispatcher: Dispatcher;
+  /** Called in one transaction with the change it reports: if the event cannot be recorded, the change waits for the next poll or pass. */
   private emit: (event: PolicyEvent) => void;
   /** Asked whenever a value is needed, so that a changed setting applies at once. */
   private options: () => MonitorOptions;
@@ -185,14 +186,18 @@ export class Monitor {
   };
 
   private runDue(): void {
-    for (const r of this.store.expireReservations(Date.now())) {
-      this.emit({ type: "reservation_expired", reservationId: r.id, machine: r.machine, user: r.user });
-    }
+    this.store.transaction(() => {
+      for (const r of this.store.expireReservations(Date.now())) {
+        this.emit({ type: "reservation_expired", reservationId: r.id, machine: r.machine, user: r.user });
+      }
+    });
     this.dispatcher.schedule();
     // After scheduling, so that a job is only reported if it still could not start.
-    for (const jobId of this.store.takeLongWaitingJobs(this.options().longWaitMinutes * 60_000)) {
-      this.emit({ type: "job_waiting_long", jobId });
-    }
+    this.store.transaction(() => {
+      for (const jobId of this.store.takeLongWaitingJobs(this.options().longWaitMinutes * 60_000)) {
+        this.emit({ type: "job_waiting_long", jobId });
+      }
+    });
   }
 
   /**
@@ -307,13 +312,16 @@ export class Monitor {
       // A task too short to be sampled used next to nothing.
       if (status.peakMemoryMb !== null || status.state === "exited") this.store.recordTaskPeak(task.id, status.peakMemoryMb ?? 0);
       if (status.state === "exited") {
-        this.store.finishTask(task.id, status.exitCode, status.stderrTail);
-        this.emit({
-          type: "task_finished",
-          taskId: task.id,
-          jobId: task.jobId,
-          exitCode: status.exitCode,
-          firstFailureOfJob: status.exitCode !== 0 && this.store.countFailedTasks(task.jobId) === 1,
+        const { exitCode, stderrTail } = status;
+        this.store.transaction(() => {
+          this.store.finishTask(task.id, exitCode, stderrTail);
+          this.emit({
+            type: "task_finished",
+            taskId: task.id,
+            jobId: task.jobId,
+            exitCode,
+            firstFailureOfJob: exitCode !== 0 && this.store.countFailedTasks(task.jobId) === 1,
+          });
         });
       }
     }
