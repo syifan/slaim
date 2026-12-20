@@ -10,12 +10,12 @@ const me: User = { login: "me", isAdmin: false, quotaCores: null, createdAt: 0 }
 const two = { cores: 2, memoryMb: 4096, gpus: 0, diskMb: 0 };
 const job = (id: number, user: string, state: Job["state"], name: string): Job => ({
   id, user, name, state, intent: "", priority: 0, taskResources: { min: two, max: two }, coresInUse: state === "running" ? 6 : 0, os: null, arch: null, labels: [],
-  held: false, cancelled: false, lastPlacedAt: null, longWaitNotifiedAt: null, createdAt: 1_800_000_000_000, taskCounts: { [state === "held" ? "pending" : state]: 3 },
+  held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, createdAt: 1_800_000_000_000, taskCounts: { [state === "held" ? "pending" : state]: 3 },
 });
 const mine = job(1, "me", "running", "fir sweep");
 const theirs = job(2, "alice", "succeeded", "training");
 
-const counts = { held: 0, pending: 0, running: 1, unfinished: 1, succeeded: 1, failed: 0, cancelled: 0, finished: 1, failures: 0 };
+const counts = { idle: 0, held: 0, pending: 0, running: 1, unfinished: 1, succeeded: 1, failed: 0, cancelled: 0, finished: 1, failures: 0 };
 
 function serve(extra: Parameters<typeof fakeFetch>[0] = {}) {
   const fetch = vi.fn(
@@ -204,4 +204,14 @@ test("an address with an impossible page shows the first one", async () => {
   renderApp(<Jobs me={me} />, "/jobs?page=Infinity");
   expect(await screen.findByRole("link", { name: "fir sweep" })).toBeTruthy();
   expect(asked(fetch)).toContain("/api/jobs?state=unfinished&limit=25");
+});
+
+test("idle jobs have a filter of their own, and one without tasks says so", async () => {
+  const idle: Job = { ...job(5, "me", "idle", "search"), acceptsTasks: true, taskResources: null, taskCounts: {} };
+  const fetch = serve({ "GET /api/jobs?state=idle&limit=25": { body: [idle] } });
+  renderApp(<Jobs me={me} />, "/jobs");
+  await userEvent.click(await screen.findByRole("button", { name: /^Idle/ }));
+  await waitFor(() => expect(asked(fetch)).toContain("/api/jobs?state=idle&limit=25"));
+  expect(await screen.findByText("no tasks yet")).toBeTruthy();
+  expect(screen.getByText("idle", { selector: ".state" })).toBeTruthy();
 });

@@ -134,6 +134,31 @@ describe("agent", () => {
     expect(runs[0].changes).toHaveLength(2);
   });
 
+  it("sees what each task of a mixed job declares, and an open job without tasks", async () => {
+    const model = scripted(call(["query_state", {}], ["query_job", { jobId: 1 }], ["query_job", { jobId: 2 }]), say("Looked."));
+    const c = testCluster({ model });
+    await c.api("alice", "POST", "/api/jobs", {
+      resources: { cores: 1, memoryMb: 500 },
+      tasks: [{ command: "./small" }, { command: "./big", resources: { cores: 8, memoryMb: 64000, gpus: 2, diskMb: 900 } }],
+    });
+    await c.api("alice", "POST", "/api/jobs", { open: true });
+    await c.api("admin", "POST", "/api/admin/policies", { text: "look around" });
+    await c.slaim.policy.idle();
+
+    const results = model.doGenerateCalls[1]!.prompt.flatMap((m) => (m.role === "tool" ? m.content : []))
+      .map((part) => ((part as any).output.value) as any);
+    const [state, mixed, empty] = results;
+    expect(state.activeJobs).toMatchObject([
+      { id: 2, state: "idle", acceptsTasks: true, perTask: null },
+      { id: 1, perTask: { min: { cores: 1, memoryMb: 500, gpus: 0 }, max: { cores: 8, memoryMb: 64000, gpus: 2 } } },
+    ]);
+    expect(mixed.tasks).toMatchObject([
+      { command: "./small", cores: 1, memoryMb: 500, gpus: 0, diskMb: 0 },
+      { command: "./big", cores: 8, memoryMb: 64000, gpus: 2, diskMb: 900 },
+    ]);
+    expect(empty).toMatchObject({ job: { state: "idle", taskResources: null }, tasks: [] });
+  });
+
   it("raises a job's priority on its intent, and scheduling follows", async () => {
     const model = scripted(call(["set_job_priority", { jobId: 2, priority: 50, reason: "paper deadline on Friday" }]), say("Raised job 2."));
     const c = testCluster({ model });

@@ -73,6 +73,17 @@ Items under **Deferred** are agreed to be left out of the first version.
 - A job lists **every task explicitly** in JSON or JSONL: one entry per task
   with its full command line (and optional environment). There is no
   command templating.
+- A job has a **fixed size** unless it is submitted as **open**: its owner (or
+  an admin) may then add tasks in batches until they close it, e.g. a
+  dispatcher that picks later configurations from earlier results. An open
+  job may start without tasks, and is `idle` while it has none waiting or
+  running: unfinished, neither succeeded nor failed. Closing ends only the
+  intake: its remaining tasks still run, and a job with none left finishes at
+  once (as succeeded if it never had any). Cancelling ends the intake too.
+- Each batch has an ID chosen by the client and is added in full or not at
+  all. Sending it again is always safe: the same content under the same ID
+  adds nothing, also after the job was closed or cancelled; other content is
+  refused. Indices and counts go on across batches.
 - Tasks can be anything: single-threaded, multi-core, or using GPUs.
 - Each task declares its resources: cores, memory, GPU count, optional disk.
   The job may give defaults, which a task overrides one by one. The user's
@@ -125,7 +136,7 @@ Two layers.
 
 ### Deterministic scheduler
 
-- Runs on events: task finished, job submitted, policy parameters changed.
+- Runs on events: task finished, job submitted, tasks added, policy parameters changed.
   New work starts as soon as resources free up.
 - Keeps a ledger per worker:
   `available = capacity − Σ(scheduled usage of running tasks) − reservations`.

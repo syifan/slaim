@@ -11,7 +11,7 @@ import type { LanguageModel } from "ai";
 import { z } from "zod";
 import { newSecret, type Auth } from "./auth.ts";
 import { GITHUB_LOGIN, type Config } from "./config.ts";
-import { JOB_FILTER_STATES, jobDir, runDir, userKey, type Job, type Machine, type NewTask, type Store, type User } from "./db.ts";
+import { JOB_FILTER_STATES, contentHash, jobDir, runDir, userKey, type Job, type Machine, type NewTask, type Store, type User } from "./db.ts";
 import { targetOf, usageInput, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
@@ -69,6 +69,14 @@ const jobSchema = z.strictObject({
     })
     .prefault({}),
   hold: z.boolean().default(false),
+  /** Tasks may be added later, until the job is closed; it may start without any. */
+  open: z.boolean().default(false),
+  tasks: z.array(taskSchema).default([]),
+}).refine((j) => j.open || j.tasks.length > 0, { path: ["tasks"], message: "a job needs at least one task, unless it is open" });
+
+const batchSchema = z.strictObject({
+  /** Chosen by the client and unique within the job: sending a batch again under its id adds nothing. */
+  batchId: z.string().min(1).max(200),
   tasks: z.array(taskSchema).min(1),
 });
 
@@ -121,7 +129,7 @@ async function json(c: Context): Promise<unknown> {
 }
 
 /** A job as JSON, or as JSON Lines: the job without `tasks` on the first line, then one task per line. */
-async function jobBody(c: Context): Promise<unknown> {
+async function bodyWithTasks(c: Context): Promise<unknown> {
   const type = c.req.header("content-type") ?? "";
   if (!/ndjson|jsonl/.test(type)) return json(c);
   try {
@@ -271,7 +279,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   };
 
   app.post("/api/jobs", async (c) => {
-    const j = parse(jobSchema, await jobBody(c));
+    const j = parse(jobSchema, await bodyWithTasks(c));
     const user = c.get("user").login;
     const jobId = store.createJob({
       user,
@@ -283,6 +291,8 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       labels: j.constraints.labels,
       token: newSecret("job"),
       held: j.hold,
+      acceptsTasks: j.open,
+      defaultResources: j.resources,
       tasks: newTasks(j.tasks, j.resources),
     });
     policy.emit({ type: "job_submitted", jobId, user, intent: j.intent });
@@ -322,6 +332,26 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.post("/api/jobs/:id/start", (c) => {
     store.releaseJob(ownJob(c).id);
     dispatcher.schedule();
+    return c.json(store.getJobSummary(id(c)));
+  });
+  /**
+   * Adds tasks to an open job. Safe to repeat: 201 when they are added, 200
+   * with the same `batch` when they had been before.
+   */
+  app.post("/api/jobs/:id/tasks", async (c) => {
+    const job = ownJob(c);
+    const { batchId, tasks } = parse(batchSchema, await bodyWithTasks(c));
+    const result = store.appendTasks(job.id, batchId, contentHash(tasks), newTasks(tasks, job.defaultResources));
+    if (result.outcome === "conflict") throw new HTTPException(409, { message: `batch ${batchId} was already added with other tasks` });
+    if (result.outcome === "refused") {
+      throw new HTTPException(409, { message: "the job takes no more tasks: it was closed or cancelled, or not submitted as open" });
+    }
+    if (result.outcome === "added") dispatcher.schedule();
+    return c.json({ batch: result.batch, job: store.getJobSummary(job.id) }, result.outcome === "added" ? 201 : 200);
+  });
+  /** Ends an open job's intake; what it has still runs. Without effect on other jobs. */
+  app.post("/api/jobs/:id/close", (c) => {
+    store.closeJob(ownJob(c).id);
     return c.json(store.getJobSummary(id(c)));
   });
   app.post("/api/jobs/:id/cancel", async (c) => {

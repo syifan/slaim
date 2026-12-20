@@ -242,6 +242,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
   const p = useTaskParams(job.data);
 
   const start = useAction({ run: () => api<Job>("POST", `${path}/start`), success: "Job started", invalidates: ["/api/jobs"] });
+  const close = useAction({ run: () => api<Job>("POST", `${path}/close`), success: "Job closed", invalidates: ["/api/jobs"] });
   const cancel = useAction({ run: () => api<Job>("POST", `${path}/cancel`), success: "Job cancelled", invalidates: ["/api/jobs", "/api/tasks"] });
 
   const crumb = <div className="sub" style={{ marginBottom: 6 }}><Link href="/jobs">Jobs</Link> / #{id}</div>;
@@ -259,7 +260,8 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
   const total = totalOf(c);
   const waiting = (c.pending ?? 0) + (c.lost ?? 0);
   const mayChange = me.isAdmin || sameUser(j.user, me.login);
-  const unfinished = j.state === "held" || j.state === "pending" || j.state === "running";
+  const idle = j.state === "idle";
+  const unfinished = idle || j.state === "held" || j.state === "pending" || j.state === "running";
   const constraints = [j.os, j.arch, ...j.labels].filter((x): x is string => !!x);
   const eta = progress.data?.etaMs;
 
@@ -272,13 +274,29 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
           <h1 className="job-title">{j.intent || j.name || `Job #${j.id}`}</h1>
           <div className="muted">
             {j.name && j.intent ? <><b style={{ color: "var(--s-text)" }}>{j.name}</b>. </> : null}
-            Submitted by <UserName user={j.user} /> {ago(j.createdAt)}. {resourceRange(j.taskResources)} per task
-            {constraints.length ? `, on ${constraints.join(", ")}` : ""}, priority {j.priority}. <StateChip state={j.state} />
+            Submitted by <UserName user={j.user} /> {ago(j.createdAt)}. {j.taskResources ? `${resourceRange(j.taskResources)} per task` : "No tasks yet"}
+            {constraints.length ? `, on ${constraints.join(", ")}` : ""}, priority {j.priority}{j.acceptsTasks && ", open for more tasks"}. <StateChip state={j.state} />
           </div>
         </div>
         {mayChange && (
           <Group gap="xs" wrap="nowrap">
             {j.held && unfinished && <Button onClick={() => start.mutate()} loading={start.isPending}>Start</Button>}
+            {j.acceptsTasks && (
+              <Button
+                variant="default"
+                loading={close.isPending}
+                onClick={() =>
+                  confirmDestructive({
+                    title: `Close job #${j.id}`,
+                    message: `No more tasks can be added to it. ${idle ? "It has none left to run, so it finishes now." : "Its remaining tasks still run."} This cannot be undone.`,
+                    confirmLabel: "Close job",
+                    onConfirm: () => close.mutate(),
+                  })
+                }
+              >
+                Close job
+              </Button>
+            )}
             {unfinished && (
               <Button
                 color={DANGER}
@@ -306,8 +324,8 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
         <div><b className={c.failed ? "fail-text" : undefined}>{count(c.failed ?? 0)}</b><span>failed</span></div>
         {c.cancelled ? <div><b>{count(c.cancelled)}</b><span>cancelled</span></div> : null}
         <div>
-          <b>{eta === undefined ? "…" : eta === 0 ? "done" : eta === null ? "?" : `≈ ${duration(eta)}`}</b>
-          <span>{eta === 0 ? "nothing left to run" : eta === null ? "nothing finished in the last hour" : "left at the current rate"}</span>
+          <b>{eta === undefined ? "…" : eta === 0 ? (idle ? "idle" : "done") : eta === null ? "?" : `≈ ${duration(eta)}`}</b>
+          <span>{eta === 0 ? (idle ? "until more tasks are added" : "nothing left to run") : eta === null ? "nothing finished in the last hour" : "left at the current rate"}</span>
         </div>
       </div>
       <SegmentBar className="big" segments={taskSegments(c)} total={total} label={`${count(total - waiting - (c.running ?? 0))} of ${count(total)} tasks finished`} />

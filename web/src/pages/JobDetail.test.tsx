@@ -10,7 +10,7 @@ const me: User = { login: "me", isAdmin: false, quotaCores: null, createdAt: 0 }
 const one = { cores: 1, memoryMb: 512, gpus: 0, diskMb: 0 };
 const job = (counts: Job["taskCounts"], name = "sweep"): Job => ({
   id: 1, user: "me", name, state: "running", intent: "", priority: 0, taskResources: { min: one, max: one }, coresInUse: counts.running ?? 0, os: null, arch: null, labels: [],
-  held: false, cancelled: false, lastPlacedAt: null, longWaitNotifiedAt: null, createdAt: 1, taskCounts: counts,
+  held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, createdAt: 1, taskCounts: counts,
 });
 const task = (id: number, change: Partial<Task>): Task => ({
   id, jobId: 1, idx: id, command: `./sim ${id}`, env: {}, fingerprint: "./sim", commandKey: `key${id}`, ...one, state: "pending", machine: null, attempt: 0,
@@ -235,4 +235,41 @@ test("says what a task declares, as a range where the tasks differ", async () =>
   range = { min: one, max: { cores: 8, memoryMb: 8192, gpus: 1, diskMb: 0 } };
   renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
   expect(await screen.findByText(/1 to 8 cores, 512 MB to 8\.0 GB, 0 to 1 GPU per task/)).toBeTruthy();
+});
+
+test("an idle open job can be closed or cancelled by its owner; closing asks first", async () => {
+  let closed = false;
+  const { fetch } = serve(() => ({ ...job({}), state: closed ? "succeeded" : "idle", acceptsTasks: !closed, taskResources: null }), () => ({ body: [] }), progress({ etaMs: 0 }));
+  renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
+  expect(await screen.findByText("idle", { selector: ".state" })).toBeTruthy();
+  expect(screen.getByText(/No tasks yet/).textContent).toContain("open for more tasks");
+  expect(await screen.findByText("until more tasks are added")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Cancel job" })).toBeTruthy();
+
+  await userEvent.click(screen.getByRole("button", { name: "Close job" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog.textContent).toContain("it finishes now");
+  const posts = () => fetch.mock.calls.filter((call) => ((call as unknown[])[1] as RequestInit | undefined)?.method === "POST").map((call) => String(call[0]));
+  expect(posts()).toEqual([]);
+  closed = true;
+  await userEvent.click(within(dialog).getByRole("button", { name: "Close job" }));
+  await waitFor(() => expect(posts()).toEqual(["/api/jobs/1/close"]));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel job" })).toBeNull());
+  expect(screen.queryByText(/open for more tasks/)).toBeNull();
+});
+
+test("only an open job offers Close, and only to those who may", async () => {
+  serve(() => job({ running: 1 }), () => ({ body: [] }));
+  const fixed = renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
+  expect(await screen.findByRole("button", { name: "Cancel job" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Close job" })).toBeNull();
+  fixed.unmount();
+
+  serve(() => ({ ...job({ running: 1 }), acceptsTasks: true }), () => ({ body: [] }));
+  const theirs = renderApp(<JobDetail id="1" me={{ ...me, login: "other" }} />, "/jobs/1");
+  expect(await screen.findByText(/open for more tasks/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Close job" })).toBeNull();
+  theirs.unmount();
+  renderApp(<JobDetail id="1" me={{ ...me, login: "root", isAdmin: true }} />, "/jobs/1");
+  expect(await screen.findByRole("button", { name: "Close job" })).toBeTruthy();
 });

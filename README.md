@@ -186,7 +186,7 @@ The data directory holds:
 | `staging/` | Uploads in progress. |
 
 There are no database migrations yet. A version that changes the schema
-(the latest change moved resources from jobs to tasks) does not start on an
+(the latest change lets tasks be added to a job after it was submitted) does not start on an
 older `slaim.db`: start it with a new data directory.
 
 ### Admin console

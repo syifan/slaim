@@ -6,7 +6,7 @@
  */
 
 export type TaskState = "pending" | "running" | "succeeded" | "failed" | "lost" | "cancelled";
-export type JobState = "held" | "pending" | "running" | "succeeded" | "failed" | "cancelled";
+export type JobState = "idle" | "held" | "pending" | "running" | "succeeded" | "failed" | "cancelled";
 export type MachineStatus = "unprobed" | "ready" | "unreachable" | "error";
 
 export interface Info {
@@ -114,13 +114,18 @@ export interface Job {
   labels: string[];
   held: boolean;
   cancelled: boolean;
-  /** When a task of the job was last placed on a machine, also if that attempt was lost. */
-  lastPlacedAt: number | null;
+  /** Tasks may be added: it was submitted as open, and neither closed nor cancelled since. */
+  acceptsTasks: boolean;
+  /** For its tasks that do not say otherwise, also those added later. */
+  defaultResources: Partial<Resources>;
+  /** When the job last began to have waiting tasks, or last had one placed if that is later. */
+  waitingSince: number;
   longWaitNotifiedAt: number | null;
   createdAt: number;
   state: JobState;
   taskCounts: Partial<Record<TaskState, number>>;
-  taskResources: ResourceRange;
+  /** Null for a job without tasks. */
+  taskResources: ResourceRange | null;
   /** Held by the job's running tasks. */
   coresInUse: number;
 }
@@ -153,7 +158,7 @@ export interface Task extends Resources {
 }
 
 /** The groups the job list offers as filters, with how many jobs each holds. */
-export type JobCounts = Record<"unfinished" | "running" | "pending" | "held" | "failures" | "finished", number>;
+export type JobCounts = Record<"unfinished" | "running" | "pending" | "idle" | "held" | "failures" | "finished", number>;
 
 /** Failed tasks of a job that exited the same way. */
 export interface FailureGroup {
@@ -225,7 +230,7 @@ export interface WaitingJob {
   /** Of its waiting tasks. */
   taskResources: ResourceRange;
   waiting: number;
-  /** When a task of it was last placed, or else when it was submitted. */
+  /** When it began to have waiting tasks, or when one was last placed if that is later. */
   since: number;
 }
 
