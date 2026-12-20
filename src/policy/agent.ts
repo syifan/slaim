@@ -116,11 +116,12 @@ export async function runAgent(store: Store, events: AgentEvent[], options: Agen
         abortSignal: signal,
         // A failed call fails the attempt, so that every one is on record; the engine tries again.
         maxRetries: 0,
-        onStepEnd: ({ text, content, usage }) => {
+        onStepEnd: ({ reasoningText, text, content, usage }) => {
           if (signal.aborted) return;
           try {
             store.addAgentStep(runId, {
               step: ++steps,
+              reasoning: redact(reasoningText || null),
               text: redact(text),
               toolCalls: toolCalls(content, tools, redact),
               inputTokens: usage.inputTokens ?? null,

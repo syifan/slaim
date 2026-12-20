@@ -422,8 +422,8 @@ export function seed(store: Store, now = Date.now()): Seeded {
           store.addAgentEvent(event);
           const eventIds = store.takeAgentEvents(1).map((e) => e.id);
           const run = store.startAgentRun({ eventIds, provider: "openai", model: "gpt-6.2-sol", instructions: "(made up by the demo)", prompt: `## Events\n${JSON.stringify(event)}` });
-          store.addAgentStep(run, { step: 1, text: "", toolCalls: actions.map(([tool, detail, reason]) => ({ tool, input: { reason }, output: { ok: true, ...(detail as object) } })), inputTokens: 41_200, outputTokens: 310 });
-          store.addAgentStep(run, { step: 2, text: summary, toolCalls: [], inputTokens: 41_700, outputTokens: 60 });
+          store.addAgentStep(run, { step: 1, reasoning: "(made up by the demo)", text: "", toolCalls: actions.map(([tool, detail, reason]) => ({ tool, input: { reason }, output: { ok: true, ...(detail as object) } })), inputTokens: 41_200, outputTokens: 310 });
+          store.addAgentStep(run, { step: 2, reasoning: null, text: summary, toolCalls: [], inputTokens: 41_700, outputTokens: 60 });
           for (const [action, detail, reason] of actions) store.logAgentAction(run, action, detail, reason);
           store.finishAgentRun(run, { summary });
         });

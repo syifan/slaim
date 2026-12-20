@@ -102,13 +102,20 @@ describe("the policy agent's API key", () => {
     expect(c.slaim.settings.get("agent").apiKey).toBe(KEY);
     // A short key shows nothing of itself.
     expect((await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: "shortish" })).body.agent.apiKeyHint).toBe("****");
-    // One that could be part of ordinary text is refused, without repeating it.
-    for (const section of ["agent", "agentBackup"]) {
-      const refused = await c.api("admin", "PUT", `${SETTINGS}/${section}`, { apiKey: "shorter" });
-      expect(refused.status).toBe(400);
-      expect(refused.body.error).toContain("an API key has at least 8 characters");
-      expect(refused.body.error).not.toContain("shorter");
+  });
+
+  it.each(["agent", "agentBackup"])("must be one that can be found again in any text, else it is refused without repeating it (%s)", async (section) => {
+    const c = testCluster();
+    const put = (apiKey: string) => c.api("admin", "PUT", `${SETTINGS}/${section}`, { apiKey });
+    for (const bad of ["shorter", "with a space", "sk-0123456789\n", "tab\t456789", 'double"quote', "single'quote", "back\\slash", "schlüssel-123", "del\x7f456789"]) {
+      const refused = await put(bad);
+      expect(refused.status, bad).toBe(400);
+      expect(refused.body.error).toContain("an API key has at least 8 characters, all of them ASCII and none a space, a quote or a backslash");
+      expect(refused.body.error).not.toContain(bad);
     }
+    const allowed = Array.from({ length: 94 }, (_, i) => String.fromCharCode(33 + i)).filter((x) => !`"'\\`.includes(x)).join("");
+    expect(JSON.stringify(allowed)).toBe(`"${allowed}"`);
+    expect((await put(allowed)).status).toBe(200);
   });
 
   it("turns the agent on and off as it is set and removed, without a restart", async () => {

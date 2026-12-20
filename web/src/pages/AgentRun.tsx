@@ -40,6 +40,7 @@ const Step = ({ step }: { step: AgentStep }) => (
   <div>
     <Stack gap="xs">
       <Text size="sm"><b>Step {step.step}</b> <span className="muted">{when(step.at)}, {tokens(step.inputTokens)} tokens in, {tokens(step.outputTokens)} out</span></Text>
+      {step.reasoning && <Long name="reasoning" text={step.reasoning} open={false} />}
       {step.text && <Text size="sm" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{step.text}</Text>}
       {step.toolCalls.map((call, i) => <ToolCall key={i} call={call} />)}
     </Stack>

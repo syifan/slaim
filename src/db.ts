@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS agent_steps (    -- the model's answers in a run, eac
   runId INTEGER NOT NULL REFERENCES agent_runs(id),
   step INTEGER NOT NULL,                    -- from 1
   at INTEGER NOT NULL,
+  reasoning TEXT,                           -- null if the provider returned none
   text TEXT NOT NULL,
   toolCalls TEXT NOT NULL,                  -- JSON: [{tool, input, output} or {tool, input, error}]
   inputTokens INTEGER,
@@ -404,6 +405,8 @@ export interface AgentStep {
   step: number;
   /** When it ended. */
   at: number;
+  /** What the provider told of the model's reasoning; null if nothing. */
+  reasoning: string | null;
   text: string;
   toolCalls: AgentToolCall[];
   inputTokens: number | null;
@@ -1693,8 +1696,8 @@ export class Store {
 
   addAgentStep(runId: number, step: Omit<AgentStep, "at">): void {
     this.run(
-      "INSERT INTO agent_steps (runId, step, at, text, toolCalls, inputTokens, outputTokens) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      runId, step.step, Date.now(), step.text, JSON.stringify(step.toolCalls), step.inputTokens, step.outputTokens,
+      "INSERT INTO agent_steps (runId, step, at, reasoning, text, toolCalls, inputTokens, outputTokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      runId, step.step, Date.now(), step.reasoning, step.text, JSON.stringify(step.toolCalls), step.inputTokens, step.outputTokens,
     );
   }
 
@@ -1773,7 +1776,7 @@ export class Store {
   getAgentRun(id: number): AgentRunDetail | undefined {
     const r = this.get<Row>(`SELECT ${Store.RUN_COLUMNS}, instructions, prompt FROM agent_runs WHERE id = ?`, id);
     if (!r) return undefined;
-    const steps = this.all<Row>("SELECT step, at, text, toolCalls, inputTokens, outputTokens FROM agent_steps WHERE runId = ? ORDER BY step", id);
+    const steps = this.all<Row>("SELECT step, at, reasoning, text, toolCalls, inputTokens, outputTokens FROM agent_steps WHERE runId = ? ORDER BY step", id);
     return {
       ...(this.toAgentRun(r) as Omit<AgentRunDetail, "steps">),
       steps: steps.map((s) => ({ ...(s as unknown as AgentStep), toolCalls: JSON.parse(s.toolCalls as string) })),

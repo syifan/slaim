@@ -163,17 +163,19 @@ steps, or whose answer is cut off, counts as failed too. While attempts fail,
 the Policy agent page says so, since when and why.
 
 Every attempt is on record: the events, the exact instructions and prompt,
-each step with its tool calls and their results, token use, the changes, and
-the summary or the error. The definitions of the tools the model was offered
-are not in it. All users can read the record on the Policy agent page. A
-job's page links to the runs that were woken by an event about the job or
-changed something about it; a run that only looked at the job is not among
-them. Everyone can thus read the admins' policies and the list of users with
-their quotas, which the prompt contains. API keys (of at least 8 characters)
-are blanked out, both in the record and in what the model is given. The
-record is kept for good: expect up to some 300 kB per run for 200 machines
-and 200 unfinished jobs, and more if the agent asks for the state several
-times.
+each step with its tool calls and their results, the model's reasoning if
+the provider returns it, token use, the changes, and the summary or the
+error. The definitions of the tools the model was offered are not in it. All
+users can read the record on the Policy agent page. A job's page links to
+the runs that were woken by an event about the job or changed something
+about it; a run that only looked at the job is not among them. Everyone can
+thus read the admins' policies and the list of users with their quotas,
+which the prompt contains. The providers' API keys are blanked out of the
+record and of what the model is given; the text of a request or a policy
+itself stays as its author wrote it, where requests and policies are listed.
+The record is kept for good: expect up to some 300 kB per run for 200
+machines and 200 unfinished jobs, and more if the agent asks for the state
+several times.
 
 ## Configuration
 

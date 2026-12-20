@@ -87,7 +87,7 @@ export function Agent({ agentEnabled }: { agentEnabled: boolean }) {
         </>
       ) : (
         <Notice tone="warning" title="The policy agent is off">
-          No model API key is configured on the head. Requests stay open until an agent runs.
+          The main provider has no API key; an admin can set one in the Admin console. Requests stay open until an agent runs.
         </Notice>
       )}
 

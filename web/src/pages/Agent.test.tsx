@@ -62,17 +62,20 @@ test("a run's page has everything: what it was given, its steps and changes; lon
       body: detail({
         changes: [{ id: 1, runId: 3, at: 1, action: "set_job_priority", detail: { jobId: 7, priority: 5 }, reason: "a deadline" }],
         steps: [
-          { step: 1, at: 1_800_000_001_000, text: "", inputTokens: 100, outputTokens: 10, toolCalls: [
+          { step: 1, at: 1_800_000_001_000, reasoning: "The deadline is near.", text: "", inputTokens: 100, outputTokens: 10, toolCalls: [
             { tool: "query_state", input: {}, output: { machines: "m".repeat(900) } },
             { tool: "set_job_priority", input: { jobId: 999 }, error: "invalid input" },
           ] },
-          { step: 2, at: 1_800_000_002_000, text: "Raised it.", inputTokens: null, outputTokens: null, toolCalls: [] },
+          { step: 2, at: 1_800_000_002_000, reasoning: null, text: "Raised it.", inputTokens: null, outputTokens: null, toolCalls: [] },
         ],
       }),
     },
   }));
   renderApp(<AgentRunPage id="3" />, "/agent/runs/3");
   expect(await screen.findByText("Summary of 3")).toBeTruthy();
+  expect(screen.queryByText("The deadline is near.")).toBeNull(); // collapsed, also when it is short
+  await userEvent.click(screen.getByRole("button", { name: /Show reasoning/ }));
+  expect(screen.getByText("The deadline is near.")).toBeTruthy();
   expect(screen.getByText("some-model (openai)")).toBeTruthy();
   expect(screen.getByText("paper deadline")).toBeTruthy();
   expect(screen.getByText("a deadline")).toBeTruthy();

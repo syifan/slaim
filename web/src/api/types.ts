@@ -351,6 +351,8 @@ export interface AgentStep {
   step: number;
   /** When it ended. */
   at: number;
+  /** What the provider told of the model's reasoning; null if nothing. */
+  reasoning: string | null;
   text: string;
   toolCalls: AgentToolCall[];
   inputTokens: number | null;

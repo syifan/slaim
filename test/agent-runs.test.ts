@@ -440,6 +440,38 @@ describe("the record of a run", () => {
     expect((await c.api("bob", "GET", "/api/agent/runs/4")).body).toMatchObject({ instructions: system!.content, prompt: (user!.content as { text: string }[])[0]!.text });
   });
 
+  it("has neither the key a run started with nor the one that replaced it meanwhile", async () => {
+    const NEW_KEY = "sk-new-0123456789efgh";
+    let c: TestCluster;
+    const answers = [
+      async () => {
+        await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: NEW_KEY });
+        await c.api("alice", "POST", "/api/jobs", job(1, { name: `${MAIN_KEY} then ${NEW_KEY}` }));
+        return call(["query_state", {}]);
+      },
+      async () => say(`Saw ${MAIN_KEY} then ${NEW_KEY}`),
+    ];
+    const model = new MockLanguageModelV4({ doGenerate: () => answers.shift()!() });
+    c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: MAIN_KEY });
+    await ask(c, "please");
+    await c.slaim.policy.idle();
+
+    const record = JSON.stringify((await c.api("bob", "GET", "/api/agent/runs/1")).body);
+    expect(record).toContain("Saw [API key] then [API key]");
+    expect(shown(model, 1)).toContain('"name":"[API key] then [API key]"');
+    for (const text of [record, shown(model, 1)]) for (const key of [MAIN_KEY, NEW_KEY]) expect(text).not.toContain(key);
+  });
+
+  it("holds the model's reasoning where the provider returns it, without keys", async () => {
+    const think = (text: string, answer: Answer) => ({ ...answer, content: [{ type: "reasoning" as const, text }, ...answer.content] }) as Answer;
+    const main = scripted(think(`The quota is low. ${MAIN_KEY}`, call(["query_state", {}])), say("Done."));
+    const c = await twoProviders(main, scripted());
+    await ask(c, "please");
+    await c.slaim.policy.idle();
+    expect((await c.api("bob", "GET", "/api/agent/runs/1")).body.steps).toMatchObject([{ reasoning: "The quota is low. [API key]", text: "" }, { reasoning: null, text: "Done." }]);
+  });
+
   it.each(["toolCalls", "requestId", "request_submitted", "set_user_quota", "maxCores"])("keeps its shape when a key is the word %s", async (key) => {
     const model = scripted(call(["set_user_quota", { user: "bob", maxCores: 4, reason: `for ${key}` }], ["resolve_request", { requestId: 1, status: "done", reason: "ok" }]), say("Done."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });

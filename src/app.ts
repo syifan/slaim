@@ -48,14 +48,17 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
 
   const dispatcher = new Dispatcher(store, executor, config.publicUrl);
   const model = deps.agentModel ?? ((provider: ProviderSettings) => agentModel(provider));
+  const apiKeys = () => [settings.get("agent").apiKey, settings.get("agentBackup").apiKey];
   /** Takes out the API keys of this moment, also once they have been replaced. */
-  const currentRedactor = (): Redact => redactor([settings.get("agent").apiKey, settings.get("agentBackup").apiKey]);
+  const currentRedactor = (): Redact => redactor(apiKeys());
   /** The agent with each provider that is set up, the main one first; none if that has no key. */
   const runners = (): AgentRunner[] => {
     const main = settings.get("agent");
     const backup = settings.get("agentBackup");
     if (!model(main)) return [];
-    const redact = currentRedactor();
+    // A key may be replaced during a run: both the old and the new one are taken out then.
+    const atStart = apiKeys();
+    const redact: Redact = (value) => redactor([...atStart, ...apiKeys()])(value);
     return [main, ...(backup.apiKey ? [backup] : [])].map((p) => (events, signal) =>
       runAgent(store, events, { model: model(p)!, provider: p.provider, modelName: modelName(p), maxSteps: main.maxSteps, redact, signal }),
     );
