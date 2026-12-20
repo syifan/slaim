@@ -112,37 +112,38 @@ function endedRequests(store: Store, events: AgentEvent[], about: Concerned): st
 }
 
 /**
- * The event as the agent is given it. After a failed attempt the text of a
- * request that was answered, and the intent of a job that is finished, are
- * left out, as they can no longer be withdrawn or cancelled.
+ * What the events are about. The texts of a job or a request are left out if
+ * a failed attempt was given an event about it and it is finished or answered
+ * by now: they may be what the provider refuses, and can no longer be taken
+ * back by cancelling or withdrawing.
  */
-function eventGiven(store: Store, { event }: AgentEvent, about: Concerned): PolicyEvent {
-  if (event.type === "request_submitted" && about.requests.get(event.requestId)) {
-    const status = store.getRequest(event.requestId)?.status;
-    if (status === "done" || status === "declined") return { ...event, text: LEFT_OUT };
-  }
-  if (event.type === "job_submitted" && about.jobs.get(event.jobId)) {
-    const job = store.getJobSummary(event.jobId);
-    if (job && !UNFINISHED_STATES.includes(job.state)) return { ...event, intent: LEFT_OUT };
-  }
-  return event;
-}
-
-/** What the events are about; each is marked if a failed attempt was given any event about it. */
 function concerned(store: Store, events: AgentEvent[]): Concerned {
   const about: Concerned = { jobs: new Map(), requests: new Map(), messages: [] };
   for (const { id, event } of events) {
     const tried = store.wasTried(id);
     if (event.type === "message_posted") about.messages.push(event.messageId);
-    if ("jobId" in event) about.jobs.set(event.jobId, tried || (about.jobs.get(event.jobId) ?? false));
-    if ("requestId" in event) about.requests.set(event.requestId, tried || (about.requests.get(event.requestId) ?? false));
+    if ("jobId" in event) {
+      const job = store.getJobSummary(event.jobId);
+      const finished = !!job && !UNFINISHED_STATES.includes(job.state);
+      about.jobs.set(event.jobId, (tried && finished) || (about.jobs.get(event.jobId) ?? false));
+    }
+    if ("requestId" in event) {
+      const answered = ["done", "declined"].includes(store.getRequest(event.requestId)?.status ?? "");
+      about.requests.set(event.requestId, (tried && answered) || (about.requests.get(event.requestId) ?? false));
+    }
   }
   return about;
 }
 
-function prompt(store: Store, events: AgentEvent[]): string {
+/** The event as the agent is given it. */
+function eventGiven({ event }: AgentEvent, about: Concerned): PolicyEvent {
+  if (event.type === "request_submitted" && about.requests.get(event.requestId)) return { ...event, text: LEFT_OUT };
+  if (event.type === "job_submitted" && about.jobs.get(event.jobId)) return { ...event, intent: LEFT_OUT };
+  return event;
+}
+
+function prompt(store: Store, events: AgentEvent[], about: Concerned): string {
   const policies = store.listPolicies();
-  const about = concerned(store, events);
   const now = Date.now();
   return [
     "## Time",
@@ -150,7 +151,7 @@ function prompt(store: Store, events: AgentEvent[]): string {
     "Times that people give are in that time zone unless they say otherwise. Mind daylight saving time on later dates.",
     "",
     "## Events",
-    ...events.map((e) => `${new Date(e.at).toISOString()} ${JSON.stringify(eventGiven(store, e, about))}`),
+    ...events.map((e) => `${new Date(e.at).toISOString()} ${JSON.stringify(eventGiven(e, about))}`),
     "",
     ...endedRequests(store, events, about),
     ...earlierAttempts(store, events),
@@ -196,13 +197,12 @@ export interface AgentOptions {
  */
 export async function runAgent(store: Store, events: AgentEvent[], options: AgentOptions): Promise<boolean> {
   const { model, provider, modelName, maxSteps, redact, signal } = options;
+  const about = concerned(store, events);
   // The model gets what is recorded: a key someone pasted into a request must not reach the other provider.
-  // Together with the prompt: nothing can come in between.
-  const seen = store.lastMessageId();
-  const given = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events)) };
+  const given = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events, about)) };
   const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: redact(provider), model: redact(modelName), ...given });
 
-  const tools = agentTools(store, runId, redact, signal, seen);
+  const tools = agentTools(store, runId, redact, signal, about);
   let steps = 0;
   let unrecorded: unknown;
   // Also for a model that does not heed the signal: whatever it answers later, the tools refuse and no step is recorded.

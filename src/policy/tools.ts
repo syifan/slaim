@@ -19,6 +19,7 @@ export const localTime = (ms: number): string =>
 export const LEFT_OUT = "(left out after a failed attempt)";
 
 const WAITS = "your question there still waits for a reply";
+const NOT_SHOWN = "its texts were left out of your prompt after a failed attempt: do nothing that cannot be undone on the strength of them";
 const NEWER = "someone has written there since this run began: leave this to the next run, which that message wakes and which is given it";
 
 /** The agent is shown this many messages of a conversation, the latest. */
@@ -89,7 +90,7 @@ const LISTED_JOBS = 200;
 /** And this many open requests, the same way. */
 const LISTED_REQUESTS = 100;
 
-/** The jobs and requests that a run's events are about, each with whether a failed attempt was given one of the events before. */
+/** The jobs and requests that a run's events are about, each with whether its texts are left out of the prompt. */
 export interface Concerned {
   jobs: Map<number, boolean>;
   requests: Map<number, boolean>;
@@ -97,10 +98,9 @@ export interface Concerned {
   messages: number[];
 }
 
-/** A job that the events are about, as the agent sees it. Once it is finished, its owner can no longer take its texts back. */
+/** A job that the events are about, as the agent sees it. */
 function concernedJob(store: Store, j: JobSummary, about: Concerned) {
-  const tried = about.jobs.get(j.id);
-  if (!tried || UNFINISHED_STATES.includes(j.state)) return { ...jobState(j), ...conversation(store, { jobId: j.id }, j.messages, about.messages) };
+  if (!about.jobs.get(j.id)) return { ...jobState(j), ...conversation(store, { jobId: j.id }, j.messages, about.messages) };
   return { ...jobState(j), name: LEFT_OUT, intent: LEFT_OUT, ...(j.machinesReason ? { machinesReason: LEFT_OUT } : {}) };
 }
 
@@ -113,11 +113,11 @@ export function snapshot(store: Store, about: Concerned = { jobs: new Map(), req
     if (job) jobs.set(id, job);
   }
   const open = new Map(store.listRequests({ status: "open", limit: LISTED_REQUESTS }).map((r) => [r.id, r]));
-  const answered = [...about.requests].flatMap(([id, tried]) => {
+  const answered = [...about.requests].flatMap(([id, leftOut]) => {
     const r = store.getRequest(id);
     if (r?.status === "open") open.set(id, r);
     if (r?.status !== "done" && r?.status !== "declined") return [];
-    return tried
+    return leftOut
       ? { id, user: r.user, status: r.status, text: LEFT_OUT }
       : { ...requestState(store, r, about), status: r.status, yourAnswer: r.resolution };
   });
@@ -179,10 +179,10 @@ export function snapshot(store: Store, about: Concerned = { jobs: new Map(), req
  * reason and writes it to the agent log of the current run. The tools say
  * which jobs may start, where and in which order; none places a task, runs a
  * command or reads a file. Once the run is stopped (`signal`) they do nothing any more. What
- * they return to the model has no API keys in it. `seen` is the newest message
- * there was when the run's prompt was made.
+ * they return to the model has no API keys in it. `about` is what the run's
+ * prompt was made with.
  */
-export function agentTools(store: Store, runId: number, redact: Redact, signal: AbortSignal, seen: number) {
+export function agentTools(store: Store, runId: number, redact: Redact, signal: AbortSignal, about: Concerned) {
   /**
    * Makes one change together with its log entry, or neither: no change
    * without a recorded reason. `apply` returns the details to log, or a
@@ -234,12 +234,17 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
 
   /**
    * What cannot be undone checks this of each conversation that it is about or
-   * named as its ground; a message if it must wait. A user's message that came
-   * after the run's prompt may say the opposite, also one that answers the
-   * question asked in this run.
+   * named as its ground; a message if it must wait. A message that the run has
+   * not read may say the opposite, also one that answers the question asked in
+   * this run.
    */
-  const unsettled = (of: Subject): string | null =>
-    unanswered(of) ? WAITS : store.listMessages({ ...inConversation(of), after: seen, limit: 1000 }).some((m) => m.author !== null) ? NEWER : null;
+  const unsettled = (of: Subject): string | null => {
+    if (unanswered(of)) return WAITS;
+    if ("jobId" in of ? about.jobs.get(of.jobId) : about.requests.get(of.requestId)) return NOT_SHOWN;
+    if (!store.hasUnread(of, runId)) return null;
+    // No run is given the messages of a cancelled job any more.
+    return "jobId" in of && store.getJob(of.jobId)!.cancelled ? `job ${of.jobId} was cancelled before you had read all that was said about it: that no longer counts` : NEWER;
+  };
 
   /** The same of the conversation that a ground is in, if any. */
   const groundUnsettled = (g: z.infer<typeof ground>): string | null => {
@@ -355,7 +360,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         }),
     }),
     cancel_job: tool({
-      description: "Cancel a job for good and kill its running tasks. Only if its owner's request, a message about the owner's jobs or requests, an admin policy or the job's own intent calls for it, which you name. Not while a question of yours about it, or in the conversation you name, waits for a reply, nor once someone has written there since this run began.",
+      description: "Cancel a job for good and kill its running tasks. Only if its owner's request, a message about the owner's jobs or requests, an admin policy or the job's own intent calls for it, which you name. Not while a question of yours about it, or in the conversation you name, waits for a reply, nor if someone has written there what this run was not given.",
       inputSchema: z.object({ jobId: z.number().int(), because: z.union([ground, z.object({ intent: z.literal(true) })]), reason }),
       execute: async ({ jobId, because, reason }) =>
         change("cancel_job", reason, () => {
@@ -476,7 +481,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         }),
     }),
     end_request: tool({
-      description: "End a lasting request because a later request or message of the same user, also one about this request since your answer, or an admin policy says so, which you name; not once someone has written about the request since this run began, and, but for a policy, not while a question of yours about it or in the conversation you name waits for a reply. You are woken once more to undo what was set for it.",
+      description: "End a lasting request because a later request or message of the same user, also one about this request since your answer, or an admin policy says so, which you name; not if someone has written about the request what this run was not given, and, but for a policy, not while a question of yours about it or in the conversation you name waits for a reply. You are woken once more to undo what was set for it.",
       inputSchema: z.object({ requestId: z.number().int(), because: ground, reason }),
       execute: async ({ requestId, because, reason }) =>
         change("end_request", reason, (reason) => {
@@ -488,7 +493,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           // A policy needs no word from the user: it does not wait for an answer, only for what the run has not read.
           if (wait && !("policyId" in because && wait === WAITS)) return wait;
           // What the run that answered it was given, the answer has taken into account.
-          if ("messageId" in because && store.wasGiven(store.getMessage(because.messageId)!, request.runId!)) return `message ${because.messageId} is from before your answer`;
+          if ("messageId" in because && store.wasRead(store.getMessage(because.messageId)!, request.runId!)) return `message ${because.messageId} is from before your answer`;
           store.endRequest(requestId, "ended", reason);
           // The engine looks for new events after each run.
           store.addAgentEvent({ type: "request_ended", requestId, user: request.user });

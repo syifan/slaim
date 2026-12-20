@@ -339,6 +339,84 @@ describe("the agent and a conversation", () => {
     });
   });
 
+  describe("a message that was never read", () => {
+    const cancel = (jobId: number, because: object): Call => ["cancel_job", { jobId, because, reason: "x" }];
+    const KEY = "/api/admin/settings/agent";
+
+    it("keeps a run from cancelling when its event is beyond what the run is given; the run that has it may", async () => {
+      const model = scripted(
+        call(["release_jobs", { jobIds: [1], reason: "x" }], question({ jobId: 1 }, "Cancel it?")), say("Asked."),
+        call(cancel(1, { intent: true }), cancel(1, { messageId: 102 })), say("Left."),
+        call(cancel(1, { messageId: 102 })), say("Cancelled."),
+      );
+      const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
+      await c.api("admin", "PUT", KEY, { apiKey: "sk-test-0123456789" });
+      await submit(c, job(1, { intent: "cancel it if m1 is busy" })); // the question is message 1
+      await c.api("admin", "PUT", KEY, { apiKey: null });
+      c.slaim.store.addRequest("bob", "x");
+      for (let i = 2; i <= 101; i++) await write(c, "requests/1", `part ${i}`, "bob");
+      await write(c, "jobs/1", "yes, cancel it"); // 102
+      expect(await get(c, "/api/jobs/1")).toMatchObject({ awaitingReply: false });
+      await c.api("admin", "PUT", KEY, { apiKey: "sk-test-0123456789" });
+      await vi.waitFor(() => expect(run(c, 3)).toMatchObject({ summary: "Cancelled." }));
+      expect(run(c, 2).events).toHaveLength(100);
+      expect(JSON.stringify(run(c, 2).events)).not.toContain('"messageId":102');
+      expect(outputs(c, 2)).toEqual(Array(2).fill({ ok: false, error: expect.stringContaining("leave this to the next run") }));
+      expect(JSON.stringify(run(c, 3).events)).toContain('"messageId":102');
+      expect(outputs(c, 3)).toMatchObject([{ ok: true }]);
+    });
+
+    /** One more attempt at once. */
+    const again = async (c: TestCluster, n: number) => {
+      c.slaim.policy.settingsChanged();
+      await vi.waitFor(() => expect(run(c, n)?.finishedAt).toBeTruthy());
+      await settle(c);
+    };
+    const down = async (): Promise<Answer> => {
+      throw new Error("down");
+    };
+    const thinking = (...answers: (Answer | typeof down)[]) => {
+      const model = scripted();
+      model.doGenerate = async () => {
+        const next = answers.shift()!;
+        return typeof next === "function" ? next() : next;
+      };
+      return model;
+    };
+
+    it("is also one that was left out of the prompt after a failed attempt; a request that is shown again counts", async () => {
+      const c = testCluster({
+        model: thinking(
+          release(1), say("Ok."), release(2), say("Ok."),
+          down, // the request is still open: the next attempt is shown it
+          call(resolve(1, "done", "Cancelled."), cancel(1, { requestId: 1 })), down, // answered: left out from here on
+          call(cancel(2, { requestId: 1 })), say("Left."),
+        ),
+        agentRetry: NEVER,
+      });
+      await submit(c);
+      await submit(c);
+      await ask(c, "cancel my jobs");
+      await again(c, 4);
+      expect(outputs(c, 4)).toMatchObject([{ ok: true }, { ok: true }]);
+      await again(c, 5);
+      expect(state(c, 5).answeredRequests).toEqual([{ id: 1, user: "alice", status: "done", text: "(left out after a failed attempt)" }]);
+      expect(outputs(c, 5)).toEqual([{ ok: false, error: expect.stringContaining("left out of your prompt") }]);
+    });
+
+    it("is also one that only a failed attempt was given, when its job was cancelled since", async () => {
+      const c = testCluster({ model: thinking(release(1), say("Ok."), release(2), say("Ok."), down, call(cancel(2, { messageId: 1 })), say("Left.")), agentRetry: NEVER });
+      await submit(c);
+      await submit(c);
+      await write(c, "jobs/1", "cancel all my jobs");
+      await c.api("alice", "POST", "/api/jobs/1/cancel");
+      await post(c, "/api/admin/policies", { text: "p" }, "admin");
+      await again(c, 4);
+      expect(run(c, 4).events).toEqual([{ type: "policy_changed" }]);
+      expect(outputs(c, 4)).toEqual([{ ok: false, error: expect.stringContaining("job 1 was cancelled before you had read") }]);
+    });
+  });
+
   it("is given every message that the events name, however many came after them; none once the job is finished and an attempt failed", async () => {
     const model = scripted();
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });

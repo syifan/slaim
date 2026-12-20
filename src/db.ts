@@ -1824,11 +1824,6 @@ export class Store {
     return (filter.latest ? found.reverse() : found).map(this.toMessage);
   }
 
-  /** The id of the newest message of all; 0 without any. */
-  lastMessageId(): number {
-    return this.get<{ id: number }>("SELECT coalesce(max(id), 0) AS id FROM messages")!.id;
-  }
-
   /** How many messages of a conversation were sent with API tokens since the last one from the website. */
   tokenMessages(subject: Subject): number {
     const [key, id] = "jobId" in subject ? ["jobId", subject.jobId] : ["requestId", subject.requestId];
@@ -1839,14 +1834,27 @@ export class Store {
     )!.n;
   }
 
-  /** Whether the run, or one before it, was given the message's event. */
-  wasGiven(message: Message, runId: number): boolean {
-    const [key, id] = message.jobId !== null ? ["jobId", message.jobId] : ["requestId", message.requestId];
-    return this.get(
-      `SELECT 1 FROM agent_run_events re JOIN agent_events e ON e.id = re.eventId
-       WHERE re.runId <= ? AND json_extract(event, '$.${key}') = ? AND json_extract(event, '$.messageId') = ?`,
-      runId, id, message.id,
-    ) !== undefined;
+  /**
+   * The messages of a conversation (?1) that a run (?2) has read: it was given
+   * their events, or an earlier run was and has handled them. One that only a
+   * failed attempt was given does not count: its job may have been cancelled
+   * since, to take the text back.
+   */
+  private static readonly READ = (key: "jobId" | "requestId") =>
+    `SELECT json_extract(event, '$.messageId') FROM agent_events e
+     WHERE json_extract(event, '$.${key}') = ?1 AND json_extract(event, '$.type') = 'message_posted'
+       AND (e.runId < ?2 OR EXISTS (SELECT 1 FROM agent_run_events WHERE eventId = e.id AND runId = ?2))`;
+
+  /** Whether a user's message had been read by the time of a run. */
+  wasRead(message: Message, runId: number): boolean {
+    const [key, id] = message.jobId !== null ? (["jobId", message.jobId] as const) : (["requestId", message.requestId!] as const);
+    return this.get(`SELECT 1 WHERE ?3 IN (${Store.READ(key)})`, id, runId, message.id) !== undefined;
+  }
+
+  /** Whether a conversation has a user's message that a run has not read: it came during the run, or its event waits for a later one. */
+  hasUnread(of: Subject, runId: number): boolean {
+    const [key, id] = "jobId" in of ? (["jobId", of.jobId] as const) : (["requestId", of.requestId] as const);
+    return this.get(`SELECT 1 FROM messages WHERE ${key} = ?1 AND author IS NOT NULL AND id NOT IN (${Store.READ(key)})`, id, runId) !== undefined;
   }
 
   // ---- wake-ups, policies, reservations, params

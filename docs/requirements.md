@@ -193,8 +193,9 @@ Two layers.
   exists, that a request is the owner's and still counts, that a message was
   written by a user about the owner's own jobs or requests, and that in
   the job's and the ground's conversations no question of the agent's waits for
-  a reply and no user has written since the run began. Such a message wakes the
-  next run, which decides with it. Whether its text calls for cancelling is the agent's judgment. After any cancel, the machine takes new
+  a reply and there is no user's message that the run was not given, be it that it
+  came during the run or that its event waits for a later one. The run that is
+  given it decides. Whether its text calls for cancelling is the agent's judgment. After any cancel, the machine takes new
   tasks once the termination signal has been delivered; a process that ignores
   it may overlap with its replacement until it is killed 5 s later. Further tools: machine
   reservations (exclusive use for a time window), user quotas, slow-start

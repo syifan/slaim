@@ -173,8 +173,8 @@ message, a policy or the job's own intent calls for it, which it names. slaim
 checks that this exists, that a request is the job owner's and still counts, that
 a message was written by a user about the owner's own jobs or requests, and
 that in the job's conversation and in the one it names, no question of the
-agent's waits for a reply and nobody has written since the agent's run began: such
-a message wakes the next run, which then decides. Whether the text calls for cancelling is the model's
+agent's waits for a reply and there is no message that the run was not given,
+e.g. as it came while the agent was thinking: a later run is given it and decides. Whether the text calls for cancelling is the model's
 judgment. Its decisions and their reasons are on the job's page.
 
 Each job and each request has a **conversation**. It opens with the job's intent
