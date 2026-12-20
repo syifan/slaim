@@ -67,6 +67,7 @@ export function schedulerInput(store: Store, now: number): SchedulerInput {
       ...base(t),
       priority: t.job.priority,
       constraints: { os: t.job.os, arch: t.job.arch, labels: t.job.labels },
+      machines: t.job.machines,
     })),
   };
 }

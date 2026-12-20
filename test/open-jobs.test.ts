@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JOB_FILTER_STATES, type Store } from "../src/db.ts";
 import { FakeExecutor } from "../src/executor/fake.ts";
 import { dir, job, tempDir, testCluster as baseCluster, type TestCluster } from "./helpers.ts";
@@ -334,7 +334,10 @@ it("the state filters and counts agree with each job's own state, for every kind
 });
 
 describe("long waits of open jobs", () => {
-  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  // Only the date is faked: it stands still, but for `pause`.
+  beforeEach(() => void vi.useFakeTimers({ toFake: ["Date"] }));
+  afterEach(() => void vi.useRealTimers());
+  const pause = (ms: number) => vi.setSystemTime(Date.now() + ms);
   const waiting = (c: TestCluster) => c.slaim.store.waitingJobs(10);
 
   it("does not count the time a job was idle", async () => {
@@ -345,12 +348,12 @@ describe("long waits of open jobs", () => {
     await finish(c, 1);
     await open(c); // and one that never had a task
     await c.api("admin", "POST", "/api/admin/machines/m1/drain");
-    await pause(60);
+    pause(60);
     const before = Date.now();
     await append(c, "b", tasks("./sim 1"));
     await append(c, "b", tasks("./sim 1"), "alice", 2);
     expect(c.slaim.store.takeLongWaitingJobs(50)).toEqual([]);
-    await pause(60);
+    pause(60);
     expect(c.slaim.store.takeLongWaitingJobs(50)).toEqual([1, 2]);
     for (const w of waiting(c)) expect(w.since).toBeGreaterThanOrEqual(before);
   });
@@ -360,7 +363,7 @@ describe("long waits of open jobs", () => {
     await c.addMachine("m1", { cores: 1 });
     await open(c, { tasks: tasks("./sim 0") });
     await c.slaim.dispatcher.settled();
-    await pause(60);
+    pause(60);
     await append(c, "b", tasks("./sim 1"));
     expect(c.slaim.store.takeLongWaitingJobs(50)).toEqual([]);
   });
@@ -371,7 +374,7 @@ describe("long waits of open jobs", () => {
     await append(c, "b0", tasks("./sim 0"));
     const since = c.slaim.store.getJob(1)!.waitingSince;
     for (let i = 1; i <= 4; i++) {
-      await pause(15);
+      pause(15);
       await append(c, `b${i}`, tasks(`./sim ${i}`));
     }
     expect(c.slaim.store.takeLongWaitingJobs(50)).toEqual([1]);
@@ -384,7 +387,7 @@ describe("long waits of open jobs", () => {
   it("no longer lists a job that was reported, became idle and waits again", async () => {
     const c = testCluster();
     await open(c, { tasks: tasks("./sim 0") });
-    await pause(10);
+    pause(10);
     expect(c.slaim.store.takeLongWaitingJobs(5)).toEqual([1]);
     await c.addMachine("m1", { cores: 1 });
     await c.tick();

@@ -30,6 +30,7 @@ const machine = (name: string, over: Partial<MachineState> = {}): MachineState =
 
 let nextId = 1;
 const pending = (over: Partial<PendingTask> & { cores?: number; memoryMb?: number; gpus?: number } = {}): PendingTask => ({
+  machines: null,
   id: nextId++,
   jobId: 1,
   user: "alice",

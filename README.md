@@ -9,11 +9,12 @@ members submit work through AI agents.
 - **Agents are the users.** Work comes in through a REST API. The site serves
   an [llms.txt](src/instructions.ts) that tells a user's agent how to submit
   jobs, upload inputs and fetch outputs.
-- **Two layers of scheduling.** A deterministic scheduler places tasks
-  (priorities, a resource ledger per worker, memory learning with slow
-  start). An LLM policy agent turns natural-language requests ("I need
-  marin-3 to myself for two days") and admin policies into scheduler
-  parameters: priorities, reservations, quotas. It never places tasks.
+- **Two layers of scheduling.** An LLM policy agent reads what people want
+  in their own words (admin policies, requests such as "do not run my jobs
+  on marin-5 between 8 am and 10 pm", the intents of jobs) and decides which
+  jobs may start, when and on which machines. A deterministic scheduler then
+  places their tasks (priorities, a resource ledger per worker, memory
+  learning with slow start). Without an API key there is only the scheduler.
 
 The full specification is in [docs/requirements.md](docs/requirements.md).
 
@@ -146,13 +147,34 @@ there, or point either provider at a compatible server with a base URL.
 the site shows only its last four characters. It is stored in the database
 in plain text, so keep the data directory readable by the head's account
 only. slaim does not read `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` from the
-environment. Without a key the scheduler works as usual, but requests,
-intents and policies get no answer. A change of these settings, also setting
+environment. A change of these settings, also setting
 or removing the key, applies from the agent's next run; a run in progress
 finishes with the settings it started with.
 
-What wakes the agent (a request, a job with an intent, a changed policy, ...)
-waits in the database until a run that was given it succeeds, also across a
+While the agent is on, **every new job waits for it**: the job's tasks start
+only after the agent has released the job, however long that takes. Every
+submission thus costs a run of the model, or a share of one, as what arrives
+during a run is handled together in the next. The agent may also hold a job,
+limit the machines its tasks may start on, set its priority, reserve machines
+and set quotas. It cancels a job only if the job's owner, a policy or the
+job's own intent calls for it, which is checked. Its decisions and their
+reasons are on the job's page.
+
+A request can stay in force ("lasting"): the agent then sees it in every run
+until it ends, at a given time or because its user or an admin withdraws it
+on the Policy agent page. For rules that depend on the time, the agent
+schedules its own wake-ups; they are listed there too. It takes times as
+meant in the time zone of the head's process, unless the text says otherwise;
+set `TZ` for the service if that is not the team's.
+
+Without a key, jobs start at once, and requests and policies get no answer.
+Turning the agent off also suspends its holds and machine limits, as nobody
+could lift them; they apply again when it is turned on, and jobs that still
+wait for a first decision are handed to it again. Turning it off is therefore
+the way out if its model is gone for good and jobs wait.
+
+What wakes the agent (a new job, a request, the end of one, a changed policy,
+a wake-up, a job's first failure, ...) waits in the database until a run that was given it succeeds, also across a
 restart of the head. A run has no time limit. One that fails is tried again:
 three attempts, 10 s and 1 min apart, then three with the backup provider if
 Admin > Policy agent has one (with its own provider, model, base URL and
@@ -215,7 +237,7 @@ The data directory holds:
 | `staging/` | Uploads in progress. |
 
 There are no database migrations yet. A version that changes the schema
-(the latest change records the policy agent's events and runs in full)
+(the latest change lets jobs wait for the policy agent)
 refuses to start on a `slaim.db` of another version, and leaves the file as
 it is: start it with a new data directory.
 

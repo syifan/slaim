@@ -90,6 +90,21 @@ function agentAction(a: Extract<Attention, { kind: "agent" }>): React.ReactNode 
   switch (a.action) {
     case "set_job_priority":
       return <>Policy agent set <Link href={`/jobs/${String(d.jobId)}`}>#{String(d.jobId)}</Link> to priority {String(d.priority)}</>;
+    case "hold_job":
+    case "cancel_job":
+    case "set_job_machines": {
+      const job = <Link href={`/jobs/${String(d.jobId)}`}>#{String(d.jobId)}</Link>;
+      if (a.action === "hold_job") return <>Policy agent holds {job}</>;
+      if (a.action === "cancel_job") return <>Policy agent cancelled {job}</>;
+      return <>Policy agent lets {job} start on {Array.isArray(d.machines) ? names(d.machines) : "any machine"}</>;
+    }
+    case "resolve_request":
+      return `Policy agent answered request #${String(d.requestId)}`;
+    case "end_request":
+      return `Policy agent ended request #${String(d.requestId)}`;
+    case "schedule_wakeup":
+    case "cancel_wakeup":
+      return `Policy agent ${a.action === "schedule_wakeup" ? "scheduled" : "cancelled"} a wake-up`;
     case "set_user_quota":
       return d.maxCores == null ? `Policy agent removed ${String(d.user)}'s quota` : `Policy agent capped ${String(d.user)} at ${cores(Number(d.maxCores))} cores`;
     case "create_reservation":

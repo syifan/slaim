@@ -1,6 +1,6 @@
 import type { AgentEvent, Store } from "../db.ts";
 import { INTERRUPTED } from "./agent.ts";
-import { redactEvent, wakesAgent, type PolicyEvent } from "./events.ts";
+import { outlastsOff, redactEvent, wakesAgent, type PolicyEvent } from "./events.ts";
 import type { Redact } from "./redact.ts";
 
 /** One attempt at a batch of events with one provider; resolves to whether it succeeded. */
@@ -68,6 +68,7 @@ export class PolicyEngine {
     this.onChange = onChange;
     this.redact = options.redact;
     this.retry = options.retry ?? RETRY;
+    store.agentOn = this.enabled;
   }
 
   get enabled(): boolean {
@@ -80,12 +81,13 @@ export class PolicyEngine {
   }
 
   /**
-   * Records the event for the agent. While the agent is off, events are
-   * dropped. To be called in the transaction that makes the change the event
-   * is about; a run starts only after that, as transactions are synchronous.
+   * Records the event for the agent. While the agent is off, most events are
+   * dropped (see `outlastsOff`). To be called in the transaction that makes
+   * the change the event is about; a run starts only after that, as
+   * transactions are synchronous.
    */
   emit(event: PolicyEvent): void {
-    if (!wakesAgent(event) || !this.enabled) return;
+    if (!wakesAgent(event) || !(this.enabled || outlastsOff(event))) return;
     this.store.addAgentEvent(redactEvent(event, this.redact));
     this.wake();
   }
@@ -93,16 +95,18 @@ export class PolicyEngine {
   /** Picks up where the last head stopped. */
   start(): void {
     this.store.failUnfinishedAgentRuns(INTERRUPTED);
-    this.emitOpenRequests();
+    this.handOver();
     this.wake();
   }
 
   /** Call after a change of the agent's settings: what waits is tried with the new ones at once, from the main provider on. */
-  settingsChanged(wasEnabled: boolean): void {
+  settingsChanged(): void {
+    const wasEnabled = this.store.agentOn;
+    this.store.agentOn = this.enabled;
     this.generation++;
     this.failed = 0;
     this.pause?.end();
-    if (!wasEnabled) this.emitOpenRequests();
+    if (!wasEnabled) this.handOver();
     this.wake();
   }
 
@@ -119,9 +123,10 @@ export class PolicyEngine {
     return this.running && !this.pause ? new Promise((resolve) => this.whenIdle.push(resolve)) : Promise.resolve();
   }
 
-  /** Hands over the open requests: some may have come in while the agent was off. */
-  private emitOpenRequests(): void {
+  /** Hands over what the agent has to answer, whatever became of its events: open requests, some from while it was off, and undecided jobs. */
+  private handOver(): void {
     this.store.transaction(() => {
+      for (const j of this.store.undecidedJobs()) this.emit({ type: "job_submitted", jobId: j.id, user: j.user, intent: j.intent });
       for (const r of this.store.openRequests()) this.emit({ type: "request_submitted", requestId: r.id, user: r.user, text: r.text });
     });
   }

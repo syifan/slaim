@@ -8,28 +8,8 @@ import { agentModel } from "../src/policy/model.ts";
 import { redactor } from "../src/policy/redact.ts";
 import type { ProviderSettings } from "../src/settings.ts";
 import { dir, job, testCluster, type TestCluster } from "./helpers.ts";
+import { call, release, say, scripted, type Answer } from "./model.ts";
 
-const usage = {
-  inputTokens: { total: 100, noCache: 100, cacheRead: undefined, cacheWrite: undefined },
-  outputTokens: { total: 10, text: 10, reasoning: undefined },
-};
-const say = (text: string) => ({ content: [{ type: "text" as const, text }], finishReason: { unified: "stop" as const, raw: undefined }, usage, warnings: [] });
-const call = (...calls: [tool: string, input: unknown][]) => ({
-  content: calls.map(([toolName, input], i) => ({ type: "tool-call" as const, toolCallId: `call-${i}`, toolName, input: JSON.stringify(input) })),
-  finishReason: { unified: "tool-calls" as const, raw: undefined },
-  usage,
-  warnings: [],
-});
-type Answer = ReturnType<typeof say> | ReturnType<typeof call>;
-/** A model that gives the answers in turn; an Error is thrown. */
-const scripted = (...answers: (Answer | Error)[]) =>
-  new MockLanguageModelV4({
-    doGenerate: async () => {
-      const next = answers.shift() ?? new Error("no answer left");
-      if (next instanceof Error) throw next;
-      return next;
-    },
-  });
 const shown = (model: MockLanguageModelV4, n = 0) => JSON.stringify(model.doGenerateCalls[n]!.prompt);
 const resolve = (requestId: number) => call(["resolve_request", { requestId, status: "done", reason: "ok" }]);
 
@@ -62,7 +42,7 @@ describe("events that wait for the agent", () => {
     // A crash, while the second attempt is at work: nothing is closed or finished.
     first.slaim.store.startAgentRun({ eventIds: [1, 2, 3], provider: "openai", model: "m", instructions: "", prompt: "" });
 
-    const model = scripted(resolve(1), say("All done."));
+    const model = scripted(resolve(1), release(1), say("All done."));
     const second = testCluster({ dataDir: first.dataDir, model });
     second.slaim.start();
     await second.slaim.policy.idle();
@@ -155,7 +135,7 @@ describe("events that wait for the agent", () => {
   });
 
   it("are not recorded while the agent is off; those that waited when it was turned off wait on", async () => {
-    const model = scripted(new Error("down"), say("Done."));
+    const model = scripted(new Error("down"), release(1), say("Done."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
     const key = (apiKey: string | null) => c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey });
     await key(MAIN_KEY);
@@ -182,9 +162,10 @@ describe("a failed attempt", () => {
     await ask(c, "limit bob to 4 cores");
     await vi.waitFor(async () => expect(await runs(c)).toMatchObject([{ summary: expect.any(String) }, {}]));
 
-    expect(shown(model, 0)).not.toContain("Changes already made");
+    expect(shown(model, 0)).not.toContain("Changes made earlier");
     const retry = shown(model, 2);
-    expect(retry).toContain("Changes already made for these events");
+    expect(retry).toContain("Changes made earlier for these events");
+    expect(retry).toContain("Check the current state");
     expect(retry).toContain("alice asked for it");
     expect(retry).toMatch(/set_user_quota.*maxCores[^}]*4/);
     expect(await runs(c)).toMatchObject([
@@ -200,7 +181,7 @@ describe("a failed attempt", () => {
     const before = model.doGenerateCalls.length;
     await ask(c, "another");
     await c.slaim.policy.idle();
-    expect(shown(model, before)).not.toContain("Changes already made");
+    expect(shown(model, before)).not.toContain("Changes made earlier");
   });
 
   it("does not hide the run that answered a request it was not given", async () => {
@@ -212,6 +193,7 @@ describe("a failed attempt", () => {
     expect(request).toMatchObject({ status: "done", agentSummary: "Found a request." });
     expect(request.agentChanges.map((x: any) => x.action)).toEqual(["set_user_quota", "resolve_request"]);
     expect((await runs(c, "?request=1")).map((r) => r.id)).toEqual([1]);
+    expect((await runs(c, "?user=Alice")).map((r) => r.id)).toEqual([1]); // only the change names the request, and nothing its user
   });
 
   it("goes three times to the main provider, then three to the backup, then around again, until one recovers", async () => {
@@ -371,7 +353,7 @@ describe("the record of a run", () => {
   });
 
   it("can be found by job, user and request, and is listed in pages", async () => {
-    const c = testCluster({ model: scripted(say("a"), call(["set_job_priority", { jobId: 1, priority: 1, reason: "x" }]), say("b"), resolve(1), say("c"), say("d")) });
+    const c = testCluster({ model: scripted(release(1), say("a"), call(["set_job_priority", { jobId: 1, priority: 1, reason: "x" }]), say("b"), resolve(1), say("c"), say("d")) });
     const submit = async (body: Promise<unknown>) => (await body, await c.slaim.policy.idle());
     await submit(c.api("alice", "POST", "/api/jobs", job(1, { intent: "mine" }))); // 1
     await submit(c.api("admin", "POST", "/api/admin/policies", { text: "p" })); // 2: changes job 1
@@ -392,6 +374,8 @@ describe("the record of a run", () => {
   it("contains neither provider's key nor a job's token, whoever repeats them", async () => {
     const leak = `${MAIN_KEY} and ${BACKUP_KEY}`;
     const main = scripted(
+      release(1),
+      say("Released."),
       { ...call(["set_user_quota", { user: "bob", maxCores: 4, reason: `because ${leak}` }], ["set_job_priority", { [leak]: 1 }], ["query_job", { jobId: 1 }], ["query_state", {}], ["resolve_request", { requestId: 1, status: "done", reason: leak }]) },
       new Error(`cut off: ${leak}`),
       say(`Summary with ${leak}`),
@@ -399,13 +383,14 @@ describe("the record of a run", () => {
     const c = await twoProviders(main, scripted());
     await c.api("admin", "PUT", `${SETTINGS}/agent`, { model: `model-${MAIN_KEY}` }); // typed into the wrong field
     await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.slaim.policy.idle();
     const { token } = c.slaim.store.getJob(1)!;
     await ask(c, `my text has ${leak}`);
-    await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ summary: expect.any(String) }));
+    await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ attempt: 2, summary: expect.any(String) }));
 
     const seen = JSON.stringify([
       await runs(c),
-      ...(await Promise.all([1, 2].map(async (id) => (await c.api("bob", "GET", `/api/agent/runs/${id}`)).body))),
+      ...(await Promise.all([1, 2, 3].map(async (id) => (await c.api("bob", "GET", `/api/agent/runs/${id}`)).body))),
       c.slaim.store.agentActions(0, 100),
       (await c.api("alice", "GET", "/api/requests/1")).body.resolution,
     ]);
@@ -418,26 +403,27 @@ describe("the record of a run", () => {
 
   it("is what the model was given: neither key in a request, a policy or a job reaches a provider", async () => {
     const leak = `${MAIN_KEY} and ${BACKUP_KEY}`;
-    const main = scripted(call(["query_state", {}], ["query_job", { jobId: 1 }], ["set_user_quota", { user: "bob", maxCores: 4, reason: "x" }]), new Error("down"), new Error("down"), new Error("down"));
+    const main = scripted(release(1), say("Released."), call(["query_state", {}], ["query_job", { jobId: 1 }], ["set_user_quota", { user: "bob", maxCores: 4, reason: "x" }]), new Error("down"), new Error("down"), new Error("down"));
     const backup = scripted(say("Done."));
     const c = await twoProviders(main, backup);
     const { store } = c.slaim;
+    store.addPolicy(`policy ${leak}`, "admin");
+    await c.api("alice", "POST", "/api/jobs", job(1, { name: leak, tasks: [{ command: `./sim ${leak}` }] }));
+    await c.slaim.policy.idle();
     store.logAgentAction = () => {
       throw new Error(`cannot write ${leak}`);
     };
-    store.addPolicy(`policy ${leak}`, "admin");
-    await c.api("alice", "POST", "/api/jobs", job(1, { name: leak, tasks: [{ command: `./sim ${leak}` }] }));
     await ask(c, `request ${leak}`);
     await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ summary: "Done." }));
 
     const received = JSON.stringify([...main.doGenerateCalls, ...backup.doGenerateCalls].map((x) => x.prompt));
     for (const text of ["policy", "request", "./sim", "cannot write"]) expect(received).toContain(`${text} [API key] and [API key]`);
     for (const key of [MAIN_KEY, BACKUP_KEY]) expect(received).not.toContain(key);
-    const results = main.doGenerateCalls[1]!.prompt.flatMap((m) => (m.role === "tool" ? m.content : [])).map((part: any) => part.output.value);
-    const recorded = store.getAgentRun(1)!.steps[0]!.toolCalls;
+    const results = main.doGenerateCalls[3]!.prompt.flatMap((m) => (m.role === "tool" ? m.content : [])).map((part: any) => part.output.value);
+    const recorded = store.getAgentRun(2)!.steps[0]!.toolCalls;
     expect(recorded.map((x) => x.output ?? x.error)).toEqual(results);
     const [system, user] = backup.doGenerateCalls[0]!.prompt;
-    expect((await c.api("bob", "GET", "/api/agent/runs/4")).body).toMatchObject({ instructions: system!.content, prompt: (user!.content as { text: string }[])[0]!.text });
+    expect((await c.api("bob", "GET", "/api/agent/runs/5")).body).toMatchObject({ instructions: system!.content, prompt: (user!.content as { text: string }[])[0]!.text });
   });
 
   it("has neither the key a run started with nor the one that replaced it meanwhile", async () => {

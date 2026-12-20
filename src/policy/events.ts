@@ -7,7 +7,9 @@ export type PolicyEvent =
   | { type: "policy_changed" }
   | { type: "task_finished"; taskId: number; jobId: number; exitCode: number; firstFailureOfJob: boolean }
   | { type: "reservation_expired"; reservationId: number; machine: string; user: string }
-  | { type: "job_waiting_long"; jobId: number };
+  | { type: "job_waiting_long"; jobId: number }
+  | { type: "request_ended"; requestId: number; user: string }
+  | { type: "wakeup_due"; wakeupId: number; at: number; note: string };
 
 /**
  * The rule-based filter: does this event wake the policy agent?
@@ -22,17 +24,27 @@ export function wakesAgent(event: PolicyEvent): boolean {
     case "policy_changed":
     case "reservation_expired":
     case "job_waiting_long":
-      return true;
     case "job_submitted":
-      return event.intent.trim() !== "";
+    case "request_ended":
+    case "wakeup_due":
+      return true;
     case "task_finished":
       return event.exitCode !== 0 && event.firstFailureOfJob;
   }
 }
 
+/**
+ * Whether an event that comes while the agent is off waits for it to be
+ * turned on. A change of the rules does, as the agent's decisions apply again
+ * then. Open requests and undecided jobs are handed over again anyway.
+ */
+export const outlastsOff = (event: PolicyEvent): boolean =>
+  ["policy_changed", "request_ended", "wakeup_due", "reservation_expired"].includes(event.type);
+
 /** The event with its free text redacted; what it is and whom it is about stay as they are. */
 export function redactEvent(event: PolicyEvent, redact: Redact): PolicyEvent {
   if (event.type === "request_submitted") return { ...event, text: redact(event.text) };
   if (event.type === "job_submitted") return { ...event, intent: redact(event.intent) };
+  if (event.type === "wakeup_due") return { ...event, note: redact(event.note) };
   return event;
 }

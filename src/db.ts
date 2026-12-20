@@ -9,7 +9,7 @@ import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, ty
  * database of another version is refused. It is kept in the file as SQLite's
  * `user_version`, which is 0 in those from before versions were counted.
  */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /**
  * SQLite schema and data access. Column names are camelCase so rows map
@@ -62,6 +62,13 @@ CREATE TABLE IF NOT EXISTS jobs (
   defaultResources TEXT NOT NULL,  -- JSON; what its tasks declare unless they say otherwise
   waitingSince INTEGER NOT NULL,   -- when it last began to have waiting tasks, or last had one placed if that is later
   longWaitNotifiedAt INTEGER,
+  -- What the policy agent decided; without effect while it is off.
+  agentState TEXT NOT NULL,        -- 'waiting' (for its first decision) | 'held' | 'released'
+  agentStateAt INTEGER NOT NULL,   -- since when
+  agentStateReason TEXT,
+  agentRunId INTEGER,              -- the run that made the first decision
+  machines TEXT,                   -- JSON: names of those it may use; null for any
+  machinesReason TEXT,
   createdAt INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_user ON jobs(user COLLATE NOCASE);
@@ -114,11 +121,24 @@ CREATE TABLE IF NOT EXISTS requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user TEXT NOT NULL,
   text TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'open',   -- 'open' | 'done' | 'declined'
-  resolution TEXT,
+  -- 'open' | 'done' | 'declined' | 'lasting' (in force) | 'ended' (was in force) | 'withdrawn'
+  status TEXT NOT NULL DEFAULT 'open',
+  resolution TEXT,                       -- the agent's answer
   runId INTEGER,
   createdAt INTEGER NOT NULL,
-  resolvedAt INTEGER
+  resolvedAt INTEGER,
+  endsAt INTEGER,                        -- of a lasting one; null: until someone ends it
+  endedAt INTEGER,
+  endReason TEXT
+);
+CREATE TABLE IF NOT EXISTS wakeups (     -- what the policy agent wants to be woken for
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  note TEXT NOT NULL,                    -- to itself
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', -- 'pending' | 'fired' | 'cancelled'
+  runId INTEGER NOT NULL REFERENCES agent_runs(id),
+  createdAt INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS policies (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -282,6 +302,11 @@ export interface Job {
   /** When the job last began to have waiting tasks, or last had one placed if that is later. */
   waitingSince: number;
   longWaitNotifiedAt: number | null;
+  /** The policy agent keeps its waiting tasks from starting: until its first decision about the job, or because it decided so. Null if it does not, and while the agent is off. */
+  agentHold: { state: "waiting" | "held"; since: number; reason: string | null } | null;
+  /** The machines its tasks may start on, as the policy agent decided; null for any, and while the agent is off. */
+  machines: string[] | null;
+  machinesReason: string | null;
   createdAt: number;
 }
 
@@ -345,15 +370,35 @@ const SCHEDULED_COLUMNS = ["id", "jobId", "fingerprint", "commandKey", "cores", 
 /** What the scheduler reads of a task, with its job. */
 export type ScheduledTask = Pick<Task, (typeof SCHEDULED_COLUMNS)[number]> & { job: Job };
 
+export const REQUEST_STATES = ["open", "done", "declined", "lasting", "ended", "withdrawn"] as const;
+
 export interface Request {
   id: number;
   user: string;
   text: string;
-  status: "open" | "done" | "declined";
+  /** `lasting`: in force, until it is `ended` or `withdrawn`. */
+  status: (typeof REQUEST_STATES)[number];
+  /** The agent's answer. */
   resolution: string | null;
   runId: number | null;
   createdAt: number;
   resolvedAt: number | null;
+  /** When a lasting one ends by itself; null if it does not. */
+  endsAt: number | null;
+  endedAt: number | null;
+  endReason: string | null;
+}
+
+/** A time at which the policy agent wants to be woken. */
+export interface Wakeup {
+  id: number;
+  at: number;
+  /** What for, in the agent's words to itself. */
+  note: string;
+  reason: string;
+  status: "pending" | "fired" | "cancelled";
+  runId: number;
+  createdAt: number;
 }
 
 export interface Policy {
@@ -670,6 +715,7 @@ const has = (states: string) => `EXISTS (SELECT 1 FROM tasks WHERE jobId = jobs.
 /** It has tasks to run, or may still get some. */
 const UNFINISHED = `cancelled = 0 AND (acceptsTasks = 1 OR ${has(LIVE)})`;
 
+export const UNFINISHED_STATES: readonly JobState[] = ["idle", "held", "pending", "running"];
 /** Each job state, and group of them, in SQL; the same rules as `Store.summarize`. */
 const JOB_STATE_SQL: Record<JobFilterState, string> = {
   cancelled: `(cancelled = 1 OR (acceptsTasks = 0 AND ${has("('cancelled')")} AND NOT ${has("('pending', 'lost', 'running', 'succeeded', 'failed')")}))`,
@@ -789,6 +835,12 @@ export class Store {
     const r = this.prepare(sql).run(...args);
     return { changes: Number(r.changes), id: Number(r.lastInsertRowid) };
   }
+
+  /** Whether the policy agent is on; kept by the PolicyEngine. Only then do its holds and machine lists apply, and do new jobs wait for it. */
+  agentOn = false;
+
+  /** In SQL, on a job's columns (`of` names the table): the policy agent does not keep it from starting. */
+  private agentAllows = (of: string) => (this.agentOn ? `${of}.agentState = 'released'` : "1");
 
   private inTransaction = false;
 
@@ -927,8 +979,11 @@ export class Store {
 
   // ---- jobs and tasks
 
-  private toJob = (r: Row): Job => ({
+  private toJob = ({ agentState, agentStateAt, agentStateReason, agentRunId: _, machines, machinesReason, ...r }: Row): Job => ({
     ...(r as unknown as Job),
+    agentHold: this.agentOn && agentState !== "released" ? ({ state: agentState, since: agentStateAt, reason: agentStateReason } as Job["agentHold"]) : null,
+    machines: this.agentOn && machines !== null ? JSON.parse(machines as string) : null,
+    machinesReason: this.agentOn ? (machinesReason as string | null) : null,
     labels: JSON.parse(r.labels as string),
     held: !!r.held,
     cancelled: !!r.cancelled,
@@ -943,10 +998,11 @@ export class Store {
     return this.transaction(() => {
       const now = Date.now();
       const jobId = this.run(
-        `INSERT INTO jobs (user, name, intent, priority, os, arch, labels, token, held, acceptsTasks, defaultResources, waitingSince, createdAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO jobs (user, name, intent, priority, os, arch, labels, token, held, acceptsTasks, defaultResources, waitingSince, agentState, agentStateAt, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         j.user, j.name, j.intent, j.priority, j.os, j.arch,
-        JSON.stringify(j.labels), j.token, j.held ? 1 : 0, j.acceptsTasks ? 1 : 0, JSON.stringify(j.defaultResources ?? {}), now, now,
+        JSON.stringify(j.labels), j.token, j.held ? 1 : 0, j.acceptsTasks ? 1 : 0, JSON.stringify(j.defaultResources ?? {}), now,
+        this.agentOn ? "waiting" : "released", now, now,
       ).id;
       this.insertTasks(jobId, 0, j.tasks);
       return jobId;
@@ -1031,6 +1087,7 @@ export class Store {
     else state = taskCounts.cancelled && !taskCounts.succeeded ? "cancelled" : "succeeded";
     const { token: _token, ...rest } = job;
     const coresInUse = byState.find((r) => r.state === "running")?.cores ?? 0;
+    if (!UNFINISHED_STATES.includes(state)) rest.agentHold = null; // nothing is left to hold
     return { ...rest, state, taskCounts, taskResources: resourceRange(byState), coresInUse };
   }
 
@@ -1100,6 +1157,34 @@ export class Store {
     return this.run("UPDATE jobs SET priority = ? WHERE id = ?", priority, id).changes > 0;
   }
 
+  /**
+   * The policy agent holds the job or lets it start. Its wait begins anew when
+   * it is let go: the time before says nothing about the cluster. Returns
+   * false, changing nothing, if the job is finished or unknown.
+   */
+  setAgentState(id: number, state: "held" | "released", reason: string, runId: number): boolean {
+    return (
+      this.run(
+        `UPDATE jobs SET agentStateAt = CASE WHEN agentState = ?1 THEN agentStateAt ELSE ?2 END,
+           waitingSince = CASE WHEN ?1 = 'released' AND agentState <> 'released' THEN ?2 ELSE waitingSince END,
+           agentRunId = coalesce(agentRunId, ?4), agentState = ?1, agentStateReason = ?3
+         WHERE id = ?5 AND ${UNFINISHED}`,
+        state, Date.now(), reason, runId, id,
+      ).changes > 0
+    );
+  }
+
+  /** The machines the job's tasks may start on, null for any. Running tasks stay where they are. */
+  setJobMachines(id: number, machines: string[] | null, reason: string): void {
+    this.run("UPDATE jobs SET machines = ?, machinesReason = ? WHERE id = ?", machines && JSON.stringify(machines), machines && reason, id);
+  }
+
+  /** Unfinished jobs that still wait for the agent's first decision, oldest first. */
+  undecidedJobs(): Job[] {
+    return this.all<Row>(`SELECT * FROM jobs WHERE agentState = 'waiting' AND ${UNFINISHED} ORDER BY id`).map(this.toJob);
+  }
+
+  /** Releases a job its owner submitted with `hold`. */
   releaseJob(id: number): void {
     this.run("UPDATE jobs SET held = 0 WHERE id = ?", id);
   }
@@ -1199,11 +1284,11 @@ export class Store {
 
   /**
    * The tasks the scheduler works with: the running ones, or those waiting
-   * for a machine, of jobs that are neither held nor cancelled. Read for
+   * for a machine, of jobs that nobody holds and that are not cancelled. Read for
    * every pass, and there may be 100,000, so only what it needs of each.
    */
   tasksToSchedule(state: "running" | "waiting"): ScheduledTask[] {
-    const where = state === "running" ? "t.state = 'running'" : `t.state IN ${WAITING} AND j.held = 0 AND j.cancelled = 0`;
+    const where = state === "running" ? "t.state = 'running'" : `t.state IN ${WAITING} AND j.held = 0 AND j.cancelled = 0 AND ${this.agentAllows("j")}`;
     return this.withJobs<ScheduledTask>(SCHEDULED_COLUMNS.map((c) => `t.${c}`).join(", "), where);
   }
 
@@ -1297,7 +1382,7 @@ export class Store {
     const cutoff = Date.now() - waitMs;
     const ids = this.all<{ id: number }>(
       `SELECT j.id FROM jobs j
-       WHERE j.held = 0 AND j.cancelled = 0 AND j.waitingSince < ?1
+       WHERE j.held = 0 AND j.cancelled = 0 AND ${this.agentAllows("j")} AND j.waitingSince < ?1
          AND coalesce(j.longWaitNotifiedAt, 0) < ?1
          AND EXISTS (SELECT 1 FROM tasks WHERE jobId = j.id AND state IN ${WAITING})`,
       cutoff,
@@ -1447,7 +1532,7 @@ export class Store {
   waitingJobs(limit: number): WaitingJob[] {
     return this.all<Omit<WaitingJob, "waiting" | "taskResources">>(
       `SELECT jobs.id AS jobId, user, name, intent, waitingSince AS since
-       FROM jobs WHERE longWaitNotifiedAt > waitingSince AND ${JOB_STATE_SQL.pending} ORDER BY since LIMIT ?`,
+       FROM jobs WHERE longWaitNotifiedAt > waitingSince AND ${this.agentAllows("jobs")} AND ${JOB_STATE_SQL.pending} ORDER BY since LIMIT ?`,
       limit,
     ).map((job) => {
       const waiting = this.tasksByState(job.jobId).filter((r) => r.state === "pending" || r.state === "lost");
@@ -1455,9 +1540,9 @@ export class Store {
     });
   }
 
-  /** What the policy agent changed since `since`, newest first. */
+  /** What the policy agent changed since `since`, newest first, but for letting jobs start, which it does with every one. */
   agentActions(since: number, limit: number): AgentLogEntry[] {
-    return this.all<Row>("SELECT * FROM agent_log WHERE at >= ? ORDER BY id DESC LIMIT ?", since, limit).map(this.toAgentLogEntry);
+    return this.all<Row>("SELECT * FROM agent_log WHERE at >= ? AND action <> 'release_jobs' ORDER BY id DESC LIMIT ?", since, limit).map(this.toAgentLogEntry);
   }
 
   // ---- memory history
@@ -1571,13 +1656,51 @@ export class Store {
     return this.all<Request>("SELECT * FROM requests WHERE status = 'open' ORDER BY id");
   }
 
-  resolveRequest(id: number, status: "done" | "declined", resolution: string, runId: number): boolean {
+  /** Those in force, oldest first. */
+  lastingRequests(): Request[] {
+    return this.all<Request>("SELECT * FROM requests WHERE status = 'lasting' ORDER BY id");
+  }
+
+  resolveRequest(id: number, status: "done" | "declined" | "lasting", resolution: string, runId: number, endsAt: number | null = null): boolean {
     return (
       this.run(
-        "UPDATE requests SET status = ?, resolution = ?, runId = ?, resolvedAt = ? WHERE id = ? AND status = 'open'",
-        status, resolution, runId, Date.now(), id,
+        "UPDATE requests SET status = ?, resolution = ?, runId = ?, resolvedAt = ?, endsAt = ? WHERE id = ? AND status = 'open'",
+        status, resolution, runId, Date.now(), endsAt, id,
       ).changes > 0
     );
+  }
+
+  /** Takes a lasting request out of force, or an open one back. False, changing nothing, if it is neither. */
+  endRequest(id: number, status: "ended" | "withdrawn", reason: string): boolean {
+    const from = status === "withdrawn" ? "('open', 'lasting')" : "('lasting')";
+    return this.run(`UPDATE requests SET status = ?, endedAt = ?, endReason = ? WHERE id = ? AND status IN ${from}`, status, Date.now(), reason, id).changes > 0;
+  }
+
+  /** Ends the lasting requests whose end has come and returns them. */
+  expireRequests(now: number): Request[] {
+    const due = this.all<Request>("SELECT * FROM requests WHERE status = 'lasting' AND endsAt <= ?", now);
+    for (const r of due) this.endRequest(r.id, "ended", "its end has come");
+    return due;
+  }
+
+  addWakeup(w: Pick<Wakeup, "at" | "note" | "reason" | "runId">): number {
+    return this.run("INSERT INTO wakeups (at, note, reason, runId, createdAt) VALUES (?, ?, ?, ?, ?)", w.at, w.note, w.reason, w.runId, Date.now()).id;
+  }
+
+  cancelWakeup(id: number): boolean {
+    return this.run("UPDATE wakeups SET status = 'cancelled' WHERE id = ? AND status = 'pending'", id).changes > 0;
+  }
+
+  /** The next one first. */
+  pendingWakeups(): Wakeup[] {
+    return this.all<Wakeup>("SELECT * FROM wakeups WHERE status = 'pending' ORDER BY at, id");
+  }
+
+  /** Marks the wake-ups whose time has come as fired and returns them. */
+  fireWakeups(now: number): Wakeup[] {
+    const due = this.pendingWakeups().filter((w) => w.at <= now);
+    for (const w of due) this.run("UPDATE wakeups SET status = 'fired' WHERE id = ?", w.id);
+    return due;
   }
 
   listPolicies(): Policy[] {
@@ -1650,11 +1773,12 @@ export class Store {
 
   // ---- the policy agent: the events that wake it, its runs, and what it changed
 
-  /** Records an event for the agent. A request that still waits for it is not recorded again. */
+  /** Records an event for the agent. A new request or job that still waits for it is not recorded again. */
   addAgentEvent(event: PolicyEvent): void {
+    const [key, id] = event.type === "request_submitted" ? ["requestId", event.requestId] : event.type === "job_submitted" ? ["jobId", event.jobId] : [];
     if (
-      event.type === "request_submitted" &&
-      this.get("SELECT 1 FROM agent_events WHERE runId IS NULL AND json_extract(event, '$.requestId') = ?", event.requestId)
+      key &&
+      this.get(`SELECT 1 FROM agent_events WHERE runId IS NULL AND json_extract(event, '$.${key}') = ? AND json_extract(event, '$.type') = ?`, id!, event.type)
     ) return;
     this.run("INSERT INTO agent_events (at, event) VALUES (?, ?)", Date.now(), JSON.stringify(event));
   }
@@ -1663,14 +1787,18 @@ export class Store {
    * The events the next run is given, oldest first. Call it between runs
    * only: of events that say the same it keeps the first, as the next run
    * sees the state after all of them. A request that a successful run has
-   * answered meanwhile needs no other run.
+   * answered meanwhile, or a job it has decided, needs no other run.
    */
   takeAgentEvents(limit: number): AgentEvent[] {
     return this.transaction(() => {
       this.run("DELETE FROM agent_events WHERE runId IS NULL AND id NOT IN (SELECT min(id) FROM agent_events WHERE runId IS NULL GROUP BY event)");
-      const answeredBy = `(SELECT r.runId FROM requests r JOIN agent_runs a ON a.id = r.runId
-        WHERE r.id = json_extract(event, '$.requestId') AND r.status <> 'open' AND a.finishedAt IS NOT NULL AND a.error IS NULL)`;
-      this.run(`UPDATE agent_events SET runId = ${answeredBy} WHERE runId IS NULL`);
+      for (const [type, table, key, column] of [["request_submitted", "requests", "requestId", "runId"], ["job_submitted", "jobs", "jobId", "agentRunId"]]) {
+        this.run(
+          `UPDATE agent_events SET runId = (SELECT a.id FROM ${table} x JOIN agent_runs a ON a.id = x.${column}
+             WHERE x.id = json_extract(event, '$.${key}') AND a.finishedAt IS NOT NULL AND a.error IS NULL)
+           WHERE runId IS NULL AND json_extract(event, '$.type') = '${type}'`,
+        );
+      }
       return this.all<Row>("SELECT id, at, event FROM agent_events WHERE runId IS NULL ORDER BY id LIMIT ?", limit).map((r) => ({
         id: r.id as number,
         at: r.at as number,
@@ -1759,6 +1887,16 @@ export class Store {
     return { agentSummary: summary, agentChanges: changes.map(this.toAgentLogEntry) };
   }
 
+  /** The changes that may have been made because of a request, oldest first: those of `agentAnswer`, and later ones whose reason names it ("request 3"). */
+  changesForRequest(requestId: number): AgentLogEntry[] {
+    const named = new RegExp(`request\\s*#?${requestId}(?!\\d)`, "i");
+    const byId = new Map(this.agentAnswer(requestId).agentChanges.map((c) => [c.id, c]));
+    for (const r of this.all<Row>("SELECT * FROM agent_log WHERE reason LIKE '%request%' || ? || '%'", String(requestId))) {
+      if (named.test(r.reason as string)) byId.set(r.id as number, this.toAgentLogEntry(r));
+    }
+    return [...byId.values()].sort((a, b) => a.id - b.id);
+  }
+
   /** The columns of a run as listed: without what it was given, which may be long. */
   private static readonly RUN_COLUMNS = `id, startedAt, finishedAt, attempt, provider, model, summary, error,
     (SELECT sum(inputTokens) FROM agent_steps WHERE runId = agent_runs.id) AS inputTokens,
@@ -1796,8 +1934,14 @@ export class Store {
     };
     if (job !== undefined) about("json_extract(COLUMN, '$.jobId') = ?", job);
     if (request !== undefined) about("json_extract(COLUMN, '$.requestId') = ?", request);
-    // Events about a job may not name its owner.
-    if (user !== undefined) about("coalesce(json_extract(COLUMN, '$.user'), (SELECT user FROM jobs WHERE jobs.id = json_extract(COLUMN, '$.jobId'))) = ? COLLATE NOCASE", user);
+    // What is about a job or a request may not name its owner.
+    if (user !== undefined) {
+      about(
+        `coalesce(json_extract(COLUMN, '$.user'), (SELECT user FROM jobs WHERE jobs.id = json_extract(COLUMN, '$.jobId')),
+           (SELECT user FROM requests WHERE requests.id = json_extract(COLUMN, '$.requestId'))) = ? COLLATE NOCASE`,
+        user,
+      );
+    }
     return { where: conditions.join(" AND "), args };
   }
 

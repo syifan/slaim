@@ -3,12 +3,14 @@ import { mkdtempSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
 import { serve, type ServerType } from "@hono/node-server";
+import type { LanguageModel } from "ai";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createSlaim, type Slaim } from "../../src/app.ts";
 import { parseConfig } from "../../src/config.ts";
 import { SshExecutor } from "../../src/executor/ssh.ts";
 import { PULL_AND_RUN_EXAMPLE } from "../../src/instructions.ts";
 import { ensureHeadKey } from "../../src/keys.ts";
+import { call, release, say, scripted } from "../model.ts";
 
 /**
  * End-to-end tests against real workers: Docker containers that run sshd and
@@ -35,6 +37,8 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
   const workers: { name: string; container: string; port: number }[] = [];
   let head: Head;
   let token: string;
+  /** The policy agent's; null: it is off. */
+  let model: LanguageModel | null = null;
 
   /** Starts a head on the shared data directory, as a (re)started service would. */
   async function startHead(): Promise<Head> {
@@ -51,6 +55,7 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
       dataDir,
       executor: new SshExecutor({ keyPath: key.keyPath, extraArgs: () => slaim.settings.get("ssh").extraArgs }),
       headPublicKey: key.publicKey,
+      agentModel: () => model,
     });
     slaim.settings.update("monitor", { pollIntervalSeconds: 0.5, unreachableAfterPolls: 2 }, "admin");
     slaim.settings.update("ssh", { extraArgs: ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"] }, "admin");
@@ -345,6 +350,27 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
       await new Promise((r) => setTimeout(r, 200));
     }
     throw new Error("w1 did not come back");
+  });
+
+  it("lets a job start only when and where the policy agent says", async () => {
+    const jobId = (await api("GET", "/api/jobs?limit=1")).body[0].id + 1;
+    let decide!: () => void;
+    const thinking = new Promise<void>((r) => (decide = r));
+    const agent = scripted(call(["set_job_machines", { jobId, machines: ["w2"], reason: "only there" }]), release(jobId), say("Only on w2."));
+    const answer = agent.doGenerate;
+    agent.doGenerate = async (options) => (await thinking, answer(options));
+    const turn = (to: LanguageModel | null) => ((model = to), head.slaim.policy.settingsChanged());
+    turn(agent);
+    try {
+      const { taskId } = await submit("echo here"); // else it would run on w1, the first by name
+      await new Promise((r) => setTimeout(r, 1500)); // some polls
+      expect((await api("GET", `/api/jobs/${jobId}`)).body).toMatchObject({ state: "pending", agentHold: { state: "waiting" } });
+      decide();
+      expect(await waitFor(taskId, finished)).toMatchObject({ state: "succeeded", machine: "w2" });
+      expect((await api("GET", `/api/jobs/${jobId}`)).body).toMatchObject({ agentHold: null, machines: ["w2"], machinesReason: "only there" });
+    } finally {
+      turn(null);
+    }
   });
 
   it("honours constraints and requeues the tasks of a worker that disappears", async () => {

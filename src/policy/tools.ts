@@ -1,17 +1,44 @@
 import { tool } from "ai";
 import { z } from "zod";
-import { capacity, userKey, type Store } from "../db.ts";
+import { UNFINISHED_STATES, capacity, userKey, type JobSummary, type Store } from "../db.ts";
+import { matches } from "../scheduler.ts";
 import type { Redact } from "./redact.ts";
 
 const reason = z.string().min(1).describe("Why you make this change. Shown to users and admins.");
+const time = z.iso.datetime({ offset: true });
+/** What calls for a change that takes something from a user. */
+const ground = z.union([z.object({ requestId: z.number().int() }), z.object({ policyId: z.number().int() })]);
 const fail = (error: string) => ({ ok: false as const, error });
 
-/** A compact picture of the cluster for the agent. */
-export function snapshot(store: Store) {
+const iso = (ms: number) => new Date(ms).toISOString();
+/** A time as the users' clocks show it: in the head's time zone, with its offset from UTC. */
+export const localTime = (ms: number): string =>
+  new Date(ms).toLocaleString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "longOffset" });
+
+/** The state lists this many unfinished jobs, the newest, besides those that are asked for. */
+const LISTED_JOBS = 200;
+
+/** A compact picture of the cluster for the agent, with the jobs `also` whether or not they are among the newest. */
+export function snapshot(store: Store, also: number[] = []) {
   const running = store.runningTasks();
-  const iso = (ms: number) => new Date(ms).toISOString();
+  const jobs = new Map(store.listJobs({ state: "unfinished", limit: LISTED_JOBS }).map((j) => [j.id, j]));
+  for (const id of also) {
+    const job = jobs.get(id) ?? store.getJobSummary(id);
+    if (job) jobs.set(id, job);
+  }
   return {
     now: iso(Date.now()),
+    nowLocal: localTime(Date.now()),
+    /** In force until they end; `text` is the user's. */
+    lastingRequests: store.lastingRequests().map((r) => ({
+      id: r.id,
+      user: r.user,
+      text: r.text,
+      submittedAt: iso(r.createdAt),
+      yourAnswer: r.resolution,
+      endsAt: r.endsAt === null ? null : iso(r.endsAt),
+    })),
+    pendingWakeups: store.pendingWakeups().map((w) => ({ id: w.id, at: iso(w.at), atLocal: localTime(w.at), note: w.note, reason: w.reason })),
     machines: store.listMachines().map((m) => {
       const here = running.filter((t) => t.machine === m.name);
       return {
@@ -29,13 +56,21 @@ export function snapshot(store: Store) {
         measuredLoad: m.load1,
       };
     }),
-    activeJobs: store.listJobs({ state: "unfinished", limit: 200 }).map((j) => ({
+    unfinishedJobs: store.countJobs({ state: "unfinished" }),
+    /** The newest of them, if there are many. */
+    activeJobs: [...jobs.values()].map((j) => ({
       id: j.id,
       user: j.user,
       name: j.name,
       intent: j.intent,
       priority: j.priority,
       state: j.state,
+      /** `waiting`: for your first decision. */
+      yourHold: j.agentHold && { ...j.agentHold, since: iso(j.agentHold.since) },
+      machines: j.machines ?? "any",
+      ...(j.machinesReason ? { machinesReason: j.machinesReason } : {}),
+      /** Until its owner starts it. */
+      heldByOwner: j.held,
       /** Its owner may add tasks to it later. */
       acceptsTasks: j.acceptsTasks,
       taskCounts: j.taskCounts,
@@ -64,9 +99,9 @@ export function snapshot(store: Store) {
 
 /**
  * The policy agent's whole reach. Every tool that changes something takes a
- * reason and writes it to the agent log of the current run. The tools only
- * set scheduler parameters; none places a task, runs a command or reads a
- * file. Once the run is stopped (`signal`) they do nothing any more. What
+ * reason and writes it to the agent log of the current run. The tools say
+ * which jobs may start, where and in which order; none places a task, runs a
+ * command or reads a file. Once the run is stopped (`signal`) they do nothing any more. What
  * they return to the model has no API keys in it.
  */
 export function agentTools(store: Store, runId: number, redact: Redact, signal: AbortSignal) {
@@ -79,14 +114,29 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     store.transaction(() => {
       const detail = apply(redact(why));
       if (typeof detail === "string") return fail(detail);
-      // The details are numbers and names that exist in the database: no text of the model.
+      // The details are numbers and names that exist in the database; of the model's text only what `apply` has redacted.
       store.logAgentAction(runId, action, detail, redact(why));
       return { ok: true as const, ...detail };
     });
 
+  const unfinished = (jobId: number): JobSummary | string => {
+    const job = store.getJobSummary(jobId);
+    if (!job) return `no job ${jobId}`;
+    return UNFINISHED_STATES.includes(job.state) ? job : `job ${jobId} is finished: ${job.state}`;
+  };
+
+  /** Checks what is said to call for a change to a job or a request of `user`; a message if it does not hold. */
+  const checkGround = (g: z.infer<typeof ground>, user: string): string | null => {
+    if ("policyId" in g) return store.listPolicies().some((p) => p.id === g.policyId) ? null : `no policy ${g.policyId}`;
+    const request = store.getRequest(g.requestId);
+    if (!request) return `no request ${g.requestId}`;
+    if (userKey(request.user) !== userKey(user)) return `request ${g.requestId} is ${request.user}'s: only ${user}'s own requests and the admins' policies count here`;
+    return ["open", "done", "lasting"].includes(request.status) ? null : `request ${g.requestId} no longer counts: it is ${request.status}`;
+  };
+
   const tools = {
     query_state: tool({
-      description: "Current machines, unfinished jobs, users and quotas, reservations, scheduler parameters and open requests.",
+      description: "The current state, as in the prompt: machines, unfinished jobs, requests in force and open, wake-ups, users and quotas, reservations and scheduler parameters.",
       inputSchema: z.object({}),
       execute: async () => snapshot(store),
     }),
@@ -113,6 +163,67 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         }));
         return { job, tasks };
       },
+    }),
+    release_jobs: tool({
+      description:
+        "Let jobs start: your first decision about new ones, or the end of a hold. Their tasks then start as soon as there is room, so set a job's machines and priority in an earlier step.",
+      inputSchema: z.object({ jobIds: z.array(z.number().int()).min(1), reason }),
+      execute: async ({ jobIds, reason }) => {
+        const results = [...new Set(jobIds)].map((jobId) => ({
+          jobId,
+          // One log entry per job, so that each job's page has its own.
+          ...change("release_jobs", reason, (reason) => {
+            const job = unfinished(jobId);
+            if (typeof job === "string") return job;
+            if (!job.agentHold && store.agentOn) return `you do not hold job ${jobId}`;
+            store.setAgentState(jobId, "released", reason, runId);
+            return { jobId };
+          }),
+        }));
+        return { ok: results.every((r) => r.ok), results };
+      },
+    }),
+    hold_job: tool({
+      description: "Keep a job's waiting tasks from starting until you release it; also a first decision. Running tasks go on. Nothing releases it but you: schedule a wake-up if that depends on time.",
+      inputSchema: z.object({ jobId: z.number().int(), reason }),
+      execute: async ({ jobId, reason }) =>
+        change("hold_job", reason, (reason) => {
+          const job = unfinished(jobId);
+          if (typeof job === "string") return job;
+          store.setAgentState(jobId, "held", reason, runId);
+          return { jobId };
+        }),
+    }),
+    set_job_machines: tool({
+      description: "Say on which machines a job's tasks may start from now on: a list of names, or null for any machine. Running tasks stay where they are. Does not release the job.",
+      inputSchema: z.object({ jobId: z.number().int(), machines: z.array(z.string()).min(1).nullable(), reason }),
+      execute: async ({ jobId, machines, reason }) =>
+        change("set_job_machines", reason, (reason) => {
+          const job = unfinished(jobId);
+          if (typeof job === "string") return job;
+          const names = machines && [...new Set(machines)];
+          const known = store.listMachines();
+          const unknown = names?.filter((n) => !known.some((m) => m.name === n)) ?? [];
+          if (unknown.length > 0) return `no machine ${unknown.join(", ")}`;
+          if (names && !known.some((m) => names.includes(m.name) && matches(m, job))) {
+            return `job ${jobId} could never start: none of these machines has the OS, architecture and labels it asks for`;
+          }
+          store.setJobMachines(jobId, names, reason);
+          return { jobId, machines: names, before: job.machines };
+        }),
+    }),
+    cancel_job: tool({
+      description: "Cancel a job for good and kill its running tasks. Only if its owner's request, an admin policy or the job's own intent calls for it, which you name.",
+      inputSchema: z.object({ jobId: z.number().int(), because: z.union([ground, z.object({ intent: z.literal(true) })]), reason }),
+      execute: async ({ jobId, because, reason }) =>
+        change("cancel_job", reason, () => {
+          const job = unfinished(jobId);
+          if (typeof job === "string") return job;
+          const refused = "intent" in because ? (job.intent.trim() ? null : `job ${jobId} has no intent`) : checkGround(because, job.user);
+          if (refused) return refused;
+          store.cancelJob(jobId);
+          return { jobId, because };
+        }),
     }),
     set_job_priority: tool({
       description: "Set a job's priority (-100 to 100, default 0). Higher runs first.",
@@ -195,12 +306,54 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         change("set_scheduler_params", reason, () => ({ before: store.getParams(), after: store.setParams(changes) })),
     }),
     resolve_request: tool({
-      description: "Close a user's request: 'done' if you did what it asks, 'declined' if not. The reason is shown to the user.",
-      inputSchema: z.object({ requestId: z.number().int(), status: z.enum(["done", "declined"]), reason }),
-      execute: async ({ requestId, status, reason }) =>
-        change("resolve_request", reason, (reason) =>
-          store.resolveRequest(requestId, status, reason, runId) ? { requestId, status } : `no open request ${requestId}`,
-        ),
+      description:
+        "Answer a user's open request: 'done' if you did what it asks and nothing is left of it, 'lasting' if it stays in force (you then see it in every run until it ends), 'declined' if not. The reason is shown to the user.",
+      inputSchema: z.object({
+        requestId: z.number().int(),
+        status: z.enum(["done", "declined", "lasting"]),
+        endsAt: time.optional().describe("When a lasting request ends by itself, if it does. ISO 8601 time with its offset from UTC."),
+        reason,
+      }),
+      execute: async ({ requestId, status, endsAt, reason }) =>
+        change("resolve_request", reason, (reason) => {
+          if (endsAt && status !== "lasting") return "only a lasting request has an end";
+          const end = endsAt ? Date.parse(endsAt) : null;
+          if (end !== null && end <= Date.now()) return `the end must be in the future; it is ${iso(Date.now())}`;
+          if (!store.resolveRequest(requestId, status, reason, runId, end)) return `no open request ${requestId}`;
+          return { requestId, status, ...(end === null ? {} : { endsAt: end, endsAtLocal: localTime(end) }) };
+        }),
+    }),
+    end_request: tool({
+      description: "End a lasting request because a later request of the same user or an admin policy says so, which you name. You are woken once more to undo what was set for it.",
+      inputSchema: z.object({ requestId: z.number().int(), because: ground, reason }),
+      execute: async ({ requestId, because, reason }) =>
+        change("end_request", reason, (reason) => {
+          const request = store.getRequest(requestId);
+          if (request?.status !== "lasting") return `no lasting request ${requestId}`;
+          const refused = "requestId" in because && because.requestId <= requestId ? `request ${because.requestId} is not a later one` : checkGround(because, request.user);
+          if (refused) return refused;
+          store.endRequest(requestId, "ended", reason);
+          // The engine looks for new events after each run.
+          store.addAgentEvent({ type: "request_ended", requestId, user: request.user });
+          return { requestId, because };
+        }),
+    }),
+    schedule_wakeup: tool({
+      description: "Be woken at a time, e.g. when a rule begins or ends to apply. Once: schedule the next one when it fires.",
+      inputSchema: z.object({ at: time.describe("ISO 8601 time with its offset from UTC."), note: z.string().min(1).describe("What to do then; you will see it."), reason }),
+      execute: async ({ at: from, note: text, reason }) =>
+        change("schedule_wakeup", reason, (reason) => {
+          const at = Date.parse(from);
+          if (at <= Date.now()) return `the time must be in the future; it is ${iso(Date.now())}`;
+          const note = redact(text);
+          return { wakeupId: store.addWakeup({ at, note, reason, runId }), at, atLocal: localTime(at), note };
+        }),
+    }),
+    cancel_wakeup: tool({
+      description: "Cancel a pending wake-up.",
+      inputSchema: z.object({ wakeupId: z.number().int(), reason }),
+      execute: async ({ wakeupId, reason }) =>
+        change("cancel_wakeup", reason, () => (store.cancelWakeup(wakeupId) ? { wakeupId } : `no pending wake-up ${wakeupId}`)),
     }),
   };
   for (const t of Object.values(tools) as { execute?: (...args: unknown[]) => unknown }[]) {

@@ -11,7 +11,7 @@ import type { LanguageModel } from "ai";
 import { z } from "zod";
 import { newSecret, type Auth } from "./auth.ts";
 import { GITHUB_LOGIN, type Config } from "./config.ts";
-import { JOB_FILTER_STATES, contentHash, jobDir, runDir, userKey, type Job, type Machine, type NewTask, type Store, type User } from "./db.ts";
+import { JOB_FILTER_STATES, REQUEST_STATES, contentHash, jobDir, runDir, userKey, type Job, type Machine, type NewTask, type Store, type User } from "./db.ts";
 import { targetOf, usageInput, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
@@ -519,13 +519,32 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     });
     return c.json(store.getRequest(requestId), 201);
   });
-  app.get("/api/requests", (c) => c.json(store.listRequests({ user: c.req.query("user"), limit: limit(c, 100) })));
+  app.get("/api/requests", (c) => {
+    const filter = query(c, z.object({ user: z.string().optional(), status: z.enum(REQUEST_STATES).optional() }));
+    return c.json(store.listRequests({ ...filter, limit: limit(c, 100) }));
+  });
   app.get("/api/requests/:id", (c) => {
     const request = store.getRequest(id(c));
     if (!request) throw new HTTPException(404, { message: "no such request" });
     // The agent's reasoning: what it changed in the runs that were given the request, and its summary.
     return c.json({ ...request, ...store.agentAnswer(request.id) });
   });
+  /** Ends a lasting request, or takes an open one back. For its user and admins. */
+  app.post("/api/requests/:id/withdraw", (c) => {
+    const user = c.get("user");
+    const request = store.getRequest(id(c));
+    if (!request) throw new HTTPException(404, { message: "no such request" });
+    if (userKey(request.user) !== userKey(user.login) && !user.isAdmin) throw new HTTPException(403, { message: "not your request" });
+    store.transaction(() => {
+      if (!store.endRequest(request.id, "withdrawn", `withdrawn by ${user.login}`)) {
+        throw new HTTPException(409, { message: `the request is ${request.status}: only an open or a lasting one can be withdrawn` });
+      }
+      policy.emit({ type: "request_ended", requestId: request.id, user: request.user });
+    });
+    return c.json(store.getRequest(request.id));
+  });
+  /** The times at which the agent will be woken, the next one first. */
+  app.get("/api/agent/wakeups", (c) => c.json(store.pendingWakeups()));
   app.get("/api/agent/status", (c) => c.json(policy.status));
   /** Newest first, without what each run was given and its steps. `X-Total-Count` says how many match. */
   app.get("/api/agent/runs", (c) => {
@@ -589,9 +608,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
         // The stored key belongs to the old provider or server and must not be sent to another one.
         throw new HTTPException(400, { message: "a change of the provider or base URL needs the API key to be entered again" });
       }
-      const wasEnabled = policy.enabled;
       settings.update(section, changes, user);
-      policy.settingsChanged(wasEnabled);
+      policy.settingsChanged();
+      dispatcher.schedule(); // its holds apply only while it is on
     } else {
       settings.update(section, changes, user);
       if (section === "monitor") monitor.rearm();

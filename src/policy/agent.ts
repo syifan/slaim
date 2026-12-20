@@ -1,26 +1,34 @@
 import { generateText, isStepCount, type ContentPart, type LanguageModel, type ToolSet } from "ai";
-import type { AgentEvent, AgentToolCall, Store } from "../db.ts";
+import type { AgentEvent, AgentLogEntry, AgentToolCall, Store } from "../db.ts";
 import { modelError } from "./model.ts";
 import type { Redact } from "./redact.ts";
-import { agentTools, snapshot } from "./tools.ts";
+import { agentTools, localTime, snapshot } from "./tools.ts";
 
 const INSTRUCTIONS = `
 You are the policy agent of slaim, a job scheduler for a small team that shares a few machines.
+You decide which jobs may start, when and on which machines. A deterministic scheduler then places
+their tasks; you never decide about single tasks. People say what they want in their own words, in
+admin policies, requests and job intents, and you carry it out with your tools.
 
-A deterministic scheduler places tasks on machines. You never place tasks. You only adjust its
-parameters with your tools: job priorities, machine preferences, exclusive machine reservations,
-per-user core quotas and the memory-learning settings. Change as little as needed.
+You are woken by: a new job, a request, the end of a lasting request, a change of the policies,
+a wake-up you scheduled, a job's first failed task, an expired reservation, a job that waits long.
 
-You are woken by events: a user's request, a new job with an intent, a change of the admins'
-policies, a job's first failed task, an expired reservation, a job that has waited long.
-Decide what, if anything, should change, under these rules:
-
-- The admins' policies are binding. Apply them when they conflict with a user's wish.
-- Team members trust each other; honour reasonable requests and intents.
-- Resolve every open request with resolve_request, as done or declined, with a reason the
-  user can understand. Decline what your tools cannot do, and say so.
-- Give a specific reason for every change. Reasons are shown on the website.
-- Doing nothing is often right, e.g. for a failed task that needs no scheduling change.
+- Every new job waits for your decision. Decide each one in this run: usually release it at once
+  with release_jobs, all in one call; hold or cancel it only if a rule says so. If it needs other
+  machines or another priority, set them in an earlier step.
+- Policies go before lasting requests, and those before intents. Users trust each other: honour
+  reasonable wishes.
+- Answer every open request with resolve_request, in words its user understands. If it must also
+  hold for later jobs or at later times, it is lasting. Decline what your tools cannot do.
+- A rule that depends on time needs a wake-up at each change: apply it as it is now, and schedule
+  the next change; when that wake-up fires, apply it and schedule the one after. The same for a
+  hold that is to end at some time.
+- When a rule ends, undo what was set for it, and cancel its wake-ups. Another rule may still need
+  the same setting.
+- Name the policy, request or intent in each reason, e.g. "request 3" or "policy 2". Reasons are shown on the website.
+- Prefer keeping tasks from starting over killing them. Cancel a job only on the word of its owner
+  or of a policy.
+- Change as little as needed. Doing nothing is often right, e.g. for a failed task.
 
 Finish with one or two sentences that summarise what you did and why.
 `.trim();
@@ -31,33 +39,62 @@ export const INTERRUPTED = "The head stopped during this run.";
 /** The prompt names this many of the changes earlier attempts made, the latest ones. */
 const EARLIER_CHANGES = 200;
 
+const changeLine = (c: AgentLogEntry) => JSON.stringify({ at: new Date(c.at).toISOString(), run: c.runId, action: c.action, detail: c.detail, reason: c.reason });
+
 /** What the next attempt must know when earlier ones at these events failed after they had changed something. */
 function earlierAttempts(store: Store, events: AgentEvent[]): string[] {
   const changes = store.changesOfFailedRuns(events.map((e) => e.id));
   if (changes.length === 0) return [];
   const left = changes.length - EARLIER_CHANGES;
   return [
-    "## Changes already made for these events",
+    "## Changes made earlier for these events",
     "Earlier attempts at these events failed before they finished, after making the changes below.",
-    "They are in force. Do not make them again; do what is still missing.",
+    "This is history: some may have been undone or changed since. Check the current state before you",
+    "repeat one or rely on it, and do what is still missing.",
     ...(left > 0 ? [`(${left} older ones are not listed)`] : []),
-    ...changes.slice(-EARLIER_CHANGES).map((c) => JSON.stringify({ at: new Date(c.at).toISOString(), run: c.runId, action: c.action, detail: c.detail, reason: c.reason })),
+    ...changes.slice(-EARLIER_CHANGES).map(changeLine),
+    "",
+  ];
+}
+
+/** Of a request that has ended, the prompt names this many changes, the latest ones. */
+const ENDED_CHANGES = 50;
+
+/** What the agent needs to undo what it set for requests that are no longer in force. */
+function endedRequests(store: Store, events: AgentEvent[]): string[] {
+  const ended = events.flatMap(({ event }) => (event.type === "request_ended" ? (store.getRequest(event.requestId) ?? []) : []));
+  if (ended.length === 0) return [];
+  return [
+    "## Requests that are no longer in force",
+    "Undo what is still set because of them. Below each are the latest changes made in the runs about it",
+    "or with a reason that names it. That is history, some of it for other reasons: check the current state.",
+    ...ended.flatMap((r) => [
+      JSON.stringify({ id: r.id, user: r.user, text: r.text, yourAnswer: r.resolution, status: r.status, why: r.endReason }),
+      ...store.changesForRequest(r.id).slice(-ENDED_CHANGES).map((c) => `  ${changeLine(c)}`),
+    ]),
     "",
   ];
 }
 
 function prompt(store: Store, events: AgentEvent[]): string {
   const policies = store.listPolicies();
+  const jobs = events.flatMap(({ event }) => ("jobId" in event ? event.jobId : []));
+  const now = Date.now();
   return [
+    "## Time",
+    `It is ${new Date(now).toISOString()} (UTC). On this server, in the time zone ${Intl.DateTimeFormat().resolvedOptions().timeZone}, that is ${localTime(now)}.`,
+    "Times that people give are in that time zone unless they say otherwise. Mind daylight saving time on later dates.",
+    "",
     "## Events",
     ...events.map((e) => `${new Date(e.at).toISOString()} ${JSON.stringify(e.event)}`),
     "",
+    ...endedRequests(store, events),
     ...earlierAttempts(store, events),
     "## Admin policies",
-    ...(policies.length ? policies.map((p) => `- ${p.text} (by ${p.author})`) : ["(none)"]),
+    ...(policies.length ? policies.map((p) => `- policy ${p.id}: ${p.text} (by ${p.author})`) : ["(none)"]),
     "",
     "## Cluster state",
-    JSON.stringify(snapshot(store), null, 1),
+    JSON.stringify(snapshot(store, jobs), null, 1),
   ].join("\n");
 }
 
@@ -136,6 +173,9 @@ export async function runAgent(store: Store, events: AgentEvent[], options: Agen
     if (unrecorded !== undefined) throw unrecorded;
     if (result.finishReason === "tool-calls") throw new Error(`The agent was not done after ${maxSteps} steps, the most a run may take.`);
     if (result.finishReason !== "stop") throw new Error(`The model did not finish its answer (reason given: ${result.finishReason}).`);
+    const submitted = new Set(events.flatMap(({ event }) => (event.type === "job_submitted" ? event.jobId : [])));
+    const undecided = store.undecidedJobs().map((j) => j.id).filter((id) => submitted.has(id));
+    if (undecided.length > 0) throw new Error(`No decision was made about job ${undecided.join(", ")}: every new job must be released, held or cancelled.`);
     store.finishAgentRun(runId, { summary: redact(result.text) });
     return true;
   } catch (e) {
