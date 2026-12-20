@@ -187,7 +187,7 @@ const PROVIDERS = {
     on: "The agent is on.",
     off: "The agent is off: it has no API key. Requests stay open until it has one.",
     removed: "API key removed: the policy agent starts no more runs",
-    removing: "The policy agent starts no more runs: requests, intents and policies get no answer until a key is set again. A run in progress finishes.",
+    removing: "The policy agent starts no more runs: requests, intents and policies get no answer until a key is set again. A run in progress is stopped. The agent's holds and machine limits stop applying at once, and jobs that wait because of them, or for the agent, may start. Putting the key back does not undo that.",
   },
   agentBackup: {
     label: "Backup model",
@@ -293,7 +293,7 @@ function Agent() {
     settings.data && <ProviderForm key={JSON.stringify(settings.data[section])} section={section} settings={settings.data[section]} />;
   return (
     <>
-      <Section title={PROVIDERS.agent.label} hint="The model behind the policy agent. A change applies from the agent's next run, also setting or removing the API key, which turns the agent on or off; a run in progress finishes with the settings it started with.">
+      <Section title={PROVIDERS.agent.label} hint="The model behind the policy agent. A change applies from the agent's next run, also setting or removing the API key, which turns the agent on or off. A run in progress finishes with the settings it started with, but turning the agent off stops it.">
         <QueryError error={settings.error} updatedAt={settings.dataUpdatedAt} />
         {form("agent")}
       </Section>

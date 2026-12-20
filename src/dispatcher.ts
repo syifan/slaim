@@ -155,10 +155,16 @@ export class Dispatcher {
       const now = this.store.getTask(task.id);
       return now?.state === "running" && now.attempt === task.attempt;
     };
+    /** The policy agent may have held the job or taken the machine off its list meanwhile. */
+    const allowed = () => {
+      const { agentHold, machines } = this.store.getJob(task.jobId)!;
+      return !agentHold && (!machines || machines.includes(machine.name));
+    };
     try {
       // A start can wait for a connection to its worker. If the task was
-      // cancelled or requeued by the time its turn comes, or the head is
-      // shutting down (the task could not fetch its inputs), nothing is sent.
+      // cancelled or requeued by the time its turn comes, the policy agent no
+      // longer lets it start there, or the head is shutting down (the task
+      // could not fetch its inputs), nothing is sent.
       const sent = await this.executor.startTask(
         targetOf(machine),
         {
@@ -175,12 +181,11 @@ export class Dispatcher {
             SLAIM_ARCH: machine.arch ?? "",
           },
         },
-        () => !this.paused && current(),
+        () => !this.paused && current() && allowed(),
       );
       if (!sent) {
-        // Nothing ran. If the task is still on this attempt, it was the
-        // shutdown that stopped it: it waits for the next run of the head.
-        this.store.loseTask(task, { kill: false });
+        // Nothing ran. If the task is still on this attempt, it waits again.
+        this.store.loseTask(task, { kill: false, state: "pending" });
         return;
       }
     } catch (e) {

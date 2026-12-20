@@ -150,7 +150,9 @@ in plain text, so keep the data directory readable by the head's account
 only. slaim does not read `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` from the
 environment. A change of these settings, also setting
 or removing the key, applies from the agent's next run; a run in progress
-finishes with the settings it started with.
+finishes with the settings it started with. Removing the key, however, stops
+it at once: it changes nothing any more, and what it was given waits until the
+agent is on again.
 
 While the agent is on, **every new job waits for it**: the job's tasks start
 only after the agent has released the job, however long that takes. Every
@@ -278,6 +280,9 @@ Each task runs as `sh` in its own directory on a worker,
 `~/<workDir>/users/<user>/jobs/<job>/<task>-<attempt>/` (`<workDir>` is the
 machine's work directory, `slaim` by default), with `stdout` and `stderr`
 captured there.
+A cancelled task gets SIGTERM with the next poll of its machine, which takes
+new tasks only after that. A process that ignores it is killed 5 s later, and
+may overlap with its replacement until then.
 A small wrapper records the exit code and samples the memory of the task's
 process group (VmHWM from `/proc` on Linux, RSS from `ps` on macOS). Memory
 limits are not enforced; the scheduler learns from the measured peaks, of the

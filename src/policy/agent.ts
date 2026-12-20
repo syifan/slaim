@@ -1,5 +1,6 @@
 import { generateText, isStepCount, type ContentPart, type LanguageModel, type ToolSet } from "ai";
 import type { AgentEvent, AgentLogEntry, AgentToolCall, Store } from "../db.ts";
+import type { PolicyEvent } from "./events.ts";
 import { modelError } from "./model.ts";
 import type { Redact } from "./redact.ts";
 import { agentTools, localTime, snapshot } from "./tools.ts";
@@ -23,8 +24,8 @@ a wake-up you scheduled, a job's first failed task, an expired reservation, a jo
 - A rule that depends on time needs a wake-up at each change: apply it as it is now, and schedule
   the next change; when that wake-up fires, apply it and schedule the one after. The same for a
   hold that is to end at some time.
-- If unfinishedJobs is larger than the list of activeJobs, page through the rest with list_jobs
-  before you apply or undo a rule that may concern them.
+- If unfinishedJobsNotListed is not 0, page through all unfinished jobs with list_jobs before
+  you apply or undo a rule that may concern them.
 - When a rule ends, undo what was set for it, and cancel its wake-ups. Another rule may still need
   the same setting.
 - Name the policy, request or intent in each reason, e.g. "request 3" or "policy 2". Reasons are shown on the website.
@@ -38,12 +39,16 @@ Finish with one or two sentences that summarise what you did and why.
 /** The error of a run that ended because the head did; the provider has not failed. */
 export const INTERRUPTED = "The head stopped during this run.";
 
+/** The error of a run that ended because an admin turned the agent off. */
+export const TURNED_OFF = "The agent was turned off during this run.";
+
 /** The prompt names this many of the changes earlier attempts made, the latest ones. */
 const EARLIER_CHANGES = 200;
 
 const changeLine = (c: AgentLogEntry) => JSON.stringify({ at: new Date(c.at).toISOString(), run: c.runId, action: c.action, detail: c.detail, reason: c.reason });
+const LEFT_OUT = "(left out after a failed attempt)";
 /** The same without what the model wrote, which may repeat the text that a provider refuses. */
-const bareChangeLine = (c: AgentLogEntry) => changeLine({ ...c, detail: { ...(c.detail as object), note: undefined }, reason: "(left out)" });
+const bareChangeLine = (c: AgentLogEntry) => changeLine({ ...c, detail: { ...(c.detail as object), note: undefined }, reason: LEFT_OUT });
 
 /** What the next attempt must know when earlier ones at these events failed after they had changed something. */
 function earlierAttempts(store: Store, events: AgentEvent[]): string[] {
@@ -83,12 +88,19 @@ function endedRequests(store: Store, events: AgentEvent[]): string[] {
     ...ended.flatMap((r) => [
       JSON.stringify({
         id: r.id, user: r.user, status: r.status,
-        ...(r.tried ? { text: "(left out after a failed attempt)" } : { text: r.text, yourAnswer: r.resolution, why: r.endReason }),
+        ...(r.tried ? { text: LEFT_OUT } : { text: r.text, yourAnswer: r.resolution, why: r.endReason }),
       }),
       ...store.changesForRequest(r.id).slice(-ENDED_CHANGES).map((c) => `  ${(r.tried ? bareChangeLine : changeLine)(c)}`),
     ]),
     "",
   ];
+}
+
+/** The event as the agent is given it. The text of a request that a failed attempt has answered is left out, as it can no longer be withdrawn. */
+function eventGiven(store: Store, { id, event }: AgentEvent): PolicyEvent {
+  if (event.type !== "request_submitted" || !store.wasTried(id)) return event;
+  const status = store.getRequest(event.requestId)?.status;
+  return status === "done" || status === "declined" ? { ...event, text: LEFT_OUT } : event;
 }
 
 function prompt(store: Store, events: AgentEvent[]): string {
@@ -101,7 +113,7 @@ function prompt(store: Store, events: AgentEvent[]): string {
     "Times that people give are in that time zone unless they say otherwise. Mind daylight saving time on later dates.",
     "",
     "## Events",
-    ...events.map((e) => `${new Date(e.at).toISOString()} ${JSON.stringify(e.event)}`),
+    ...events.map((e) => `${new Date(e.at).toISOString()} ${JSON.stringify(eventGiven(store, e))}`),
     "",
     ...endedRequests(store, events),
     ...earlierAttempts(store, events),
@@ -136,7 +148,7 @@ export interface AgentOptions {
   maxSteps: number;
   /** Takes the API keys out of everything that is stored. */
   redact: Redact;
-  /** Stops the run. */
+  /** Stops the run; the reason is the run's error. */
   signal: AbortSignal;
 }
 
@@ -195,7 +207,7 @@ export async function runAgent(store: Store, events: AgentEvent[], options: Agen
     return true;
   } catch (e) {
     // The run's error is shown to every user.
-    store.finishAgentRun(runId, { error: signal.aborted ? INTERRUPTED : modelError(e, redact) || "unknown error" });
+    store.finishAgentRun(runId, { error: signal.aborted ? String(signal.reason) : modelError(e, redact) || "unknown error" });
     return false;
   }
 }

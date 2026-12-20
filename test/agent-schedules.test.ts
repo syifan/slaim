@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MockLanguageModelV4 } from "ai/test";
 import { dir, job, testCluster, type TestCluster } from "./helpers.ts";
+import { TURNED_OFF } from "../src/policy/agent.ts";
 import { call, release, say, scripted, type Answer } from "./model.ts";
 
 /** The policy agent decides which jobs start, when and where. */
@@ -339,6 +340,63 @@ describe("decisions about a job", () => {
     expect(places(c, 2)).toEqual(["m1"]);
   });
 
+  it.each([
+    ["hold it", ["hold_job", { jobId: 1, reason: "request 1" }], ["pending"]],
+    ["take it off the machine", machinesFor(["m2"], "request 1"), ["m2"]],
+  ] as [string, [string, unknown], string[]][])("%s also while its start still waits on the head", async (_, decision, then) => {
+    const c = testCluster({ model: scripted(release(1), say("Released."), call(decision), say("Done.")) });
+    await c.addMachine("m1", {}, { preference: 1 });
+    await c.addMachine("m2");
+    const start = c.executor.startTask.bind(c.executor);
+    let free!: () => void;
+    const session = new Promise<void>((r) => (free = r));
+    c.executor.startTask = async (...args) => (await session, start(...args));
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.slaim.policy.idle();
+    expect(places(c)).toEqual(["m1"]); // placed, not sent
+    await c.api("alice", "POST", "/api/requests", { text: "not there" });
+    await c.slaim.policy.idle();
+    free();
+    await c.slaim.dispatcher.settled();
+    expect(c.slaim.store.getTask(1)).toMatchObject({ state: "pending", machine: null });
+    expect([c.executor.task(dir("1-0")), c.slaim.store.machinesWithKills()]).toEqual([undefined, []]);
+    expect((await c.api("bob", "GET", "/api/machines")).body.map((m: any) => m.status)).toEqual(["ready", "ready"]);
+    await c.tick();
+    expect(places(c)).toEqual(then);
+  });
+
+  it.each([false, true])("are not made by a run during which the agent was turned off (and on again: %s)", async (restored) => {
+    let answer!: () => void;
+    const thinking = new Promise<void>((r) => (answer = r));
+    const answers = [call(["cancel_job", { jobId: 1, because: { intent: true }, reason: "x" }]), say("Nothing to do.")];
+    const model = scripted();
+    model.doGenerate = async () => {
+      const next = answers.shift()!;
+      if (answers.length === 1) await thinking;
+      return next;
+    };
+    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
+    const key = (apiKey: string | null) => c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey });
+    await c.addMachine("m1");
+    await submit(c, job(1, { intent: "cancel this if m1 is needed" }));
+    await key("sk-test-0123456789");
+    await c.api("admin", "POST", "/api/admin/policies", { text: "p" });
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    await key(null);
+    if (restored) await key("sk-test-0123456789");
+    answer();
+    await settle(c);
+    expect(c.slaim.store.getAgentRun(1)).toMatchObject({ error: TURNED_OFF, steps: [], changes: [] });
+    expect((await c.api("bob", "GET", "/api/agent/status")).body).toEqual({ enabled: restored, failing: null });
+    if (!restored) {
+      expect(await runs(c)).toHaveLength(1);
+      await key("sk-test-0123456789");
+      await settle(c);
+    }
+    expect((await runs(c))[0]).toMatchObject({ summary: "Nothing to do.", events: [{ type: "policy_changed" }] });
+    expect(places(c)).toEqual(["m1"]);
+  });
+
   it("block a machine no longer than the start of a cancelled task is under way", async () => {
     const c = testCluster(); // also without an agent
     await c.addMachine("m1", { cores: 1 });
@@ -378,7 +436,7 @@ describe("decisions about a job", () => {
     c.slaim.policy.emit({ type: "wakeup_due", wakeupId: 1, at: Date.now(), note: "hold all" });
     await settle(c);
     const listed = JSON.parse(c.slaim.store.getAgentRun(1)!.prompt.split("## Cluster state\n")[1]!);
-    expect([listed.unfinishedJobs, listed.activeJobs.length, listed.activeJobs.some((j: any) => j.id === 1)]).toEqual([205, 200, false]);
+    expect([listed.unfinishedJobsNotListed, listed.activeJobs.length, listed.activeJobs.some((j: any) => j.id === 1)]).toEqual([5, 200, false]);
     const [first] = outputs(c, 1);
     const [second, bobs] = outputs(c, 1, 1);
     expect([first.total, first.jobs.map((j: any) => j.id)]).toEqual([205, ids(1, 200)]);
@@ -386,6 +444,21 @@ describe("decisions about a job", () => {
     expect(bobs).toMatchObject({ total: 1, jobs: [{ id: 3, user: "bob" }] });
     expect(Object.keys(first.jobs[0])).toEqual(Object.keys(listed.activeJobs[0]));
     expect(await getJob(c, 1)).toMatchObject({ agentHold: { state: "held", reason: "policy 1" } });
+  });
+
+  it("know how many unfinished jobs are not listed, also when finished ones are", async () => {
+    let on = false;
+    const model = scripted(say("Looked."));
+    const c = testCluster({ agentModel: () => (on ? model : null) });
+    await c.addMachine("m1");
+    await submit(c, job(1));
+    for (let i = 0; i < 201; i++) await c.api("alice", "POST", "/api/jobs", job(1, { hold: true }));
+    on = true;
+    c.slaim.policy.settingsChanged();
+    c.executor.finish(dir("1-0"), 1);
+    await tick(c);
+    const state = JSON.parse(c.slaim.store.getAgentRun(1)!.prompt.split("## Cluster state\n")[1]!);
+    expect([state.unfinishedJobs, state.activeJobs.length, state.unfinishedJobsNotListed]).toEqual([201, 201, 1]);
   });
 
   it("do not apply while the agent is off, and apply again when it is on", async () => {
@@ -586,6 +659,25 @@ describe("a text the provider refuses", () => {
     expect(await getRequest(c, 1)).toMatchObject({ status: "ended" });
     await started(c, 1);
     expect((await runs(c))[0]).toMatchObject({ summary: "Released.", events: [{ type: "job_submitted", jobId: 1 }, { type: "request_ended", requestId: 1 }] });
+  });
+
+  it.each(["done", "declined"])("leaves the prompt when a failed attempt has answered the request: %s", async (status) => {
+    const answers = [call(["resolve_request", { requestId: 1, status, reason: "x" }]), new Error("down"), release(1), say("Released.")];
+    const model = scripted();
+    model.doGenerate = async (options) => {
+      if (answers.length <= 2 && JSON.stringify(options.prompt).includes("forbidden")) throw new Error("content policy");
+      const next = answers.shift()!;
+      if (next instanceof Error) throw next;
+      return next;
+    };
+    const c = testCluster({ model, agentRetry: NEVER });
+    await c.addMachine("m1");
+    await request(c, "forbidden");
+    await c.api("bob", "POST", "/api/jobs", job(1));
+    c.slaim.policy.settingsChanged(); // ends the pause
+    await started(c, 1);
+    expect(c.slaim.store.getAgentRun(2)!.prompt).toMatch(/"requestId":1,"user":"alice","text":"\(left out/);
+    expect((await runs(c))[0].events).toMatchObject([{ requestId: 1, text: "forbidden" }, { jobId: 1 }]); // on record
   });
 
   it("leaves the prompt also where the agent repeated it", async () => {

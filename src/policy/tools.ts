@@ -48,6 +48,7 @@ export function snapshot(store: Store, also: number[] = []) {
     const job = jobs.get(id) ?? store.getJobSummary(id);
     if (job) jobs.set(id, job);
   }
+  const unfinishedJobs = store.countJobs({ state: "unfinished" });
   return {
     now: iso(Date.now()),
     nowLocal: localTime(Date.now()),
@@ -78,8 +79,9 @@ export function snapshot(store: Store, also: number[] = []) {
         measuredLoad: m.load1,
       };
     }),
-    unfinishedJobs: store.countJobs({ state: "unfinished" }),
-    /** The newest of them, if there are many. */
+    unfinishedJobs,
+    unfinishedJobsNotListed: unfinishedJobs - [...jobs.values()].filter((j) => UNFINISHED_STATES.includes(j.state)).length,
+    /** The newest of them, if there are many, and those that the events are about, finished or not. */
     activeJobs: [...jobs.values()].map(jobState),
     users: store.listUsers().map((u) => ({ login: u.login, quotaCores: u.quotaCores })),
     reservations: store.activeReservations().map((r) => ({
@@ -189,7 +191,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           ...change("release_jobs", reason, (reason) => {
             const job = unfinished(jobId);
             if (typeof job === "string") return job;
-            if (!job.agentHold && store.agentOn) return `you do not hold job ${jobId}`;
+            if (!job.agentHold) return `you do not hold job ${jobId}`;
             store.setAgentState(jobId, "released", reason, runId);
             return { jobId };
           }),

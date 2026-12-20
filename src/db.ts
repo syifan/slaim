@@ -1345,18 +1345,19 @@ export class Store {
   /**
    * The process or worker of a running task attempt is gone: the task is
    * lost and waits for a new attempt. With `kill`, whatever is left of this
-   * attempt is killed once its worker is reachable again. Returns false,
+   * attempt is killed once its worker is reachable again. An attempt that was
+   * never sent to a worker is not lost: give the state `pending`. Returns false,
    * changing nothing, if the task is no longer running this attempt, e.g.
    * because it was cancelled or already requeued.
    */
-  loseTask(attempt: { id: number; attempt: number }, opts: { kill: boolean }): boolean {
+  loseTask(attempt: { id: number; attempt: number }, opts: { kill: boolean; state?: "lost" | "pending" }): boolean {
     return this.transaction(() => {
       const t = this.getTask(attempt.id);
       if (!t || t.state !== "running" || t.attempt !== attempt.attempt) return false;
       if (opts.kill) this.addKill(t.machine!, runDir(this.getJob(t.jobId)!, t));
       this.run(
-        "UPDATE tasks SET state = 'lost', machine = NULL, attempt = attempt + 1, placedAt = NULL, startedAt = NULL WHERE id = ?",
-        t.id,
+        "UPDATE tasks SET state = ?, machine = NULL, attempt = attempt + 1, placedAt = NULL, startedAt = NULL WHERE id = ?",
+        opts.state ?? "lost", t.id,
       );
       return true;
     });
@@ -1865,12 +1866,12 @@ export class Store {
     this.run("UPDATE agent_runs SET finishedAt = ?, error = ? WHERE finishedAt IS NULL", Date.now(), error);
   }
 
-  /** The failed attempts since the last run that succeeded, if any; those with the error `except` do not count. */
-  agentFailures(except: string): { since: number; attempts: number; error: string } | null {
-    const failed = `FROM agent_runs WHERE ${Store.SINCE_SUCCESS} AND error IS NOT NULL AND error <> ?1`;
+  /** The failed attempts since the last run that succeeded, if any; those with one of the errors `except` do not count. */
+  agentFailures(...except: string[]): { since: number; attempts: number; error: string } | null {
+    const failed = `FROM agent_runs WHERE ${Store.SINCE_SUCCESS} AND error IS NOT NULL AND error NOT IN (SELECT value FROM json_each(?1))`;
     const r = this.get<{ since: number | null; attempts: number; error: string }>(
       `SELECT min(finishedAt) AS since, count(*) AS attempts, (SELECT error ${failed} ORDER BY id DESC LIMIT 1) AS error ${failed}`,
-      except,
+      JSON.stringify(except),
     )!;
     return r.since === null ? null : { since: r.since, attempts: r.attempts, error: r.error };
   }

@@ -70,7 +70,7 @@ function Withdraw({ request: r, me }: { request: AgentRequest; me: User }) {
       onClick={() =>
         confirmDestructive({
           title: `Withdraw request #${r.id}`,
-          message: "It no longer counts, and the policy agent undoes what it had set because of it. To have it back, ask again.",
+          message: "It no longer counts, at once. What the policy agent had set because of it stays until the agent reviews it in its next run, which may take a while, or until the agent is on again. To have the request back, ask again.",
           confirmLabel: "Withdraw",
           onConfirm: () => withdraw.mutate(),
         })

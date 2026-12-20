@@ -191,7 +191,9 @@ Two layers.
   kills them, and must name a request of the job's owner, an admin policy or
   the job's intent as its ground. The code checks that the ground exists and
   that a request is the owner's and still counts; whether its text calls for
-  cancelling is the agent's judgment. Further tools: machine
+  cancelling is the agent's judgment. After any cancel, the machine takes new
+  tasks once the termination signal has been delivered; a process that ignores
+  it may overlap with its replacement until it is killed 5 s later. Further tools: machine
   reservations (exclusive use for a time window), user quotas, slow-start
   settings. It has no shell or file-system access.
 - **Lasting requests**: the agent may answer a request by keeping it in
@@ -237,7 +239,7 @@ Two layers.
   last four characters are shown, if it has at least 12) and is never read from the environment.
   Without a key the agent is off. A change of these settings, also setting
   or removing the key, applies from the agent's next run; a run in progress
-  finishes with the settings it started with. Tests use a fake model.
+  finishes with the settings it started with, but removing the key stops it. Tests use a fake model.
   The backup provider has the same settings under the same rules.
 - The agent cannot change the admin console's settings other than the
   scheduler parameters.

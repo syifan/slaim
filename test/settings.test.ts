@@ -196,14 +196,14 @@ describe("the policy agent's API key", () => {
     await new Promise((r) => setTimeout(r, 10));
     expect(model.doGenerateCalls).toHaveLength(1); // the run is under way
 
-    // The key is removed and set again while the run is at work: request 1, still open, is handed over once more.
-    await key(null);
-    await c.api("alice", "POST", "/api/requests", { text: "second, while the agent is off" });
-    await key(KEY);
+    // Only turning the agent off would stop it.
+    await key("sk-another-0123456789");
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { maxSteps: 7 });
+    await c.api("alice", "POST", "/api/requests", { text: "second" });
     release();
     await c.slaim.policy.idle();
 
-    // The run in progress finished; one more run answered only what was still open.
+    // The run in progress finished; one more run answered the other request.
     expect((await c.api("alice", "GET", "/api/requests/1")).body.status).toBe("done");
     expect((await c.api("alice", "GET", "/api/requests/2")).body.status).toBe("done");
     const runs = c.slaim.store.listAgentRuns({ limit: 10 }).reverse();
@@ -213,17 +213,17 @@ describe("the policy agent's API key", () => {
   });
 
   it("hands a queued request to the next run once, however often the agent was turned off and on meanwhile", async () => {
-    const resolve = (requestId: number) => ({
+    const resolve = (...requestIds: number[]) => ({
       ...answer,
-      content: [{ type: "tool-call" as const, toolCallId: "c", toolName: "resolve_request", input: JSON.stringify({ requestId, status: "done", reason: "ok" }) }],
+      content: requestIds.map((requestId) => ({ type: "tool-call" as const, toolCallId: `c${requestId}`, toolName: "resolve_request", input: JSON.stringify({ requestId, status: "done", reason: "ok" }) })),
       finishReason: { unified: "tool-calls" as const, raw: undefined },
     });
     let release!: () => void;
     const thinking = new Promise<void>((r) => (release = r));
-    const steps = [resolve(1), answer, resolve(2), answer];
+    const steps = [resolve(1), resolve(1, 2), answer];
     const model = new MockLanguageModelV4({
       doGenerate: async () => {
-        if (steps.length === 4) await thinking;
+        if (steps.length === 3) await thinking;
         return steps.shift()!;
       },
     });
@@ -239,8 +239,9 @@ describe("the policy agent's API key", () => {
     await c.slaim.policy.idle();
 
     const runs = c.slaim.store.listAgentRuns({ limit: 10 }).reverse();
-    expect(runs.map((r) => (r.events as { requestId: number }[]).map((e) => e.requestId))).toEqual([[1], [2]]);
-    expect(JSON.stringify(model.doGenerateCalls[2]!.prompt).match(/"type\\":\\"request_submitted\\"/g)).toHaveLength(1);
+    expect(runs.map((r) => (r.events as { requestId: number }[]).map((e) => e.requestId))).toEqual([[1], [1, 2]]); // the first was stopped
+    expect(JSON.stringify(model.doGenerateCalls[1]!.prompt).match(/"type\\":\\"request_submitted\\"/g)).toHaveLength(2);
+    expect(runs[1]!.error).toBeNull();
   });
 
   it("tests the connection with one call to the model and reports the outcome", async () => {

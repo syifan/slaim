@@ -1,5 +1,5 @@
 import type { AgentEvent, Store } from "../db.ts";
-import { INTERRUPTED } from "./agent.ts";
+import { INTERRUPTED, TURNED_OFF } from "./agent.ts";
 import { outlastsOff, redactEvent, wakesAgent, type PolicyEvent } from "./events.ts";
 import type { Redact } from "./redact.ts";
 
@@ -57,8 +57,8 @@ export class PolicyEngine {
   /**
    * @param agent the agent as configured at this moment: a runner per provider, the main one
    *   first, or none if it is off. It is asked for every event and at the start of every run, so
-   *   a change of its settings (also turning it on or off) applies from the next run. A run in
-   *   progress finishes as it started.
+   *   a change of its settings applies from the next run, and a run in progress finishes as it
+   *   started; but turning the agent off stops it.
    * @param onChange called after each run, since the agent may have changed scheduler parameters.
    * @param options.redact takes the agent's API keys out of the events that are recorded.
    */
@@ -77,7 +77,7 @@ export class PolicyEngine {
 
   get status(): AgentStatus {
     // Once nothing waits any more, e.g. as a request was withdrawn, nothing fails either.
-    const failing = this.enabled && this.running ? this.store.agentFailures(INTERRUPTED) : null;
+    const failing = this.enabled && this.running ? this.store.agentFailures(INTERRUPTED, TURNED_OFF) : null;
     return { enabled: this.enabled, failing: failing && { ...failing, nextAttemptAt: this.pause?.until ?? null } };
   }
 
@@ -107,6 +107,8 @@ export class PolicyEngine {
     this.generation++;
     this.failed = 0;
     this.pause?.end();
+    // Its events wait until the agent is on again, also if that is at once.
+    if (!this.store.agentOn) this.attempt?.abort(TURNED_OFF);
     if (!wasEnabled) this.handOver();
     this.wake();
   }
@@ -114,7 +116,7 @@ export class PolicyEngine {
   /** Stops a run in progress, whose events then wait for the next start, and starts no more. */
   async stop(): Promise<void> {
     this.stopped = true;
-    this.attempt?.abort();
+    this.attempt?.abort(INTERRUPTED);
     this.pause?.end();
     await this.running;
   }

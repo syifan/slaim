@@ -228,6 +228,7 @@ have only standard tools: sh, curl, tar and the like.
 - Lists return at most \`limit\` items from \`offset\` on; the
   \`X-Total-Count\` response header says how many match in all.
 - \`POST /api/jobs/<id>/cancel\`: stops the job and kills its running tasks.
+  They are told to terminate (SIGTERM); what ignores that is killed 5 s later.
 - \`POST /api/tasks/<taskId>/cancel\`: cancels one task of your job and
   returns it. A waiting task will not run; a running one is killed. The rest
   of the job goes on, and an open job still takes batches. Repeating it does
@@ -275,8 +276,9 @@ you take it back:
 
     curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" ${url}/api/requests/<id>/withdraw
 
-That also works for an open request. The agent then undoes what it had set
-because of it. \`GET /api/requests?user=<login>&status=lasting\` lists what is
+That also works for an open request, and takes effect at once. What the agent
+had set because of the request it reviews in its next run: that may take a
+while, or until the agent is on again. \`GET /api/requests?user=<login>&status=lasting\` lists what is
 in force. While the agent's model cannot be reached
 (\`GET /api/agent/status\` says whether it is \`failing\`), requests wait and are
 answered later; do not send them again. If \`GET /api/info\` says

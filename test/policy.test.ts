@@ -335,7 +335,7 @@ describe("agent", () => {
     expect(again.slaim.store.getTask(2)!).toMatchObject({ state: "running", machine: "m1" });
     expect(again.slaim.store.getTask(2)!.startedAt).not.toBeNull();
     // The queued start was never sent (its task could not have fetched inputs): the task waits again.
-    expect(again.slaim.store.getTask(3)!).toMatchObject({ state: "lost", machine: null, attempt: 1 });
+    expect(again.slaim.store.getTask(3)!).toMatchObject({ state: "pending", machine: null, attempt: 1 });
     expect(c.executor.task(dir("3-0", 3, "bob"))).toBeUndefined();
     expect(again.slaim.store.pendingKills("m1")).toEqual([]);
     expect(again.slaim.store.getTask(1)!.state).toBe("pending");
