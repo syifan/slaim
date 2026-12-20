@@ -11,7 +11,7 @@ import type { LanguageModel } from "ai";
 import { z } from "zod";
 import { newSecret, type Auth } from "./auth.ts";
 import { GITHUB_LOGIN, type Config } from "./config.ts";
-import { JOB_FILTER_STATES, jobDir, runDir, userKey, type Job, type Machine, type Store, type User } from "./db.ts";
+import { JOB_FILTER_STATES, jobDir, runDir, userKey, type Job, type Machine, type NewTask, type Store, type User } from "./db.ts";
 import { targetOf, usageInput, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
@@ -19,7 +19,7 @@ import { joinScript } from "./join.ts";
 import type { Monitor } from "./monitor.ts";
 import { emitOpenRequests, type PolicyEngine } from "./policy/engine.ts";
 import { testModel } from "./policy/model.ts";
-import { fingerprint, observedPeaks, scheduledMemoryMb } from "./scheduler.ts";
+import { fingerprint, learntMemory } from "./scheduler.ts";
 import { agentView, auditChanges, isSection, sshUserSchema, workDirSchema, type AgentSettings, type Settings } from "./settings.ts";
 import { clusterSummary, machineViews } from "./views.ts";
 
@@ -42,16 +42,25 @@ export interface ApiContext {
 
 type Env = { Variables: { user: User } };
 
+const resourcesSchema = z.strictObject({
+  cores: z.number().positive().optional(),
+  memoryMb: z.number().positive().optional(),
+  gpus: z.number().int().min(0).optional(),
+  diskMb: z.number().min(0).optional(),
+});
+
+const taskSchema = z.strictObject({
+  command: z.string().min(1),
+  env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string()).default({}),
+  resources: resourcesSchema.default({}),
+});
+
 const jobSchema = z.strictObject({
   name: z.string().max(200).default(""),
   intent: z.string().max(4000).default(""),
   priority: z.number().int().min(-100).max(100).default(0),
-  resources: z.strictObject({
-    cores: z.number().positive(),
-    memoryMb: z.number().positive(),
-    gpus: z.number().int().min(0).default(0),
-    diskMb: z.number().min(0).default(0),
-  }),
+  /** For the tasks that do not say otherwise. */
+  resources: resourcesSchema.default({}),
   constraints: z
     .strictObject({
       os: z.enum(["linux", "macos"]).optional(),
@@ -60,15 +69,23 @@ const jobSchema = z.strictObject({
     })
     .prefault({}),
   hold: z.boolean().default(false),
-  tasks: z
-    .array(
-      z.strictObject({
-        command: z.string().min(1),
-        env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string()).default({}),
-      }),
-    )
-    .min(1),
+  tasks: z.array(taskSchema).min(1),
 });
+
+/**
+ * Submitted tasks as they are stored: each resource is the task's own, or
+ * else the default. One task without cores or memory refuses them all.
+ */
+function newTasks(tasks: z.infer<typeof taskSchema>[], defaults: z.infer<typeof resourcesSchema>): NewTask[] {
+  return tasks.map(({ command, env, resources }, i) => {
+    const { cores, memoryMb, gpus = 0, diskMb = 0 } = { ...defaults, ...resources };
+    if (cores === undefined || memoryMb === undefined) {
+      const missing = [cores === undefined && "cores", memoryMb === undefined && "memoryMb"].filter(Boolean).join(" and ");
+      throw new HTTPException(400, { message: `tasks[${i}] has no ${missing}: give it in the task's resources, or in the job's for all tasks` });
+    }
+    return { command, env, cores, memoryMb, gpus, diskMb, fingerprint: fingerprint(command) };
+  });
+}
 
 const machineSchema = z.strictObject({
   name: z.string().regex(/^[\w.-]+$/),
@@ -261,13 +278,12 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       name: j.name,
       intent: j.intent,
       priority: j.priority,
-      ...j.resources,
       os: j.constraints.os ?? null,
       arch: j.constraints.arch ?? null,
       labels: j.constraints.labels,
       token: newSecret("job"),
       held: j.hold,
-      tasks: j.tasks.map((t) => ({ ...t, fingerprint: fingerprint(t.command) })),
+      tasks: newTasks(j.tasks, j.resources),
     });
     policy.emit({ type: "job_submitted", jobId, user, intent: j.intent });
     dispatcher.schedule();
@@ -406,24 +422,24 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.get("/api/params", (c) => c.json(store.getParams()));
 
   /**
-   * Declared against observed memory per command group; `mismatch` marks
-   * the large differences. `scheduledMb` is what the scheduler books for a
-   * task of the group right now, by the scheduler's own rule; it is null for
-   * a group with no waiting or running task, which the scheduler no longer
-   * considers.
+   * Declared against observed memory, for each job, program and declared
+   * memory; `mismatch` marks the large differences. `scheduledMb` is what the
+   * scheduler books right now, by its own rule, for such a task whose
+   * arguments have not been measured (one whose have is booked by its own
+   * peak); it is null for a group with no waiting or running task.
    */
   app.get("/api/memory", (c) => {
-    // The scheduler's peaks for the listed groups, also those that only wait:
-    // their learned peak counts though nothing of theirs runs now.
+    // What the scheduler knows of the listed groups, also those that only wait:
+    // their learnt memory counts though nothing of theirs runs now.
     const groups = store.memoryGroups(limit(c, 200));
     const input = usageInput(store, Date.now(), store.memoryHistory({ groups: groups.filter((g) => g.liveTasks > 0) }));
-    const observed = observedPeaks(input);
+    const memory = learntMemory(input);
     return c.json(
       groups.map((g) => {
         const ratio = g.observedPeakMb / g.declaredMb;
         return {
           ...g,
-          scheduledMb: g.liveTasks > 0 ? scheduledMemoryMb(g.declaredMb, observed(g), input.params.memoryMargin) : null,
+          scheduledMb: g.liveTasks > 0 ? memory.estimateMb(g, g.declaredMb) : null,
           // A peak of 0 means the tasks were too short to be sampled, not that they used nothing.
           mismatch: ratio > 1.2 ? "over" : ratio < 0.25 && g.observedPeakMb > 0 ? "under" : null,
         };

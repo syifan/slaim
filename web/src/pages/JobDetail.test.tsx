@@ -7,12 +7,13 @@ import { useSearch } from "wouter";
 import { JobDetail } from "./JobDetail.tsx";
 
 const me: User = { login: "me", isAdmin: false, quotaCores: null, createdAt: 0 };
+const one = { cores: 1, memoryMb: 512, gpus: 0, diskMb: 0 };
 const job = (counts: Job["taskCounts"], name = "sweep"): Job => ({
-  id: 1, user: "me", name, state: "running", intent: "", priority: 0, cores: 1, memoryMb: 512, gpus: 0, diskMb: 0, os: null, arch: null, labels: [],
+  id: 1, user: "me", name, state: "running", intent: "", priority: 0, taskResources: { min: one, max: one }, coresInUse: counts.running ?? 0, os: null, arch: null, labels: [],
   held: false, cancelled: false, lastPlacedAt: null, longWaitNotifiedAt: null, createdAt: 1, taskCounts: counts,
 });
 const task = (id: number, change: Partial<Task>): Task => ({
-  id, jobId: 1, idx: id, command: `./sim ${id}`, env: {}, fingerprint: "./sim", state: "pending", machine: null, attempt: 0,
+  id, jobId: 1, idx: id, command: `./sim ${id}`, env: {}, fingerprint: "./sim", commandKey: `key${id}`, ...one, state: "pending", machine: null, attempt: 0,
   exitCode: null, peakMemoryMb: null, placedAt: null, startedAt: null, finishedAt: null, stderrTail: null, errorLine: null, failureKey: null, ...change,
 });
 const progress = (change: Partial<JobProgress> = {}): JobProgress => ({
@@ -222,4 +223,16 @@ test("a task search for a literal percent escape reaches the server as typed", a
   renderApp(<JobDetail id="1" me={me} />, "/jobs/1?q=foo%2520bar");
   await waitFor(() => expect(asked()).toContain("/api/jobs/1/tasks?q=foo%2520bar&limit=25"));
   expect(screen.getByDisplayValue("foo%20bar")).toBeTruthy();
+});
+
+test("says what a task declares, as a range where the tasks differ", async () => {
+  let range: Job["taskResources"] = { min: one, max: one };
+  serve(() => ({ ...job({ pending: 2 }), taskResources: range }), () => ({ body: [] }));
+  const { unmount } = renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
+  expect(await screen.findByText(/1 core, 512 MB per task/)).toBeTruthy();
+  unmount();
+
+  range = { min: one, max: { cores: 8, memoryMb: 8192, gpus: 1, diskMb: 0 } };
+  renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
+  expect(await screen.findByText(/1 to 8 cores, 512 MB to 8\.0 GB, 0 to 1 GPU per task/)).toBeTruthy();
 });

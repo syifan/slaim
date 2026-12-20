@@ -9,7 +9,7 @@ export interface SchedulerParams {
   slowStartTasks: number;
   /** A running task's peak-so-far counts as known once it has run this long since its confirmed start. */
   slowStartProbeSeconds: number;
-  /** Scheduled memory is max(declared, observed peak × this margin). */
+  /** Observed peaks are booked with this factor on top (see `learntMemory`). */
   memoryMargin: number;
   /** A worker is full once measured load would exceed cores × this factor (plus the tolerance). */
   maxLoadFactor: number;
@@ -66,7 +66,10 @@ interface TaskBase {
   jobId: number;
   /** Compared exactly: the caller gives one user the same string everywhere. */
   user: string;
+  /** Names the program (see `fingerprint`); tasks that differ only in argument values share it. */
   fingerprint: string;
+  /** Names the exact command: its text and its environment. */
+  commandKey: string;
   declared: Resources;
 }
 
@@ -90,12 +93,31 @@ export interface Reservation {
   endsAt: number;
 }
 
-/** Peak memory of finished tasks, by command group. */
+/** What a set of tasks of one program was seen to use. */
+export interface ProgramMemory {
+  /** The highest peak of any of them. */
+  peakMb: number;
+  /** The highest peak relative to what that same task declared: 2 is twice its declaration. */
+  overrun: number;
+}
+
+/**
+ * Something learnt from finished tasks. `sameJob` is keyed by `${jobId}|${key}`
+ * and goes before `anyJob`, which is keyed by the key alone and comes from
+ * the most recent tasks of all jobs.
+ */
+export interface Learnt<T> {
+  sameJob: Map<string, T>;
+  anyJob: Map<string, T>;
+}
+
+/**
+ * Memory use of finished tasks: per program (fingerprint), and per exact
+ * command (command key) its peak in runs that succeeded and were measured.
+ */
 export interface MemoryHistory {
-  /** Key `${jobId}|${fingerprint}`: finished tasks of the same job. */
-  sameJob: Map<string, number>;
-  /** Key fingerprint: recent finished tasks of any job. */
-  anyJob: Map<string, number>;
+  programs: Learnt<ProgramMemory>;
+  commands: Learnt<number>;
 }
 
 export interface SchedulerInput {
@@ -115,7 +137,8 @@ export interface Placement {
   machine: string;
 }
 
-export const groupKey = (t: { jobId: number; fingerprint: string }) => `${t.jobId}|${t.fingerprint}`;
+const lookUp = <T>(learnt: Learnt<T>, jobId: number, key: string): T | undefined =>
+  learnt.sameJob.get(`${jobId}|${key}`) ?? learnt.anyJob.get(key);
 
 /**
  * Reduces a command line to its executables and argument structure, so runs
@@ -146,30 +169,54 @@ function fingerprintSimple(command: string): string {
 }
 
 /**
- * The observed peak memory of a task's command: history of finished tasks
- * (same job first, else same fingerprint in other jobs), raised by running
- * tasks of the same fingerprint, in any job, that have run long enough to be
- * informative.
+ * What the scheduler has learnt about memory use, from finished tasks and
+ * from running ones that have run long enough to be informative. Those count
+ * whichever job they belong to.
  */
-export function observedPeaks(input: SchedulerInput): (t: { jobId: number; fingerprint: string }) => number | null {
-  const probing = new Map<string, number>();
-  for (const t of input.running) {
+export function learntMemory({ now, running, history, params }: Pick<SchedulerInput, "now" | "running" | "history" | "params">) {
+  const livePrograms = new Map<string, ProgramMemory>();
+  const liveCommands = new Map<string, number>();
+  for (const t of running) {
     // Only a task that has verifiably run for a while says something.
     if (t.peakMemoryMb === null || t.startedAt === null) continue;
-    if (input.now - t.startedAt < input.params.slowStartProbeSeconds * 1000) continue;
-    probing.set(t.fingerprint, Math.max(probing.get(t.fingerprint) ?? 0, t.peakMemoryMb));
+    if (now - t.startedAt < params.slowStartProbeSeconds * 1000) continue;
+    const seen = livePrograms.get(t.fingerprint);
+    livePrograms.set(t.fingerprint, {
+      peakMb: Math.max(seen?.peakMb ?? 0, t.peakMemoryMb),
+      overrun: Math.max(seen?.overrun ?? 0, t.peakMemoryMb / t.declared.memoryMb),
+    });
+    liveCommands.set(t.commandKey, Math.max(liveCommands.get(t.commandKey) ?? 0, t.peakMemoryMb));
   }
-  return (t) => {
-    const finished = input.history.sameJob.get(groupKey(t)) ?? input.history.anyJob.get(t.fingerprint);
-    const live = probing.get(t.fingerprint);
-    if (finished === undefined && live === undefined) return null;
-    return Math.max(finished ?? 0, live ?? 0);
-  };
-}
 
-/** Memory the scheduler books for a task: max(declared, observed peak × margin). */
-export function scheduledMemoryMb(declaredMb: number, observedPeakMb: number | null, margin: number): number {
-  return Math.max(declaredMb, (observedPeakMb ?? 0) * margin);
+  /** Whether anything is known of this program's memory use, with any arguments. */
+  const knowsProgram = (t: { jobId: number; fingerprint: string }) =>
+    livePrograms.has(t.fingerprint) || lookUp(history.programs, t.jobId, t.fingerprint) !== undefined;
+
+  /**
+   * Memory to book for arguments that have not been measured, judged by the
+   * program's other tasks: no more than the highest of their peaks, and no
+   * more than this task would use if it exceeded its declaration as badly as
+   * the worst of them. The first keeps a small task's overhead from being
+   * scaled up to a large one, the second a large task's peak from being
+   * booked for a small one.
+   */
+  const estimateMb = (t: { jobId: number; fingerprint: string }, declaredMb: number) => {
+    const finished = lookUp(history.programs, t.jobId, t.fingerprint);
+    const live = livePrograms.get(t.fingerprint);
+    const peakMb = Math.max(finished?.peakMb ?? 0, live?.peakMb ?? 0);
+    const overrun = Math.max(finished?.overrun ?? 0, live?.overrun ?? 0, 1);
+    return Math.max(declaredMb, Math.min(peakMb, declaredMb * overrun) * params.memoryMargin);
+  };
+
+  /** Memory to book for a task: by its own command's peak if that has succeeded before, else the estimate. */
+  const bookedMb = (t: TaskBase) => {
+    const completed = lookUp(history.commands, t.jobId, t.commandKey);
+    // What a running task has used so far is only a lower bound: it can raise the booking, not replace the estimate.
+    const atLeast = Math.max(completed ?? 0, liveCommands.get(t.commandKey) ?? 0) * params.memoryMargin;
+    return Math.max(atLeast, completed === undefined ? estimateMb(t, t.declared.memoryMb) : t.declared.memoryMb);
+  };
+
+  return { knowsProgram, estimateMb, bookedMb };
 }
 
 function matches(m: MachineState, c: Constraints): boolean {
@@ -190,18 +237,9 @@ function subtract(free: Resources, used: Resources): void {
   free.diskMb -= used.diskMb;
 }
 
-/** What the ledger books for a task: its declaration, with the memory raised to what was learnt. */
-function bookedUsage(input: SchedulerInput, observed = observedPeaks(input)) {
-  return (t: TaskBase, ownPeakMb: number | null): Resources => ({
-    ...t.declared,
-    memoryMb: Math.max(scheduledMemoryMb(t.declared.memoryMb, observed(t), input.params.memoryMargin), ownPeakMb ?? 0),
-  });
-}
-
 /** The scheduled usage of every running task, by task id. */
-export function runningUsage(input: SchedulerInput): Map<number, Resources> {
-  const usage = bookedUsage(input);
-  return new Map(input.running.map((t) => [t.id, usage(t, t.peakMemoryMb)]));
+export function runningUsage(input: SchedulerInput, memory = learntMemory(input)): Map<number, Resources> {
+  return new Map(input.running.map((t) => [t.id, { ...t.declared, memoryMb: Math.max(memory.bookedMb(t), t.peakMemoryMb ?? 0) }]));
 }
 
 /**
@@ -216,8 +254,7 @@ export function runningUsage(input: SchedulerInput): Map<number, Resources> {
  */
 export function schedule(input: SchedulerInput): Placement[] {
   const { params, now } = input;
-  const observed = observedPeaks(input);
-  const usage = bookedUsage(input, observed);
+  const memory = learntMemory(input);
 
   // Ledger, plus the headroom the worker actually has according to the last
   // measurement. A task whose process is not known to have existed when the
@@ -247,7 +284,8 @@ export function schedule(input: SchedulerInput): Placement[] {
     }
   };
   const byName = new Map(input.machines.map((m) => [m.name, m]));
-  for (const t of input.running) book(t, byName.get(t.machine), usage(t, t.peakMemoryMb), t.startedAt);
+  const usage = runningUsage(input, memory);
+  for (const t of input.running) book(t, byName.get(t.machine), usage.get(t.id)!, t.startedAt);
 
   const holders = new Map<string, Set<string>>();
   for (const r of input.reservations) {
@@ -260,10 +298,10 @@ export function schedule(input: SchedulerInput): Placement[] {
   const queue = [...input.pending].sort((a, b) => b.priority - a.priority || a.jobId - b.jobId || a.id - b.id);
   const placements: Placement[] = [];
   for (const t of queue) {
-    if (observed(t) === null && (fingerprintRunning.get(t.fingerprint) ?? 0) >= params.slowStartTasks) continue;
+    if (!memory.knowsProgram(t) && (fingerprintRunning.get(t.fingerprint) ?? 0) >= params.slowStartTasks) continue;
     const quota = input.quotaCores.get(t.user);
     if (quota !== undefined && (userCores.get(t.user) ?? 0) + t.declared.cores > quota) continue;
-    const need = usage(t, null);
+    const need = { ...t.declared, memoryMb: memory.bookedMb(t) };
     const machine = machines.find((m) => {
       if (!m.schedulable || !matches(m, t.constraints)) return false;
       const reservedFor = holders.get(m.name);

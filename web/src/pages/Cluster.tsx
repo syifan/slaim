@@ -8,7 +8,7 @@ import { QueryError } from "../components/bits.tsx";
 import { StackedArea, type Series } from "../components/charts.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { Kpi, SegmentBar, colorOfUser, USER_COLOR_COUNT, UserColors, UserName, userSlotsLike, type UserSlots } from "../components/marks.tsx";
-import { ago, clock, cores, count, duration, memory, plural, resources } from "../format.ts";
+import { ago, clock, cores, count, duration, memory, plural, resourceRange } from "../format.ts";
 
 /** The summary and the machines change with every poll of the workers, every 10 s by default. */
 const REFRESH = 10_000;
@@ -132,14 +132,15 @@ function AttentionItem({ item, machines }: { item: Attention; machines: Machine[
     detail = `${item.user}: ${item.intent || item.name}. Last one ${ago(item.lastAt)}.`;
   } else if (item.kind === "waiting") {
     title = <><Link href={`/jobs/${item.jobId}`}>Job #{item.jobId}</Link> has waited {duration(Date.now() - item.since)}</>;
-    // What a task needs against the most any single machine has free.
+    // What even the smallest task needs against the most any single machine has free.
+    const least = item.taskResources.min;
     const free = machines.filter((m) => m.status === "ready" && !m.draining);
     const most = (of: (m: Machine) => number) => Math.max(0, ...free.map(of));
     const short =
-      item.gpus > 0 && most((m) => m.capacity.gpus - m.usedGpus) < item.gpus ? `the most free on any machine is ${plural(most((m) => m.capacity.gpus - m.usedGpus), "GPU")}`
-      : most((m) => m.capacity.cores - m.usedCores) < item.cores ? `the most free on any machine is ${cores(most((m) => m.capacity.cores - m.usedCores))} ${most((m) => m.capacity.cores - m.usedCores) === 1 ? "core" : "cores"}`
+      least.gpus > 0 && most((m) => m.capacity.gpus - m.usedGpus) < least.gpus ? `the most free on any machine is ${plural(most((m) => m.capacity.gpus - m.usedGpus), "GPU")}`
+      : most((m) => m.capacity.cores - m.usedCores) < least.cores ? `the most free on any machine is ${cores(most((m) => m.capacity.cores - m.usedCores))} ${most((m) => m.capacity.cores - m.usedCores) === 1 ? "core" : "cores"}`
       : null;
-    detail = `${item.user}: ${plural(item.waiting, "task")} waiting, each needs ${resources(item)}${short ? `; ${short}` : ""}.`;
+    detail = `${item.user}: ${plural(item.waiting, "task")} waiting, each needs ${resourceRange(item.taskResources)}${short ? `; ${short}` : ""}.`;
   } else {
     title = agentAction(item);
     detail = `${ago(item.at)}. ${item.reason}`;

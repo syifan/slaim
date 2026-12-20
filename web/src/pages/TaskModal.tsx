@@ -6,7 +6,7 @@ import type { FileEntry, Task } from "../api/types.ts";
 import { CopyBlock, QueryError, StateChip } from "../components/bits.tsx";
 import { useIsNarrow } from "../components/DataTable.tsx";
 import { DownloadButton, FileList } from "../components/FileList.tsx";
-import { size, when } from "../format.ts";
+import { resources, size, when } from "../format.ts";
 
 const PREVIEW_BYTES = 64 * 1024;
 /** How much of stderr the head keeps at most (see the poll script). */
@@ -64,6 +64,7 @@ function Details({ task }: { task: Task }) {
         <Fact label="Machine" value={task.machine ?? "not placed"} />
         <Fact label="Attempt" value={task.attempt} />
         <Fact label="Exit code" value={task.exitCode ?? "none"} />
+        <Fact label="Declared" value={resources(task)} />
         <Fact label="Peak memory" value={task.peakMemoryMb == null ? "not measured" : size(task.peakMemoryMb)} />
         <Fact label="Started" value={when(task.startedAt) || "not yet"} />
         <Fact label="Finished" value={when(task.finishedAt) || "not yet"} />

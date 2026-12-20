@@ -38,9 +38,9 @@ t = performance.now();
 const mixedJobId = slaim.store.transaction(() => {
   const commands = Array.from({ length: 2 * MIXED }, (_, i) => `./configs/c${i % MIXED}/run.sh --fast`);
   const jobId = slaim.store.createJob({
-    user: "syifan", name: "mixed-commands", intent: "One script per configuration", priority: 0, cores: 1, memoryMb: 1024, gpus: 0, diskMb: 0,
+    user: "syifan", name: "mixed-commands", intent: "One script per configuration", priority: 0,
     os: "linux", arch: null, labels: [], token: "slaim_job_perf_mixed", held: false,
-    tasks: commands.map((command) => ({ command, env: {}, fingerprint: fingerprint(command) })),
+    tasks: commands.map((command) => ({ command, env: {}, fingerprint: fingerprint(command), cores: 1, memoryMb: 1024, gpus: 0, diskMb: 0 })),
   });
   for (const task of slaim.store.listTasks({ jobId, limit: MIXED })) {
     slaim.store.placeTask(task.id, "epyc-001");
@@ -124,7 +124,7 @@ const [, viewsMs] = time(() => machineViews(slaim.store));
 console.log(
   `\nScheduler, not a page's call: reading its input (${input.pending.length.toLocaleString()} waiting, ${input.running.length.toLocaleString()} running tasks) ${readMs.toFixed(0)} ms, ` +
     `one pass ${scheduleMs.toFixed(0)} ms (${placements.length} placements); of the reading, memory history ${historyMs.toFixed(0)} ms ` +
-    `(${history.sameJob.size.toLocaleString()} command groups with a peak in their job). Machine views ${viewsMs.toFixed(0)} ms.`,
+    `(${history.programs.sameJob.size.toLocaleString()} programs and ${history.commands.sameJob.size.toLocaleString()} exact commands with a peak in their job). Machine views ${viewsMs.toFixed(0)} ms.`,
 );
 
 slaim.store.close();

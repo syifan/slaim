@@ -43,7 +43,8 @@ Then create a long-lived token: \`POST /api/tokens\` with \`{"name": "my agent"}
 ## 2. Submit a job
 
 A job lists every task explicitly. There is no templating: to run 1000
-simulations, send 1000 tasks. Resources are per task and are your estimate.
+simulations, send 1000 tasks. Resources are what one task needs and are your
+estimate.
 A task's command is a shell command line; this job needs no input files:
 
     curl -X POST ${url}/api/jobs \\
@@ -59,7 +60,11 @@ A task's command is a shell command line; this job needs no input files:
         ]
       }'
 
-- \`resources.cores\` and \`resources.memoryMb\` are required; \`gpus\` and
+- \`resources\` of the job apply to each of its tasks. A task that needs
+  something else says so itself, e.g.
+  \`{"command": "./sim --size 10000", "resources": {"memoryMb": 8000}}\`;
+  what it leaves out it takes from the job. Every task must end up with
+  \`cores\` and \`memoryMb\`, or the whole job is refused; \`gpus\` and
   \`diskMb\` default to 0. GPUs are only counted: a task sees all GPUs of
   its machine.
 - \`constraints\` is optional, e.g.
@@ -78,11 +83,16 @@ A task's command is a shell command line; this job needs no input files:
 
 The response is the job, with its \`id\`.
 
-Memory is not enforced but measured. slaim learns the peak memory of your
-commands and schedules later tasks with max(declared, observed peak × margin).
-For a command it has not seen before it runs only a few tasks until it knows
-their memory use, then opens up. A declaration that is far too low or too
-high is shown on the dashboard.
+Memory is not enforced but measured, and later tasks are scheduled by what
+slaim has seen, though never below their declaration. A command that has
+succeeded before with the same arguments and environment is booked by its own
+peak, plus a margin. Any other is judged by the same program's
+other tasks: if they used more than they declared, it is taken to do so too,
+by the same factor, up to the highest peak seen. So declare more for larger
+configurations rather than one figure for all. Of a program slaim has not
+seen before it runs only a few tasks until it knows their memory use, then
+opens up. A declaration that is far too low or too high is shown on the
+dashboard.
 
 ## 3. Input files
 
@@ -134,7 +144,8 @@ have only standard tools: sh, curl, tar and the like.
 ## 4. Watch a job
 
 - \`GET /api/jobs/<id>\`: \`state\` (held, pending, running, succeeded,
-  failed, cancelled) and \`taskCounts\` by task state.
+  failed, cancelled), \`taskCounts\` by task state, \`taskResources\` (the
+  \`min\` and \`max\` any task declares) and \`coresInUse\`.
 - \`GET /api/jobs/<id>/summary\`: counts by task state, finished tasks per
   10 minutes, an estimate of the time left, and failures grouped by exit code
   and the last line of stderr: the 20 largest groups, each with a \`key\`,
@@ -194,7 +205,10 @@ changed, each with a reason). If \`GET /api/info\` says
 - \`GET /api/tasks?state=running\`: tasks across all jobs, newest first
 - \`GET /api/cluster/summary\`: capacity and use, per-user use, and what
   needs attention; \`GET /api/cluster/history?hours=24\`: use every 5 minutes
-- \`GET /api/reservations\`, \`GET /api/agent/runs\`, \`GET /api/memory\`
+- \`GET /api/memory\`: declared and observed memory by job, program and
+  declared memory. \`scheduledMb\` is what is booked now for such a task with
+  arguments that have not succeeded before
+- \`GET /api/reservations\`, \`GET /api/agent/runs\`
 - \`GET /api/tokens\`, \`DELETE /api/tokens/<id>\`
 `;
 }
