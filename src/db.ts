@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import type { PolicyEvent } from "./policy/events.ts";
 import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, type Resources, type SchedulerParams } from "./scheduler.ts";
 
 /**
@@ -8,7 +9,7 @@ import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, ty
  * database of another version is refused. It is kept in the file as SQLite's
  * `user_version`, which is 0 in those from before versions were counted.
  */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /**
  * SQLite schema and data access. Column names are camelCase so rows map
@@ -147,14 +148,43 @@ CREATE TABLE IF NOT EXISTS audit_log (     -- changes admins made to settings
   oldValue TEXT NOT NULL,
   newValue TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS agent_runs (
+CREATE TABLE IF NOT EXISTS agent_runs (     -- one row per attempt; kept for good, as a record of what the agent saw and did
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   startedAt INTEGER NOT NULL,
   finishedAt INTEGER,
-  events TEXT NOT NULL,
+  attempt INTEGER NOT NULL,                 -- 1, or one more than the failed attempts since the last run that succeeded
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  instructions TEXT NOT NULL,               -- with the prompt, exactly what the model was given
+  prompt TEXT NOT NULL,
   summary TEXT,
-  error TEXT
+  error TEXT                                -- null once finished: the run succeeded
 );
+CREATE TABLE IF NOT EXISTS agent_steps (    -- the model's answers in a run, each written as soon as its tools have run
+  runId INTEGER NOT NULL REFERENCES agent_runs(id),
+  step INTEGER NOT NULL,                    -- from 1
+  at INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  toolCalls TEXT NOT NULL,                  -- JSON: [{tool, input, output} or {tool, input, error}]
+  inputTokens INTEGER,
+  outputTokens INTEGER,
+  PRIMARY KEY (runId, step)
+);
+CREATE TABLE IF NOT EXISTS agent_events (   -- what wakes the agent
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  event TEXT NOT NULL,                      -- JSON, see policy/events.ts
+  runId INTEGER REFERENCES agent_runs(id)   -- the run that handled it; null while it waits for one to succeed
+);
+CREATE INDEX IF NOT EXISTS agent_events_pending ON agent_events(id) WHERE runId IS NULL;
+CREATE INDEX IF NOT EXISTS agent_events_job ON agent_events(json_extract(event, '$.jobId'));
+CREATE INDEX IF NOT EXISTS agent_events_request ON agent_events(json_extract(event, '$.requestId'));
+CREATE TABLE IF NOT EXISTS agent_run_events ( -- the events each run was given, whether or not it succeeded
+  runId INTEGER NOT NULL REFERENCES agent_runs(id),
+  eventId INTEGER NOT NULL REFERENCES agent_events(id),
+  PRIMARY KEY (runId, eventId)
+);
+CREATE INDEX IF NOT EXISTS agent_run_events_event ON agent_run_events(eventId);
 CREATE TABLE IF NOT EXISTS agent_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   runId INTEGER NOT NULL REFERENCES agent_runs(id),
@@ -164,6 +194,8 @@ CREATE TABLE IF NOT EXISTS agent_log (
   reason TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS agent_log_at ON agent_log(at);
+CREATE INDEX IF NOT EXISTS agent_log_run ON agent_log(runId);
+CREATE INDEX IF NOT EXISTS agent_log_job ON agent_log(json_extract(detail, '$.jobId'));
 CREATE TABLE IF NOT EXISTS usage_samples (  -- the cluster's use every few minutes, for the history chart
   at INTEGER PRIMARY KEY,
   running INTEGER NOT NULL,
@@ -341,13 +373,62 @@ export interface ReservationRow {
   createdAt: number;
 }
 
+/** One attempt of the policy agent at the events that waited for it, as listed. */
 export interface AgentRun {
   id: number;
   startedAt: number;
   finishedAt: number | null;
-  events: unknown[];
+  /** 1, or one more than the attempts that have failed since the last run that succeeded. */
+  attempt: number;
+  provider: string;
+  model: string;
+  events: PolicyEvent[];
   summary: string | null;
   error: string | null;
+  /** Of all its steps; null if the provider told none. */
+  inputTokens: number | null;
+  outputTokens: number | null;
+  changes: AgentLogEntry[];
+}
+
+export interface AgentToolCall {
+  tool: string;
+  input: unknown;
+  output?: unknown;
+  /** In place of an output: the tool could not be called like this, or it failed. */
+  error?: string;
+}
+
+/** One answer of the model within a run, with the results of the tools it called. */
+export interface AgentStep {
+  step: number;
+  /** When it ended. */
+  at: number;
+  text: string;
+  toolCalls: AgentToolCall[];
+  inputTokens: number | null;
+  outputTokens: number | null;
+}
+
+/** Everything that is on record about a run. */
+export interface AgentRunDetail extends AgentRun {
+  instructions: string;
+  prompt: string;
+  steps: AgentStep[];
+}
+
+/** An event that waits for the agent. */
+export interface AgentEvent {
+  id: number;
+  at: number;
+  event: PolicyEvent;
+}
+
+/** Runs that concern a job, a user or a request: woken by an event about it, or with a change to it. */
+export interface AgentRunFilter {
+  job?: number;
+  user?: string;
+  request?: number;
 }
 
 export interface AgentLogEntry {
@@ -1373,10 +1454,7 @@ export class Store {
 
   /** What the policy agent changed since `since`, newest first. */
   agentActions(since: number, limit: number): AgentLogEntry[] {
-    return this.all<Row>("SELECT * FROM agent_log WHERE at >= ? ORDER BY id DESC LIMIT ?", since, limit).map((r) => ({
-      ...(r as unknown as AgentLogEntry),
-      detail: JSON.parse(r.detail as string),
-    }));
+    return this.all<Row>("SELECT * FROM agent_log WHERE at >= ? ORDER BY id DESC LIMIT ?", since, limit).map(this.toAgentLogEntry);
   }
 
   // ---- memory history
@@ -1562,29 +1640,161 @@ export class Store {
 
   // ---- policy agent runs and log
 
-  startAgentRun(events: unknown[]): number {
-    return this.run("INSERT INTO agent_runs (startedAt, events) VALUES (?, ?)", Date.now(), JSON.stringify(events)).id;
+  // ---- the policy agent: the events that wake it, its runs, and what it changed
+
+  /** Records an event for the agent. A request that still waits for it is not recorded again. */
+  addAgentEvent(event: PolicyEvent): void {
+    if (
+      event.type === "request_submitted" &&
+      this.get("SELECT 1 FROM agent_events WHERE runId IS NULL AND json_extract(event, '$.requestId') = ?", event.requestId)
+    ) return;
+    this.run("INSERT INTO agent_events (at, event) VALUES (?, ?)", Date.now(), JSON.stringify(event));
   }
 
-  finishAgentRun(id: number, result: { summary?: string; error?: string }): void {
+  /**
+   * The events the next run is given, oldest first. Call it between runs
+   * only: of events that say the same it keeps the first, as the next run
+   * sees the state after all of them. A request that a successful run has
+   * answered meanwhile needs no other run.
+   */
+  takeAgentEvents(limit: number): AgentEvent[] {
+    return this.transaction(() => {
+      this.run("DELETE FROM agent_events WHERE runId IS NULL AND id NOT IN (SELECT min(id) FROM agent_events WHERE runId IS NULL GROUP BY event)");
+      const answeredBy = `(SELECT r.runId FROM requests r JOIN agent_runs a ON a.id = r.runId
+        WHERE r.id = json_extract(event, '$.requestId') AND r.status <> 'open' AND a.finishedAt IS NOT NULL AND a.error IS NULL)`;
+      this.run(`UPDATE agent_events SET runId = ${answeredBy} WHERE runId IS NULL`);
+      return this.all<Row>("SELECT id, at, event FROM agent_events WHERE runId IS NULL ORDER BY id LIMIT ?", limit).map((r) => ({
+        id: r.id as number,
+        at: r.at as number,
+        event: JSON.parse(r.event as string),
+      }));
+    });
+  }
+
+  /** The runs since the last one that succeeded: failed attempts, and one that may be under way. */
+  private static readonly SINCE_SUCCESS = "id > coalesce((SELECT max(id) FROM agent_runs WHERE finishedAt IS NOT NULL AND error IS NULL), 0)";
+
+  startAgentRun(run: Pick<AgentRunDetail, "provider" | "model" | "instructions" | "prompt"> & { eventIds: number[] }): number {
+    return this.transaction(() => {
+      const { id } = this.run(
+        `INSERT INTO agent_runs (startedAt, attempt, provider, model, instructions, prompt)
+         VALUES (?, (SELECT count(*) + 1 FROM agent_runs WHERE ${Store.SINCE_SUCCESS}), ?, ?, ?, ?)`,
+        Date.now(), run.provider, run.model, run.instructions, run.prompt,
+      );
+      for (const eventId of run.eventIds) this.run("INSERT INTO agent_run_events (runId, eventId) VALUES (?, ?)", id, eventId);
+      return id;
+    });
+  }
+
+  addAgentStep(runId: number, step: Omit<AgentStep, "at">): void {
     this.run(
-      "UPDATE agent_runs SET finishedAt = ?, summary = ?, error = ? WHERE id = ?",
-      Date.now(), result.summary ?? null, result.error ?? null, id,
+      "INSERT INTO agent_steps (runId, step, at, text, toolCalls, inputTokens, outputTokens) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      runId, step.step, Date.now(), step.text, JSON.stringify(step.toolCalls), step.inputTokens, step.outputTokens,
     );
   }
 
-  getAgentRun(id: number): AgentRun | undefined {
-    const r = this.get<Row>("SELECT * FROM agent_runs WHERE id = ?", id);
-    return r && { ...(r as unknown as AgentRun), events: JSON.parse(r.events as string) };
+  /** Ends a run. Only if it succeeded (no error) are its events handled; else they wait for the next attempt. */
+  finishAgentRun(id: number, result: { summary: string } | { error: string }): void {
+    this.transaction(() => {
+      const { summary, error } = { summary: null, error: null, ...result };
+      this.run("UPDATE agent_runs SET finishedAt = ?, summary = ?, error = ? WHERE id = ?", Date.now(), summary, error, id);
+      if (error === null) this.run("UPDATE agent_events SET runId = ?1 WHERE id IN (SELECT eventId FROM agent_run_events WHERE runId = ?1)", id);
+    });
   }
 
-  listAgentRuns(limit: number): (AgentRun & { changes: AgentLogEntry[] })[] {
-    return this.all<Row>("SELECT * FROM agent_runs ORDER BY id DESC LIMIT ?", limit).map((r) => ({
-      ...(r as unknown as AgentRun),
-      events: JSON.parse(r.events as string),
-      changes: this.agentLog(r.id as number),
-    }));
+  /** Marks the runs a crash left unfinished as failed. */
+  failUnfinishedAgentRuns(error: string): void {
+    this.run("UPDATE agent_runs SET finishedAt = ?, error = ? WHERE finishedAt IS NULL", Date.now(), error);
   }
+
+  /** The failed attempts since the last run that succeeded, if any; those with the error `except` do not count. */
+  agentFailures(except: string): { since: number; attempts: number; error: string } | null {
+    const failed = `FROM agent_runs WHERE ${Store.SINCE_SUCCESS} AND error IS NOT NULL AND error <> ?1`;
+    const r = this.get<{ since: number | null; attempts: number; error: string }>(
+      `SELECT min(finishedAt) AS since, count(*) AS attempts, (SELECT error ${failed} ORDER BY id DESC LIMIT 1) AS error ${failed}`,
+      except,
+    )!;
+    return r.since === null ? null : { since: r.since, attempts: r.attempts, error: r.error };
+  }
+
+  /** What failed runs that were given any of these events had changed, oldest first. */
+  changesOfFailedRuns(eventIds: number[]): AgentLogEntry[] {
+    return this.all<Row>(
+      `SELECT * FROM agent_log WHERE runId IN (
+         SELECT re.runId FROM agent_run_events re JOIN agent_runs r ON r.id = re.runId
+         WHERE r.error IS NOT NULL AND re.eventId IN (SELECT value FROM json_each(?))
+       ) ORDER BY id`,
+      JSON.stringify(eventIds),
+    ).map(this.toAgentLogEntry);
+  }
+
+  /** The summary of the run that handled a request, and what all attempts at it changed. */
+  agentAnswer(requestId: number): { agentSummary: string | null; agentChanges: AgentLogEntry[] } {
+    const events = "SELECT id FROM agent_events WHERE json_extract(event, '$.requestId') = ?";
+    const run = this.get<{ summary: string | null }>(
+      `SELECT summary FROM agent_runs WHERE id = (SELECT max(runId) FROM agent_events WHERE id IN (${events}))`, requestId,
+    );
+    const changes = this.all<Row>(
+      `SELECT * FROM agent_log WHERE runId IN (SELECT runId FROM agent_run_events WHERE eventId IN (${events})) ORDER BY id`, requestId,
+    );
+    return { agentSummary: run?.summary ?? null, agentChanges: changes.map(this.toAgentLogEntry) };
+  }
+
+  /** The columns of a run as listed: without what it was given, which may be long. */
+  private static readonly RUN_COLUMNS = `id, startedAt, finishedAt, attempt, provider, model, summary, error,
+    (SELECT sum(inputTokens) FROM agent_steps WHERE runId = agent_runs.id) AS inputTokens,
+    (SELECT sum(outputTokens) FROM agent_steps WHERE runId = agent_runs.id) AS outputTokens`;
+
+  private toAgentRun = (r: Row): AgentRun => ({
+    ...(r as unknown as Omit<AgentRun, "events" | "changes">),
+    events: this.all<{ event: string }>(
+      "SELECT event FROM agent_run_events JOIN agent_events ON agent_events.id = eventId WHERE agent_run_events.runId = ? ORDER BY eventId",
+      r.id as number,
+    ).map((e) => JSON.parse(e.event)),
+    changes: this.agentLog(r.id as number),
+  });
+
+  getAgentRun(id: number): AgentRunDetail | undefined {
+    const r = this.get<Row>(`SELECT ${Store.RUN_COLUMNS}, instructions, prompt FROM agent_runs WHERE id = ?`, id);
+    if (!r) return undefined;
+    const steps = this.all<Row>("SELECT step, at, text, toolCalls, inputTokens, outputTokens FROM agent_steps WHERE runId = ? ORDER BY step", id);
+    return {
+      ...(this.toAgentRun(r) as Omit<AgentRunDetail, "steps">),
+      steps: steps.map((s) => ({ ...(s as unknown as AgentStep), toolCalls: JSON.parse(s.toolCalls as string) })),
+    };
+  }
+
+  private agentRunWhere({ job, user, request }: AgentRunFilter): { where: string; args: SQLInputValue[] } {
+    const conditions = ["1"];
+    const args: SQLInputValue[] = [];
+    /** Runs given an event, or with a change, whose JSON matches; the condition is written for `COLUMN`. */
+    const about = (condition: string, value: SQLInputValue) => {
+      const on = (column: string) => condition.replaceAll("COLUMN", column);
+      conditions.push(`id IN (
+        SELECT re.runId FROM agent_run_events re JOIN agent_events e ON e.id = re.eventId WHERE ${on("event")}
+        UNION SELECT runId FROM agent_log WHERE ${on("detail")})`);
+      args.push(value, value);
+    };
+    if (job !== undefined) about("json_extract(COLUMN, '$.jobId') = ?", job);
+    if (request !== undefined) about("json_extract(COLUMN, '$.requestId') = ?", request);
+    // Events about a job may not name its owner.
+    if (user !== undefined) about("coalesce(json_extract(COLUMN, '$.user'), (SELECT user FROM jobs WHERE jobs.id = json_extract(COLUMN, '$.jobId'))) = ? COLLATE NOCASE", user);
+    return { where: conditions.join(" AND "), args };
+  }
+
+  /** Newest first. */
+  listAgentRuns(filter: AgentRunFilter & { limit: number; offset?: number }): AgentRun[] {
+    const { where, args } = this.agentRunWhere(filter);
+    return this.all<Row>(`SELECT ${Store.RUN_COLUMNS} FROM agent_runs WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`, ...args, filter.limit, filter.offset ?? 0)
+      .map(this.toAgentRun);
+  }
+
+  countAgentRuns(filter: AgentRunFilter): number {
+    const { where, args } = this.agentRunWhere(filter);
+    return this.get<{ n: number }>(`SELECT count(*) AS n FROM agent_runs WHERE ${where}`, ...args)!.n;
+  }
+
+  private toAgentLogEntry = (r: Row): AgentLogEntry => ({ ...(r as unknown as AgentLogEntry), detail: JSON.parse(r.detail as string) });
 
   logAgentAction(runId: number, action: string, detail: unknown, reason: string): void {
     this.run(
@@ -1595,9 +1805,6 @@ export class Store {
 
   /** What the agent changed in one run, oldest first. */
   agentLog(runId: number): AgentLogEntry[] {
-    return this.all<Row>("SELECT * FROM agent_log WHERE runId = ? ORDER BY id", runId).map((r) => ({
-      ...(r as unknown as AgentLogEntry),
-      detail: JSON.parse(r.detail as string),
-    }));
+    return this.all<Row>("SELECT * FROM agent_log WHERE runId = ? ORDER BY id", runId).map(this.toAgentLogEntry);
   }
 }

@@ -17,10 +17,11 @@ import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
 import { joinScript } from "./join.ts";
 import type { Monitor } from "./monitor.ts";
-import { emitOpenRequests, type PolicyEngine } from "./policy/engine.ts";
+import type { PolicyEngine } from "./policy/engine.ts";
 import { testModel } from "./policy/model.ts";
+import type { Redact } from "./policy/redact.ts";
 import { fingerprint, learntMemory } from "./scheduler.ts";
-import { agentView, auditChanges, isSection, sshUserSchema, workDirSchema, type AgentSettings, type Settings } from "./settings.ts";
+import { auditChanges, isProviderSection, isSection, sshUserSchema, workDirSchema, type ProviderSettings, type Settings } from "./settings.ts";
 import { clusterSummary, machineViews } from "./views.ts";
 
 export interface ApiContext {
@@ -33,8 +34,10 @@ export interface ApiContext {
   dispatcher: Dispatcher;
   monitor: Monitor;
   policy: PolicyEngine;
-  /** The policy agent's model for these settings, or null without an API key. */
-  agentModel: (settings: AgentSettings) => LanguageModel | null;
+  /** The model for these settings of a provider, or null without an API key. */
+  agentModel: (settings: ProviderSettings) => LanguageModel | null;
+  /** Takes the policy agent's API keys out of what is returned. */
+  redact: Redact;
   headPublicKey: string;
   /** Directory of the built website; nothing is served if absent. */
   webDir?: string;
@@ -181,6 +184,14 @@ const taskQuery = z.object({
   exitCode: z.coerce.number().int().optional(),
   failure: z.string().min(1).optional(),
   sort: z.enum(["index", "newest", "recent"]).optional(),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+/** The filters of the policy agent's runs: those that concern a job, a user or a request. */
+const runQuery = z.object({
+  job: z.coerce.number().int().optional(),
+  user: z.string().min(1).optional(),
+  request: z.coerce.number().int().optional(),
   offset: z.coerce.number().int().min(0).default(0),
 });
 
@@ -505,11 +516,22 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.get("/api/requests/:id", (c) => {
     const request = store.getRequest(id(c));
     if (!request) throw new HTTPException(404, { message: "no such request" });
-    // The agent's reasoning: what it changed in the run that resolved the request, and its summary.
-    const run = request.runId === null ? undefined : store.getAgentRun(request.runId);
-    return c.json({ ...request, agentSummary: run?.summary ?? null, agentChanges: run ? store.agentLog(run.id) : [] });
+    // The agent's reasoning: what it changed in the runs that were given the request, and its summary.
+    return c.json({ ...request, ...store.agentAnswer(request.id) });
   });
-  app.get("/api/agent/runs", (c) => c.json(store.listAgentRuns(limit(c, 50))));
+  app.get("/api/agent/status", (c) => c.json(policy.status));
+  /** Newest first, without what each run was given and its steps. `X-Total-Count` says how many match. */
+  app.get("/api/agent/runs", (c) => {
+    const filter = query(c, runQuery);
+    c.header("X-Total-Count", String(store.countAgentRuns(filter)));
+    return c.json(store.listAgentRuns({ ...filter, limit: limit(c, 50) }));
+  });
+  /** Everything on record about one run. */
+  app.get("/api/agent/runs/:id", (c) => {
+    const run = store.getAgentRun(id(c));
+    if (!run) throw new HTTPException(404, { message: "no such run" });
+    return c.json(run);
+  });
 
   // ---- admin
 
@@ -542,22 +564,22 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   // ---- admin: settings, applied without a restart, and the log of their changes
 
   app.get("/api/admin/settings", (c) => c.json(settings.view()));
-  /** Changes the given fields of one section (`ssh`, `monitor` or `agent`); null unsets a field. */
+  /** Changes the given fields of one section (`ssh`, `monitor`, `agent` or `agentBackup`); null unsets a field. */
   app.put("/api/admin/settings/:section", async (c) => {
     const section = c.req.param("section");
     if (!isSection(section)) throw new HTTPException(404, { message: "no such settings section" });
     const changes = parse(z.record(z.string(), z.unknown()), await json(c));
     const user = c.get("user").login;
-    if (section === "agent") {
-      const before = settings.get("agent");
+    if (isProviderSection(section)) {
+      const before = settings.get(section);
       const elsewhere = ["provider", "baseURL"].some((k) => k in changes && changes[k] !== (before[k as "provider" | "baseURL"] ?? null));
       if (before.apiKey !== undefined && elsewhere && !("apiKey" in changes)) {
         // The stored key belongs to the old provider or server and must not be sent to another one.
         throw new HTTPException(400, { message: "a change of the provider or base URL needs the API key to be entered again" });
       }
       const wasEnabled = policy.enabled;
-      settings.update("agent", changes, user);
-      if (!wasEnabled) emitOpenRequests(store, policy); // does nothing if the agent is still off
+      settings.update(section, changes, user);
+      policy.settingsChanged(wasEnabled);
     } else {
       settings.update(section, changes, user);
       if (section === "monitor") monitor.rearm();
@@ -565,10 +587,11 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     return c.json(settings.view());
   });
   /** One minimal call to the model with the saved settings. */
-  app.post("/api/admin/settings/agent/test", async (c) => {
-    const agent = settings.get("agent");
-    const model = ctx.agentModel(agent);
-    return c.json(model ? await testModel(model, agent.apiKey) : { ok: false, error: "no API key is set" });
+  app.post("/api/admin/settings/:section/test", async (c) => {
+    const section = c.req.param("section");
+    if (!isSection(section) || !isProviderSection(section)) throw new HTTPException(404, { message: "nothing to test" });
+    const model = ctx.agentModel(settings.get(section));
+    return c.json(model ? await testModel(model, ctx.redact) : { ok: false, error: "no API key is set" });
   });
   app.get("/api/admin/audit", (c) => c.json(store.listAudit(limit(c, 200))));
 

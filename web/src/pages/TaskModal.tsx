@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { encodePath, previewFile } from "../api/client.ts";
 import { POLL, useApiQuery } from "../api/hooks.ts";
 import type { FileEntry, Task } from "../api/types.ts";
-import { CopyBlock, QueryError, StateChip } from "../components/bits.tsx";
+import { CopyBlock, Fact, QueryError, StateChip } from "../components/bits.tsx";
 import { CancelTask } from "../components/CancelTask.tsx";
 import { useIsNarrow } from "../components/DataTable.tsx";
 import { DownloadButton, FileList } from "../components/FileList.tsx";
@@ -44,13 +44,6 @@ function Preview({ task, file, live }: { task: Task; file: FileEntry; live: bool
     </div>
   );
 }
-
-const Fact = ({ label, value }: { label: string; value: React.ReactNode }) => (
-  <div>
-    <Text size="xs" c="dimmed">{label}</Text>
-    <Text size="sm" component="div">{value}</Text>
-  </div>
-);
 
 function Details({ task, mayChange }: { task: Task; mayChange: boolean }) {
   // Reading from the worker costs an SSH round trip, so a running task's output is refreshed at the slow rate.

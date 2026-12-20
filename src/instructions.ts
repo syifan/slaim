@@ -247,13 +247,19 @@ myself for two days" or "my jobs can wait this week":
 The policy agent reads it and may change priorities, reserve a machine or
 set quotas. \`GET /api/requests/<id>\` shows \`status\` (open, done,
 declined), \`resolution\` (the agent's answer) and \`agentChanges\` (what it
-changed, each with a reason). If \`GET /api/info\` says
+changed, each with a reason). While the agent's model cannot be reached
+(\`GET /api/agent/status\` says whether it is \`failing\`), requests wait and are
+answered later; do not send them again. If \`GET /api/info\` says
 \`"agentEnabled": false\`, nobody will answer requests.
 
 ## Other endpoints
 
 - \`GET /api/machines\`: machines with OS, arch, labels, size and current use
 - \`GET /api/tasks?state=running\`: tasks across all jobs, newest first
+- \`GET /api/agent/runs?job=<jobId>\`: the policy agent's runs about a job,
+  newest first; also \`?request=<id>\` and \`?user=<login>\`.
+  \`GET /api/agent/runs/<id>\`: one run in full, with what the agent was given,
+  each step and every change. Any user can read them
 - \`GET /api/cluster/summary\`: capacity and use, per-user use, and what
   needs attention; \`GET /api/cluster/history?hours=24\`: use every 5 minutes
 - \`GET /api/memory\`: declared and observed memory by job, program and

@@ -11,6 +11,7 @@ import { Notice } from "./components/bits.tsx";
 import { Account } from "./pages/Account.tsx";
 import { Admin } from "./pages/Admin.tsx";
 import { Agent } from "./pages/Agent.tsx";
+import { AgentRunPage } from "./pages/AgentRun.tsx";
 import { Cluster } from "./pages/Cluster.tsx";
 import { Docs } from "./pages/Docs.tsx";
 import { JobDetail } from "./pages/JobDetail.tsx";
@@ -35,6 +36,7 @@ function Pages({ me, info }: { me: User; info: Info }) {
         <Route path="/jobs/:id">{({ id }) => <JobDetail key={id} id={id} me={me} />}</Route>
         <Route path="/machines"><Machines me={me} /></Route>
         <Route path="/agent"><Agent agentEnabled={info.agentEnabled} /></Route>
+        <Route path="/agent/runs/:id">{({ id }) => <AgentRunPage key={id} id={id} />}</Route>
         <Route path="/admin">{me.isAdmin ? <Admin /> : <Message title="Admins only">This page is for the cluster's admins.</Message>}</Route>
         <Route path="/account"><Account me={me} onLogout={() => setToken(null)} /></Route>
         <Route path="/docs"><Docs /></Route>

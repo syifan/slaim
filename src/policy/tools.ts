@@ -1,6 +1,7 @@
 import { tool } from "ai";
 import { z } from "zod";
 import { capacity, userKey, type Store } from "../db.ts";
+import type { Redact } from "./redact.ts";
 
 const reason = z.string().min(1).describe("Why you make this change. Shown to users and admins.");
 const fail = (error: string) => ({ ok: false as const, error });
@@ -65,23 +66,23 @@ export function snapshot(store: Store) {
  * The policy agent's whole reach. Every tool that changes something takes a
  * reason and writes it to the agent log of the current run. The tools only
  * set scheduler parameters; none places a task, runs a command or reads a
- * file.
+ * file. Once the run is stopped (`signal`) they do nothing any more.
  */
-export function agentTools(store: Store, runId: number) {
+export function agentTools(store: Store, runId: number, redact: Redact, signal: AbortSignal) {
   /**
    * Makes one change together with its log entry, or neither: no change
    * without a recorded reason. `apply` returns the details to log, or a
    * message if the change cannot be made.
    */
-  const change = (action: string, why: string, apply: () => Record<string, unknown> | string) =>
+  const change = (action: string, why: string, apply: (why: string) => Record<string, unknown> | string) =>
     store.transaction(() => {
-      const detail = apply();
+      const detail = apply(redact(why));
       if (typeof detail === "string") return fail(detail);
-      store.logAgentAction(runId, action, detail, why);
+      store.logAgentAction(runId, action, redact(detail), redact(why));
       return { ok: true as const, ...detail };
     });
 
-  return {
+  const tools = {
     query_state: tool({
       description: "Current machines, unfinished jobs, users and quotas, reservations, scheduler parameters and open requests.",
       inputSchema: z.object({}),
@@ -132,7 +133,7 @@ export function agentTools(store: Store, runId: number) {
         reason,
       }),
       execute: async ({ machine, user, startsAt: from, endsAt: until, reason }) =>
-        change("create_reservation", reason, () => {
+        change("create_reservation", reason, (reason) => {
           const startsAt = from ? Date.parse(from) : Date.now();
           const endsAt = Date.parse(until);
           if (!store.getMachine(machine)) return `no machine ${machine}`;
@@ -195,9 +196,17 @@ export function agentTools(store: Store, runId: number) {
       description: "Close a user's request: 'done' if you did what it asks, 'declined' if not. The reason is shown to the user.",
       inputSchema: z.object({ requestId: z.number().int(), status: z.enum(["done", "declined"]), reason }),
       execute: async ({ requestId, status, reason }) =>
-        change("resolve_request", reason, () =>
+        change("resolve_request", reason, (reason) =>
           store.resolveRequest(requestId, status, reason, runId) ? { requestId, status } : `no open request ${requestId}`,
         ),
     }),
   };
+  for (const t of Object.values(tools) as { execute?: (...args: unknown[]) => unknown }[]) {
+    const execute = t.execute!;
+    t.execute = (...args) => {
+      signal.throwIfAborted();
+      return execute(...args);
+    };
+  }
+  return tools;
 }

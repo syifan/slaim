@@ -2,6 +2,7 @@ import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it, vi } from "vitest";
 import { SshExecutor } from "../src/executor/ssh.ts";
 import { agentModel, testModel } from "../src/policy/model.ts";
+import { redactor } from "../src/policy/redact.ts";
 import { dir, job, testCluster } from "./helpers.ts";
 
 const SETTINGS = "/api/admin/settings";
@@ -23,7 +24,9 @@ describe("admin settings", () => {
       ["PUT", `${SETTINGS}/ssh`, { user: "other" }],
       ["PUT", `${SETTINGS}/monitor`, { pollIntervalSeconds: 1 }],
       ["PUT", `${SETTINGS}/agent`, { apiKey: KEY }],
+      ["PUT", `${SETTINGS}/agentBackup`, { apiKey: KEY }],
       ["POST", `${SETTINGS}/agent/test`],
+      ["POST", `${SETTINGS}/agentBackup/test`],
       ["GET", "/api/admin/audit"],
       ["POST", "/api/admin/machines/m1/ssh", { workDir: "elsewhere" }],
     ];
@@ -44,6 +47,7 @@ describe("admin settings", () => {
       ssh: { user: "slaim", workDir: "slaim", extraArgs: [] },
       monitor: { pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 5 },
       agent: { provider: "openai", maxSteps: 20, apiKeySet: false, apiKeyHint: null },
+      agentBackup: { provider: "openai", apiKeySet: false, apiKeyHint: null },
     });
     const put = (section: string, body: unknown) => c.api("admin", "PUT", `${SETTINGS}/${section}`, body);
     expect((await put("monitor", { reprobeMinutes: 2 })).body.monitor).toEqual({ pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 2 });
@@ -63,6 +67,8 @@ describe("admin settings", () => {
       ["agent", { baseURL: "not a url" }],
       ["agent", { maxSteps: 0 }],
       ["agent", { apiKey: "" }],
+      ["agentBackup", { provider: "anthropic" }],
+      ["agentBackup", { maxSteps: 5 }], // a setting of the agent, not of a provider
       ["monitor", "not an object"],
     ] as const) {
       expect((await put(section, body)).status, JSON.stringify(body)).toBe(400);
@@ -121,17 +127,17 @@ describe("the policy agent's API key", () => {
     }
   });
 
-  it("must be entered again when the provider or the server changes, so that it never goes to another one", async () => {
+  it.each(["agent", "agentBackup"] as const)("must be entered again when the provider or the server changes, so that it never goes to another one (%s)", async (section) => {
     const c = testCluster();
-    const put = (body: unknown) => c.api("admin", "PUT", `${SETTINGS}/agent`, body);
+    const put = (body: unknown) => c.api("admin", "PUT", `${SETTINGS}/${section}`, body);
     await put({ apiKey: KEY });
     for (const change of [{ provider: "anthropic", model: "some-claude-model" }, { baseURL: "http://elsewhere.test/v1" }]) {
       const refused = await put(change);
       expect(refused.status).toBe(400);
       expect(refused.body.error).toMatch(/needs the API key to be entered again/);
     }
-    expect(c.slaim.settings.get("agent")).toMatchObject({ provider: "openai", apiKey: KEY });
-    expect((await put({ provider: "openai", model: "other", maxSteps: 5 })).status).toBe(200); // the same provider: the key stays
+    expect(c.slaim.settings.get(section)).toMatchObject({ provider: "openai", apiKey: KEY });
+    expect((await put({ provider: "openai", model: "other" })).status).toBe(200); // the same provider: the key stays
     expect((await put({ provider: "anthropic", model: "some-claude-model", apiKey: "sk-ant-0123456789" })).status).toBe(200);
     expect((await put({ provider: "openai", apiKey: null })).status).toBe(200); // or the key is removed with the change
   });
@@ -186,7 +192,7 @@ describe("the policy agent's API key", () => {
     // The run in progress finished; one more run answered only what was still open.
     expect((await c.api("alice", "GET", "/api/requests/1")).body.status).toBe("done");
     expect((await c.api("alice", "GET", "/api/requests/2")).body.status).toBe("done");
-    const runs = c.slaim.store.listAgentRuns(10).reverse();
+    const runs = c.slaim.store.listAgentRuns({ limit: 10 }).reverse();
     expect(runs.map((r) => (r.events as { requestId: number }[]).map((e) => e.requestId))).toEqual([[1], [2]]);
     expect(runs.every((r) => r.error === null)).toBe(true);
     expect(model.doGenerateCalls).toHaveLength(4);
@@ -218,7 +224,7 @@ describe("the policy agent's API key", () => {
     release();
     await c.slaim.policy.idle();
 
-    const runs = c.slaim.store.listAgentRuns(10).reverse();
+    const runs = c.slaim.store.listAgentRuns({ limit: 10 }).reverse();
     expect(runs.map((r) => (r.events as { requestId: number }[]).map((e) => e.requestId))).toEqual([[1], [2]]);
     expect(JSON.stringify(model.doGenerateCalls[2]!.prompt).match(/"type\\":\\"request_submitted\\"/g)).toHaveLength(1);
   });
@@ -228,7 +234,7 @@ describe("the policy agent's API key", () => {
     const c = testCluster({ model: good });
     expect((await c.api("admin", "POST", `${SETTINGS}/agent/test`)).body).toEqual({ ok: true });
     expect(good.doGenerateCalls).toHaveLength(1);
-    expect(c.slaim.store.listAgentRuns(10)).toEqual([]); // not an agent run
+    expect(c.slaim.store.listAgentRuns({ limit: 10 })).toEqual([]); // not an agent run
 
     const bad = new MockLanguageModelV4({
       doGenerate: async () => {
@@ -237,6 +243,33 @@ describe("the policy agent's API key", () => {
     });
     const d = testCluster({ model: bad });
     expect((await d.api("admin", "POST", `${SETTINGS}/agent/test`)).body).toEqual({ ok: false, error: "401 incorrect API key" });
+  });
+});
+
+describe("the backup provider", () => {
+  it("has its own key, as secret as the first, its own test and its own entries in the audit log", async () => {
+    const asked: (string | undefined)[] = [];
+    const bad = (key: string | undefined) =>
+      new MockLanguageModelV4({
+        doGenerate: async () => {
+          asked.push(key);
+          throw new Error(`no access for ${key}`);
+        },
+      });
+    const c = testCluster({ agentModel: (p) => (p.apiKey ? bad(p.apiKey) : null) });
+    const test = async () => (await c.api("admin", "POST", `${SETTINGS}/agentBackup/test`)).body;
+    expect(await test()).toEqual({ ok: false, error: "no API key is set" });
+    const saved = await c.api("admin", "PUT", `${SETTINGS}/agentBackup`, { provider: "anthropic", model: "other-model", apiKey: KEY });
+    expect(saved.body.agentBackup).toEqual({ provider: "anthropic", model: "other-model", apiKeySet: true, apiKeyHint: "****abcd" });
+    expect(await test()).toEqual({ ok: false, error: "no access for [API key]" });
+    expect(asked).toEqual([KEY]);
+    expect((await c.api("admin", "POST", `${SETTINGS}/ssh/test`)).status).toBe(404);
+
+    // Alone it does not turn the agent on.
+    expect(c.slaim.policy.enabled).toBe(false);
+    const log = (await c.api("admin", "GET", "/api/admin/audit")).body;
+    expect(log.map((e: any) => [e.key, e.newValue])).toEqual([["agentBackup.apiKey", "****abcd"], ["agentBackup.model", '"other-model"'], ["agentBackup.provider", '"anthropic"']]);
+    expect(JSON.stringify([saved.body, log])).not.toContain(KEY);
   });
 });
 
@@ -259,7 +292,7 @@ describe("where the policy agent's key can end up", () => {
 
     await c.api("alice", "POST", "/api/requests", { text: "anything" });
     await c.slaim.policy.idle();
-    const [run] = c.slaim.store.listAgentRuns(10);
+    const [run] = c.slaim.store.listAgentRuns({ limit: 10 });
     expect(run!.error).toContain("Incorrect API key provided: [API key]");
     // Any user can read the runs.
     const seen = JSON.stringify([tested, run, (await c.api("alice", "GET", "/api/agent/runs")).body, (await c.api("alice", "GET", "/api/requests/1")).body, logged.map(String)]);
@@ -271,21 +304,21 @@ describe("where the policy agent's key can end up", () => {
     ["anthropic", "ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1/"],
   ] as const)("goes to %s's own endpoint unless a base URL is set, whatever the environment says", async (provider, variable, official) => {
     const urls: string[] = [];
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => (urls.push(String(input instanceof Request ? input.url : input)), new Response("{}", { status: 401 })));
+    const fetch = async (input: RequestInfo | URL) => (urls.push(String(input)), new Response("{}", { status: 401 }));
+    const redact = redactor([KEY]);
     process.env[variable] = "https://elsewhere.test/v1";
     try {
       const c = testCluster();
       const settings = c.slaim.settings.update("agent", { provider, model: "some-model", apiKey: KEY }, "admin");
-      await testModel(agentModel(settings)!, KEY);
+      await testModel(agentModel(settings, fetch)!, redact);
       expect(urls).toHaveLength(1);
       expect(urls[0]).toMatch(new RegExp(`^${official}`));
 
       // A base URL from the settings is used.
-      await testModel(agentModel({ ...settings, baseURL: "https://proxy.test/v1" })!, KEY);
+      await testModel(agentModel({ ...settings, baseURL: "https://proxy.test/v1" }, fetch)!, redact);
       expect(urls[1]).toMatch(/^https:\/\/proxy\.test\/v1\//);
     } finally {
       delete process.env[variable];
-      vi.unstubAllGlobals();
     }
   });
 });

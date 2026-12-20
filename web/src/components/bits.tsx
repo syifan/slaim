@@ -63,6 +63,14 @@ export function QueryError({ error, updatedAt }: { error: Error | null; updatedA
   );
 }
 
+/** A value under its label, for a grid of them. */
+export const Fact = ({ label, value }: { label: string; value: ReactNode }) => (
+  <div>
+    <Text size="xs" c="dimmed">{label}</Text>
+    <Text size="sm" component="div" style={{ overflowWrap: "anywhere" }}>{value}</Text>
+  </div>
+);
+
 export const CopyIcon = ({ value, label = "Copy" }: { value: string; label?: string }) => (
   <CopyButton value={value}>
     {({ copied, copy }) => (

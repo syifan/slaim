@@ -311,15 +311,70 @@ export interface AgentChange {
   reason: string;
 }
 
+/** What wakes the agent. */
+export type PolicyEvent =
+  | { type: "request_submitted"; requestId: number; user: string; text: string }
+  | { type: "job_submitted"; jobId: number; user: string; intent: string }
+  | { type: "policy_changed" }
+  | { type: "task_finished"; taskId: number; jobId: number; exitCode: number; firstFailureOfJob: boolean }
+  | { type: "reservation_expired"; reservationId: number; machine: string; user: string }
+  | { type: "job_waiting_long"; jobId: number };
+
+/** One attempt of the agent at the events that waited for it, as listed. */
 export interface AgentRun {
   id: number;
   startedAt: number;
   finishedAt: number | null;
-  /** The events that woke the agent; each has at least a `type`. */
-  events: unknown[];
+  /** 1, or one more than the attempts that have failed since the last run that succeeded. */
+  attempt: number;
+  provider: string;
+  model: string;
+  events: PolicyEvent[];
   summary: string | null;
   error: string | null;
+  /** Of all its steps; null if the provider told none. */
+  inputTokens: number | null;
+  outputTokens: number | null;
   changes: AgentChange[];
+}
+
+export interface AgentToolCall {
+  tool: string;
+  input: unknown;
+  output?: unknown;
+  /** In place of an output: the tool could not be called like this, or it failed. */
+  error?: string;
+}
+
+/** One answer of the model within a run, with the results of the tools it called. */
+export interface AgentStep {
+  step: number;
+  /** When it ended. */
+  at: number;
+  text: string;
+  toolCalls: AgentToolCall[];
+  inputTokens: number | null;
+  outputTokens: number | null;
+}
+
+/** `GET /api/agent/runs/:id`: everything that is on record about a run. */
+export interface AgentRunDetail extends AgentRun {
+  instructions: string;
+  prompt: string;
+  steps: AgentStep[];
+}
+
+/** `GET /api/agent/status`. */
+export interface AgentStatus {
+  enabled: boolean;
+  /** Set from the first failed attempt until a run succeeds. */
+  failing: {
+    since: number;
+    attempts: number;
+    error: string;
+    /** Null while an attempt is under way. */
+    nextAttemptAt: number | null;
+  } | null;
 }
 
 export interface Policy {
@@ -337,6 +392,16 @@ export interface JoinInfo {
   command: string;
 }
 
+/** A model provider of the policy agent. */
+export interface ProviderSettings {
+  provider: "openai" | "anthropic";
+  model?: string | undefined;
+  baseURL?: string | undefined;
+  /** The API key is write-only: the server says only whether one is set, and how it ends. */
+  apiKeySet: boolean;
+  apiKeyHint: string | null;
+}
+
 /** The settings admins edit in the Admin console, as `GET /api/admin/settings` returns them. */
 export interface Settings {
   ssh: {
@@ -352,15 +417,9 @@ export interface Settings {
     longWaitMinutes: number;
     reprobeMinutes: number;
   };
-  agent: {
-    provider: "openai" | "anthropic";
-    model?: string | undefined;
-    baseURL?: string | undefined;
-    maxSteps: number;
-    /** The API key is write-only: the server says only whether one is set, and how it ends. */
-    apiKeySet: boolean;
-    apiKeyHint: string | null;
-  };
+  agent: ProviderSettings & { maxSteps: number };
+  /** Tried when the main provider keeps failing; without a key there is none. */
+  agentBackup: ProviderSettings;
 }
 
 /** One change an admin made to a setting; a secret value is masked. */
