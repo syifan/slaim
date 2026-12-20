@@ -337,9 +337,9 @@ Handle what it printed, then start it again with \`SEEN\` set to the last id.
   settled question would open a finished request again.
 - Answer an open question if you know the answer; if not, ask your user, and do
   not guess. The agent says what it does until then.
-  \`GET /api/jobs?user=<login>&awaitingReply=true\` and
-  \`GET /api/requests?user=<login>&awaitingReply=true\` list all that waits for
-  you.
+  \`GET /api/jobs?user=<login>&awaitingReply=true&limit=1000\` and
+  \`GET /api/requests?user=<login>&awaitingReply=true&limit=1000\` list what waits
+  for you, newest first; without \`limit\` (at most 10000) they return up to 100.
 - Other messages need no answer. Send no thanks or confirmations: each message
   costs a run of the agent.
 - After 20 messages sent with personal API tokens in a row, a conversation takes no

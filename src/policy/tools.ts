@@ -236,10 +236,11 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
    * What cannot be undone checks this of each conversation that it is about or
    * named as its ground; a message if it must wait. A message that the run has
    * not read may say the opposite, also one that answers the question asked in
-   * this run.
+   * this run. `evenIfAsked` lifts the wait for an answer only, not for what
+   * the run has not read.
    */
-  const unsettled = (of: Subject): string | null => {
-    if (unanswered(of)) return WAITS;
+  const unsettled = (of: Subject, { evenIfAsked = false } = {}): string | null => {
+    if (!evenIfAsked && unanswered(of)) return WAITS;
     if ("jobId" in of ? about.jobs.get(of.jobId) : about.requests.get(of.requestId)) return NOT_SHOWN;
     if (!store.hasUnread(of, runId)) return null;
     // No run is given the messages of a cancelled job any more.
@@ -489,9 +490,9 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           if (request?.status !== "lasting") return `no lasting request ${requestId}`;
           const refused = "requestId" in because && because.requestId <= requestId ? `request ${because.requestId} is not a later one` : checkGround(because, request.user);
           if (refused) return refused;
-          const wait = groundUnsettled(because) ?? unsettled({ requestId });
-          // A policy needs no word from the user: it does not wait for an answer, only for what the run has not read.
-          if (wait && !("policyId" in because && wait === WAITS)) return wait;
+          // A policy needs no word from the user. But no run is given the messages of a request that has ended: all must be read before.
+          const wait = groundUnsettled(because) ?? unsettled({ requestId }, { evenIfAsked: "policyId" in because });
+          if (wait) return wait;
           // What the run that answered it was given, the answer has taken into account.
           if ("messageId" in because && store.wasRead(store.getMessage(because.messageId)!, request.runId!)) return `message ${because.messageId} is from before your answer`;
           store.endRequest(requestId, "ended", reason);

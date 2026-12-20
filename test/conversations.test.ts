@@ -263,7 +263,8 @@ describe("the agent and a conversation", () => {
     for (const id of [1, 2]) {
       store.addRequest("alice", "keep off m1");
       store.resolveRequest(id, "lasting", "Kept.", 1);
-      store.addMessage({ requestId: id }, { author: "alice", text: "perhaps no longer" });
+      const { id: messageId } = store.addMessage({ requestId: id }, { author: "alice", text: "perhaps no longer" });
+      store.addAgentEvent({ type: "message_posted", messageId, user: "alice", requestId: id });
       store.addMessage({ requestId: id }, { text: "Shall I end it?", question: true, runId: 1 });
     }
     store.addRequest("alice", "forget request 1");
@@ -336,6 +337,31 @@ describe("the agent and a conversation", () => {
       await post(c, "/api/admin/policies", { text: "p" }, "admin");
       expect(outputs(c, 3).map((o) => o.error)).toEqual([NEWER, NEWER, NEWER]);
       expect(outputs(c, 4)).toMatchObject([{ ok: true }]);
+    });
+
+    it("is not hidden by a question that the same run asks after it", async () => {
+      const end = (because: object): Call => ["end_request", { requestId: 1, because, reason: "x" }];
+      const WAITS = expect.stringContaining("still waits for a reply");
+      const c: TestCluster = testCluster({
+        model: interrupted(
+          release(1), say("Ok."), call(resolve(1, "lasting", "Kept.")), say("Kept."), // 1
+          async () => {
+            await c.api("alice", "POST", "/api/requests/1/messages", { text: "keep it, whatever comes" }); // 2
+            await c.api("alice", "POST", "/api/jobs/1/messages", { text: "keep the job" }); // 3
+            return call(end({ policyId: 1 }), question({ requestId: 1 }), end({ policyId: 1 }), end({ messageId: 2 }), question({ jobId: 1 }), cancel({ policyId: 1 }), cancel({ intent: true }), cancel({ messageId: 3 }));
+          },
+          call(end({ policyId: 1 })), say("Left."),
+          call(end({ messageId: 2 }), end({ policyId: 1 }), cancel({ policyId: 1 })), say("Ended."), say("Undone."),
+        ),
+      });
+      await submit(c, job(1, { intent: "cancel it if m1 is busy" }));
+      await ask(c, "keep off m1");
+      await post(c, "/api/admin/policies", { text: "no requests" }, "admin");
+      expect(outputs(c, 3).map((o) => o.error ?? "ok")).toEqual([NEWER, "ok", NEWER, WAITS, "ok", WAITS, WAITS, WAITS]);
+      expect(run(c, 3).steps[1]!.toolCalls[0]!.output).toEqual({ ok: false, error: NEWER });
+      // The next run has read them: the policy need not wait for the answer, all else does.
+      expect(run(c, 4).events).toMatchObject([{ messageId: 2 }, { messageId: 3 }]);
+      expect(outputs(c, 4).map((o) => o.error ?? "ok")).toEqual([WAITS, "ok", WAITS]);
     });
   });
 

@@ -163,6 +163,7 @@ export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean })
               minRows={2}
               maxLength={4000}
               value={text}
+              readOnly={submit.isPending}
               onChange={(e) => setText(e.currentTarget.value)}
             />
             <Button type="submit" disabled={!text.trim()} loading={submit.isPending}>Submit request</Button>
