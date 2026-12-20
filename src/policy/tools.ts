@@ -18,6 +18,8 @@ export const localTime = (ms: number): string =>
 /** In place of a text that may be what the provider refuses, and that its author can no longer take back. */
 export const LEFT_OUT = "(left out after a failed attempt)";
 
+const WAITS = "your question there still waits for a reply";
+
 /** The agent is shown this many messages of a conversation, the latest. */
 const SHOWN_MESSAGES = 20;
 
@@ -72,6 +74,8 @@ const jobState = (j: JobSummary) => ({
 
 /** The state lists this many unfinished jobs, the newest, besides those that are asked for; `list_jobs` as many at a time. */
 const LISTED_JOBS = 200;
+/** And this many open requests, the same way. */
+const LISTED_REQUESTS = 100;
 
 /** The jobs and requests that a run's events are about, each with whether a failed attempt was given one of the events before. */
 export interface Concerned {
@@ -93,8 +97,10 @@ export function snapshot(store: Store, about: Concerned = { jobs: new Map(), req
     const job = jobs.get(id) ?? store.getJobSummary(id);
     if (job) jobs.set(id, job);
   }
+  const open = new Map(store.listRequests({ status: "open", limit: LISTED_REQUESTS }).map((r) => [r.id, r]));
   const answered = [...about.requests].flatMap(([id, tried]) => {
     const r = store.getRequest(id);
+    if (r?.status === "open") open.set(id, r);
     if (r?.status !== "done" && r?.status !== "declined") return [];
     return tried
       ? { id, user: r.user, status: r.status, text: LEFT_OUT }
@@ -146,7 +152,8 @@ export function snapshot(store: Store, about: Concerned = { jobs: new Map(), req
       reason: r.reason,
     })),
     schedulerParams: store.getParams(),
-    openRequests: store.listRequests({ status: "open", limit: 100 }).map((r) => requestState(store, r)),
+    /** The newest, if there are many, and those that the events are about. */
+    openRequests: [...open.values()].map((r) => requestState(store, r)),
     /** Those that the events are about, e.g. as a message came while you answered. */
     ...(answered.length ? { answeredRequests: answered } : {}),
   };
@@ -206,13 +213,25 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     return ["open", "done", "lasting"].includes(request.status) ? null : `request ${g.requestId} no longer counts: it is ${request.status}`;
   };
 
-  /** Whether the conversation that a ground is in, if any, waits for a reply. */
-  const unanswered = (g: z.infer<typeof ground>): boolean => {
+  /** Whether the last word in a conversation is a question of the agent's; also where nobody can reply any more, as then it was never answered. */
+  const unanswered = (of: Subject): boolean =>
+    store.listMessages({ ...("jobId" in of ? { job: of.jobId } : { request: of.requestId }), latest: true, limit: 1 })[0]?.question ?? false;
+
+  /** The same of the conversation that a ground is in, if any. */
+  const groundUnanswered = (g: z.infer<typeof ground>): boolean => {
     if ("policyId" in g) return false;
-    const message = "messageId" in g ? store.getMessage(g.messageId) : undefined;
-    if (message?.jobId != null) return store.getJobSummary(message.jobId)!.awaitingReply;
-    return store.getRequest("requestId" in g ? g.requestId : message!.requestId!)!.awaitingReply;
+    if ("requestId" in g) return unanswered(g);
+    const { jobId, requestId } = store.getMessage(g.messageId)!;
+    return unanswered(jobId !== null ? { jobId } : { requestId: requestId! });
   };
+
+  /**
+   * Every tool that writes into a conversation checks this first; a message if
+   * it may not. After a question of the agent's own nothing goes there before
+   * the reply: the question would no longer count as open, and what waits for
+   * the reply would go ahead.
+   */
+  const mayNotWrite = (to: Subject): string | null => (unanswered(to) ? WAITS : null);
 
   /** A machine's note is the admins' word: checks that one of them said what it is changed for. */
   const checkAdmin = (g: z.infer<typeof ground>): string | null => {
@@ -320,7 +339,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           if (typeof job === "string") return job;
           const refused = "intent" in because ? (job.intent.trim() ? null : `job ${jobId} has no intent`) : checkGround(because, job.user);
           if (refused) return refused;
-          if (job.awaitingReply || (!("intent" in because) && unanswered(because))) return "your question still waits for a reply: cancel nothing before it comes";
+          if (unanswered({ jobId }) || (!("intent" in because) && groundUnanswered(because))) return "your question still waits for a reply: cancel nothing before it comes";
           store.cancelJob(jobId);
           return { jobId, because };
         }),
@@ -407,7 +426,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     }),
     resolve_request: tool({
       description:
-        "Answer a user's request: 'done' if you did what it asks and nothing is left of it, 'lasting' if it stays in force (you then see it in every run until it ends), 'declined' if not. The reason is shown to the user as a message of the conversation, so send no other. Also to answer anew one that is done or declined, or, with 'lasting', one in force.",
+        "Answer a user's request: 'done' if you did what it asks and nothing is left of it, 'lasting' if it stays in force (you then see it in every run until it ends), 'declined' if not. The reason is shown to the user as a message of the conversation, so send no other. Not while a question of yours about it waits for a reply. Also to answer anew one that is done or declined, or, with 'lasting', one in force.",
       inputSchema: z.object({
         requestId: z.number().int(),
         status: z.enum(["done", "declined", "lasting"]),
@@ -422,6 +441,8 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           const keeps = endsAt === undefined && status === "lasting" && request.status === "lasting";
           const end = keeps ? request.endsAt : endsAt ? Date.parse(endsAt) : null;
           if (end !== null && end <= Date.now()) return `the end must be in the future; it is ${iso(Date.now())}`;
+          const refused = mayNotWrite({ requestId });
+          if (refused) return refused;
           if (!store.resolveRequest(requestId, status, reason, runId, end)) {
             return request.status === "lasting" ? `request ${requestId} is in force: end it with end_request` : `request ${requestId} is over: it is ${request.status}`;
           }
@@ -430,7 +451,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         }),
     }),
     end_request: tool({
-      description: "End a lasting request because a later request or message of the same user, also one about this request since your answer, or an admin policy says so, which you name. You are woken once more to undo what was set for it.",
+      description: "End a lasting request because a later request or message of the same user, also one about this request since your answer, or an admin policy says so, which you name; a request or message not while a question of yours in its conversation waits for a reply. You are woken once more to undo what was set for it.",
       inputSchema: z.object({ requestId: z.number().int(), because: ground, reason }),
       execute: async ({ requestId, because, reason }) =>
         change("end_request", reason, (reason) => {
@@ -438,6 +459,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           if (request?.status !== "lasting") return `no lasting request ${requestId}`;
           const refused = "requestId" in because && because.requestId <= requestId ? `request ${because.requestId} is not a later one` : checkGround(because, request.user);
           if (refused) return refused;
+          if (groundUnanswered(because)) return WAITS;
           // What the run that answered it was given, the answer has taken into account.
           if ("messageId" in because && store.wasGiven(store.getMessage(because.messageId)!, request.runId!)) return `message ${because.messageId} is from before your answer`;
           store.endRequest(requestId, "ended", reason);
@@ -464,9 +486,10 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           const request = requestId !== undefined ? store.getRequest(requestId) : undefined;
           const what = job ?? request;
           if (!what) return jobId !== undefined ? `no job ${jobId}` : `no request ${requestId}`;
-          if (what.awaitingReply) return "your question there still waits for a reply";
           const over = job ? !UNFINISHED_STATES.includes(job.state) : ["ended", "withdrawn"].includes(request!.status);
           if (question && over) return "nobody can reply there any more";
+          const refused = mayNotWrite(about);
+          if (refused) return refused;
           return { messageId: store.addMessage(about, { text, question, runId }).id, ...about, question };
         }),
     }),

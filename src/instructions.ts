@@ -313,7 +313,8 @@ With \`wait=<seconds>\`, up to 60, the answer comes as soon as there is a
 matching message, or is an empty list when the time is up.
 
 After you submit something, wait for the agent's messages in the background. This
-prints what the policy agent writes to your user and exits, so that you notice:
+exits when the policy agent has written to your user, and prints all new messages,
+one per line, also what was said on the website:
 
     # SEEN: the id of the last message you have read, 0 at first.
     SEEN=\${SEEN:-0}
@@ -321,16 +322,22 @@ prints what the policy agent writes to your user and exits, so that you notice:
       NEW=$(curl -fsS -H "Authorization: Bearer $SLAIM_TOKEN" \\
         "${url}/api/messages?user=<login>&after=$SEEN&wait=60") || { sleep 30; continue; }
       SEEN=$(printf %s "$NEW" | jq "last.id // $SEEN")
-      FROM_AGENT=$(printf %s "$NEW" | jq -c '.[] | select(.author == null)')
-      if [ -n "$FROM_AGENT" ]; then printf "%s\\n" "$FROM_AGENT"; break; fi
+      if printf %s "$NEW" | jq -e 'any(.[]; .author == null)' > /dev/null; then
+        printf %s "$NEW" | jq -c '.[]'; break
+      fi
     done
 
 Handle what it printed, then start it again with \`SEEN\` set to the last id.
 
-- A message with \`question: true\` waits for a reply. Answer it if you know the
-  answer; if not, ask your user, and do not guess. The agent says what it does
-  until then. \`GET /api/jobs?user=<login>&awaitingReply=true\` and
-  \`GET /api/requests?user=<login>&awaitingReply=true\` list what waits for
+- \`question: true\` says that a message is a question, not that it is still
+  open: someone may have replied on the website. Before you reply, get
+  \`/api/jobs/<id>\` or \`/api/requests/<id>\`. Reply only if its
+  \`awaitingReply\` is true, and only to the latest question there. A reply to a
+  settled question would open a finished request again.
+- Answer an open question if you know the answer; if not, ask your user, and do
+  not guess. The agent says what it does until then.
+  \`GET /api/jobs?user=<login>&awaitingReply=true\` and
+  \`GET /api/requests?user=<login>&awaitingReply=true\` list all that waits for
   you.
 - Other messages need no answer. Send no thanks or confirmations: each message
   costs a run of the agent.

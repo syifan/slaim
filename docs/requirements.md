@@ -188,10 +188,12 @@ Two layers.
   reported as a long wait.
 - For a job it may also set the machines that tasks may start on, and the
   priority. Holds and machine limits do not affect running tasks. Cancelling
-  kills them, and must name a request of the job's owner, an admin policy or
-  the job's intent as its ground. The code checks that the ground exists and
-  that a request is the owner's and still counts; whether its text calls for
-  cancelling is the agent's judgment. After any cancel, the machine takes new
+  kills them, and must name as its ground a request of the job's owner, a
+  message, an admin policy or the job's intent. The code checks that the ground
+  exists, that a request is the owner's and still counts, that a message was
+  written by a user about the owner's own jobs or requests, and that no question
+  of the agent's about the job, or in the ground's conversation, waits for a
+  reply. Whether its text calls for cancelling is the agent's judgment. After any cancel, the machine takes new
   tasks once the termination signal has been delivered; a process that ignores
   it may overlap with its replacement until it is killed 5 s later. Further tools: machine
   reservations (exclusive use for a time window), user quotas, slow-start
@@ -199,15 +201,20 @@ Two layers.
 - **Lasting requests**: the agent may answer a request by keeping it in
   force, with an optional end. It is then part of every run until it ends:
   at that time, when its user or an admin withdraws it, or when the agent
-  ends it for a later request of the same user or a policy. The agent is
+  ends it for a policy, or for a later request of the same user or a message
+  about that user's jobs or requests. A message must not be one the agent already
+  had when it answered the request, and no question of the agent's may wait for a
+  reply in the conversation it names. The agent is
   woken to undo what it had set because of it. Policies take precedence over
   requests.
 - **Conversations**: a job's intent and a request's text each open a
   conversation, in which the owner, admins and the agent can write at any time
-  while the job is unfinished or the request not over. A message to an answered
-  request opens it again. It makes no difference whether a person writes on the
+  while the job is unfinished or the request not over. A message to a
+  request that is done or declined opens it again; a lasting one stays in force
+  while the agent looks at it again. It makes no difference whether a person writes on the
   website or an agent with an API token, whose name is shown. The agent can ask
-  a question; until the reply it cancels nothing because of that conversation.
+  a question; until the reply it writes nothing more there, does not answer the
+  request, and cancels nothing because of that conversation.
   A client can wait for new messages with a request that stays open for up to
   a minute. After 20 messages from API tokens in a row a person must go on on
   the website.

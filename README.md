@@ -168,27 +168,36 @@ only after the agent has released the job, however long that takes. Every
 submission thus costs a run of the model, or a share of one, as what arrives
 during a run is handled together in the next. The agent may also hold a job,
 limit the machines its tasks may start on, set its priority, reserve machines
-and set quotas. It cancels a job only if the job's owner, a policy or the
-job's own intent calls for it. slaim checks that the request, policy or
-intent it names exists, and that a request is the job owner's and still
-counts; whether the text calls for cancelling is the model's judgment. Its
-decisions and their reasons are on the job's page.
+and set quotas. It cancels a job only if a request of the job's owner, a
+message, a policy or the job's own intent calls for it, which it names. slaim
+checks that this exists, that a request is the job owner's and still counts, that
+a message was written by a user about the owner's own jobs or requests, and
+that no question of the agent's about the job, or in the conversation it names,
+waits for a reply. Whether the text calls for cancelling is the model's
+judgment. Its decisions and their reasons are on the job's page.
 
 Each job and each request has a **conversation**. It opens with the job's intent
 or the request's text; after that its owner, admins and the agent can write,
 on the job's or request's page or over the API, also from the owner's own
-agent. A message wakes the policy agent, and one to a request that was already
-answered opens it again. The agent may ask something back: the job or request
+agent. A message wakes the policy agent. One to a request that is done or
+declined opens it again; a lasting one stays in force while the agent looks at
+it again. The agent may ask something back: the job or request
 is then marked as waiting for a reply, its owner finds it at the top of the
-Policy agent page, and until the reply the agent cancels nothing because of that
-conversation. slaim sends no e-mail: one has to look, or have one's agent wait for
+Policy agent page. Until the reply the agent writes nothing more there, does
+not answer the request, and cancels nothing because of that conversation.
+slaim sends no e-mail: one has to look, or have one's agent wait for
 messages (`GET /api/messages`). After 20 messages from API tokens in a row a
 conversation goes on only when a person writes on the website, so that two
 agents do not talk for ever.
 
 A request can stay in force ("lasting"): the agent then sees it in every run
 until it ends, at a given time or because its user or an admin withdraws it
-on the Policy agent page. For rules that depend on the time, the agent
+on the Policy agent page. The agent itself ends it only for a policy, or for a
+later request of the same user or a message about that user's jobs or requests.
+slaim checks these as for cancelling, and that the agent did not already have
+the message when it answered the request.
+
+For rules that depend on the time, the agent
 schedules its own wake-ups; they are listed there too. It takes times as
 meant in the time zone of the head's process, unless the text says otherwise;
 set `TZ` for the service if that is not the team's.

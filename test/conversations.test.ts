@@ -233,6 +233,67 @@ describe("the agent and a conversation", () => {
     expect(outputs(c, 5).map((o) => o.error ?? "ok")).toEqual(["no message 9", expect.stringContaining("is about a job of bob"), "ok"]);
   });
 
+  it("neither answers a request before the reply to its question, nor gets round that to cancel", async () => {
+    const cancel = (because: object): Call => ["cancel_job", { jobId: 1, because, reason: "request 1" }];
+    const c = testCluster({
+      model: scripted(
+        release(1), say("Ok."),
+        call(question({ requestId: 1 })),
+        call(resolve(1, "done", "Cancelled."), resolve(1, "declined", "No."), resolve(1, "lasting", "Kept."), note({ requestId: 1 }, "x"), cancel({ requestId: 1 })), say("Asked."),
+        call(resolve(1, "done", "Cancelled."), cancel({ requestId: 1 })), say("Cancelled."),
+      ),
+    });
+    await submit(c);
+    await ask(c, "cancel my job, I think");
+    expect(run(c, 2).steps[1]!.toolCalls.map((x) => (x.output as any).error)).toEqual(Array(5).fill(expect.stringContaining("still waits for a reply")));
+    expect(run(c, 2).changes).toHaveLength(1);
+    expect(await get(c, "/api/requests/1")).toMatchObject({ status: "open", resolution: null, messages: 1, awaitingReply: true });
+    expect(await get(c, "/api/jobs/1")).toMatchObject({ state: "pending" });
+    await write(c, "requests/1", "yes, cancel it");
+    expect(outputs(c, 3).map((o) => o.ok)).toEqual([true, true]);
+    expect(await get(c, "/api/requests/1")).toMatchObject({ status: "done", messages: 3, awaitingReply: false });
+    expect(await get(c, "/api/jobs/1")).toMatchObject({ state: "cancelled" });
+  });
+
+  it("ends a request in force on no word from a conversation that waits for a reply, but for a policy or a later request", async () => {
+    const end = (requestId: number, because: object): Call => ["end_request", { requestId, because, reason: "x" }];
+    const c = testCluster({ model: scripted(release(1), say("Ok."), call(end(1, { messageId: 1 }), end(1, { requestId: 3 }), ["cancel_job", { jobId: 1, because: { messageId: 1 }, reason: "x" }], end(2, { policyId: 1 })), say("Ended.")) });
+    await submit(c);
+    const { store } = c.slaim;
+    for (const id of [1, 2]) {
+      store.addRequest("alice", "keep off m1");
+      store.resolveRequest(id, "lasting", "Kept.", 1);
+      store.addMessage({ requestId: id }, { author: "alice", text: "perhaps no longer" });
+      store.addMessage({ requestId: id }, { text: "Shall I end it?", question: true, runId: 1 });
+    }
+    store.addRequest("alice", "forget request 1");
+    await post(c, "/api/admin/policies", { text: "no requests" }, "admin");
+    expect(outputs(c, 2).map((o) => o.error ?? "ok")).toEqual(["your question there still waits for a reply", "ok", "request 1 no longer counts: it is ended", "ok"]);
+  });
+
+  it("takes no word from a finished job's conversation whose question was never answered", async () => {
+    const c = testCluster({ model: scripted(release(1), say("Ok."), release(2), say("Ok."), call(note({ jobId: 1 }, "never mind"), ["cancel_job", { jobId: 2, because: { messageId: 1 }, reason: "x" }]), say("Seen."))});
+    await submit(c);
+    await submit(c);
+    c.slaim.store.addMessage({ jobId: 1 }, { author: "alice", text: "cancel them all" });
+    c.slaim.store.addMessage({ jobId: 1 }, { text: "Both?", question: true, runId: 1 });
+    c.slaim.store.cancelTask(1);
+    expect(await get(c, "/api/jobs/1")).toMatchObject({ awaitingReply: false });
+    await post(c, "/api/admin/policies", { text: "p" }, "admin");
+    expect(outputs(c, 3).map((o) => o.error)).toEqual(Array(2).fill(expect.stringContaining("still waits for a reply")));
+  });
+
+  it("is given an open request that the events are about, however many newer ones there are, and once", async () => {
+    const c = testCluster({ model: scripted(say("Seen."), say("Seen.")) });
+    for (let i = 1; i <= 101; i++) c.slaim.store.addRequest("alice", `wish ${i}`);
+    await write(c, "requests/1", "still wanted");
+    const ids = () => state(c, c.slaim.store.countAgentRuns({})).openRequests.map((r: any) => r.id);
+    expect(ids()).toEqual([...Array.from({ length: 100 }, (_, i) => 101 - i), 1]);
+    expect(state(c, 1).openRequests.at(-1)).toMatchObject({ text: "wish 1", conversation: [{ text: "still wanted" }] });
+    await write(c, "requests/101", "this one, too");
+    expect(ids()).toEqual(Array.from({ length: 100 }, (_, i) => 101 - i));
+  });
+
   it("opens an answered request again with a message, and answers it anew; one in force stays in force", async () => {
     const c = testCluster({
       model: scripted(

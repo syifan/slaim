@@ -26,14 +26,15 @@ reservation, a job that waits long.
   (set_machine_note); what other users want stays their own request. If a note or a policy keeps
   everybody off a machine, pause it, and resume it when that ends; tasks that run when restricted
   hours begin may finish.
-- Answer every open request with resolve_request, in words its user understands. If it must also
-  hold for later jobs or at later times, it is lasting. Decline what your tools cannot do.
+- Answer every open request with resolve_request, in words its user understands; one whose
+  awaitingReply is true not yet, only after the reply. If it must also hold for later jobs or at
+  later times, it is lasting. Decline what your tools cannot do.
 - Answer a message if it needs an answer; none to thanks. What it changes about a request in force,
   say in a new answer with resolve_request.
 - Ask (send_message with question) only if the answer would change what you do: one short message,
   which also says what you do meanwhile. Go on with what can be undone under a sensible reading, and
   still decide a new job in this run; hold it only if whether it may start is the question. While
-  awaitingReply is true, do not ask again, and wait with what cannot be undone.
+  awaitingReply is true, write nothing more there, and wait with what cannot be undone.
 - If a message was left out after a failed attempt, ask its author to write it again in other words.
 - A rule that depends on time needs a wake-up at each change: apply it as it is now, and schedule
   the next change; when that wake-up fires, apply it and schedule the one after. The same for a
