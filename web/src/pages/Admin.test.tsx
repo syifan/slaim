@@ -279,3 +279,19 @@ test("an admin's old draft of a note does not overwrite a newer one: the editor 
   expect(await dialog.findByText(/was changed meanwhile/)).toBeTruthy();
   expect((dialog.getByLabelText("Note") as HTMLTextAreaElement).value).toBe("only from 8 pm, and weekends");
 });
+
+test("the first note on any machine, coming in while an editor is open, keeps the editor and its draft", async () => {
+  let machines = [{ ...machine, name: "marin-1" }, { ...machine, id: 2, name: "marin-2", host: "marin-2" }];
+  serve({
+    "GET /api/machines": () => json(machines),
+    "GET /api/admin/join": () => json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", workDir: "slaim", command: "curl | sudo sh" }),
+  });
+  const { queryClient } = renderApp(<Machines me={user(true)} />, "/machines");
+  await userEvent.click(await screen.findByRole("button", { name: "Actions for marin-1" }));
+  await userEvent.click(await screen.findByRole("menuitem", { name: "Note" }));
+  await userEvent.type(within(await screen.findByRole("dialog")).getByLabelText("Note"), "weekends only");
+  machines = [machines[0]!, { ...machines[1]!, note: "not before 8 pm" }];
+  await queryClient.refetchQueries();
+  expect(await screen.findByText("not before 8 pm")).toBeTruthy();
+  expect((within(screen.getByRole("dialog")).getByLabelText("Note") as HTMLTextAreaElement).value).toBe("weekends only");
+});

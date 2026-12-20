@@ -481,6 +481,31 @@ describe("the agent and a conversation", () => {
     expect(run(c, 4).steps[2]!.toolCalls[0]!.output).toMatchObject({ ok: true }); // the model has it in hand now
   });
 
+  it("cancels on the intent of a job not listed, without messages, only from the step after one that gave it", async () => {
+    const cancel = (jobId: number): Call => ["cancel_job", { jobId, because: { intent: true }, reason: "its intent" }];
+    const c = testCluster({
+      model: scripted(
+        call(cancel(1), cancel(2)),
+        call(["list_jobs", {}], ["query_job", { jobId: 2 }], cancel(1), cancel(2)),
+        call(cancel(1), cancel(2)), say("Cancelled."),
+      ),
+    });
+    // Behind the agent's back: no event is about them, and the state lists the newest 200.
+    for (let i = 1; i <= 202; i++) {
+      c.slaim.store.createJob({
+        user: "alice", name: `j${i}`, intent: i <= 2 ? "cancel it today" : "", priority: 0, os: null, arch: null, labels: [], token: `t${i}`, held: true, acceptsTasks: false,
+        tasks: [{ command: "x", env: {}, fingerprint: "x", cores: 1, memoryMb: 1, gpus: 0, diskMb: 0 }],
+      });
+    }
+    await post(c, "/api/admin/policies", { text: "p" }, "admin");
+    expect(state(c, 1)).toMatchObject({ unfinishedJobsNotListed: 2 });
+    const notShown = (id: number) => ({ ok: false, error: expect.stringContaining(`you have not been shown all that was said about job ${id}`) });
+    const [first, second, third] = run(c, 1).steps.map((s) => s.toolCalls.map((x) => x.output as any));
+    expect(first).toEqual([notShown(1), notShown(2)]);
+    expect(second!.slice(2)).toEqual([notShown(1), notShown(2)]); // given in this step: not yet seen
+    expect(third).toMatchObject([{ ok: true }, { ok: true }]);
+  });
+
   it("counts what a tool shows only from the next step, when the model has seen it", async () => {
     const queryJob: Call = ["query_job", { jobId: 1 }];
     const cancel: Call = ["cancel_job", { jobId: 1, because: { intent: true }, reason: "its intent" }];
@@ -737,7 +762,7 @@ describe("a message that the provider refuses", () => {
   });
 
   it("leaves it once its request, in force until then, has ended", async () => {
-    const answers = [call(resolve(1, "lasting", "Kept.")), say("Kept."), call(["end_request", { requestId: 1, because: { messageId: 2 }, reason: "forbidden" }]), new Error("down"), say("Undone.")];
+    const answers = [call(resolve(1, "lasting", "Kept.")), say("Kept."), call(["end_request", { requestId: 1, because: { messageId: 2 }, reason: "forbidden" }]), new Error("down"), call(["query_request", { requestId: 1 }]), say("Undone.")];
     const c = testCluster({ model: squeamish(answers, 4), agentRetry: NEVER });
     await ask(c, "x");
     await write(c, "requests/1", "forbidden");
@@ -746,6 +771,8 @@ describe("a message that the provider refuses", () => {
     expect(run(c, 3)).toMatchObject({ error: "content policy", events: [{ type: "request_ended" }] }); // given once, to undo it
     await again(c);
     expect(run(c, 4)).toMatchObject({ summary: "Undone." });
+    expect(outputs(c, 4)).toEqual([{ id: 1, user: "alice", status: "ended", submittedAt: expect.any(String), endsAt: null, text: expect.stringContaining("left out") }]);
+    expect(JSON.stringify(run(c, 4))).not.toMatch(/forbidden|Kept/);
   });
 });
 

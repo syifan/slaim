@@ -68,8 +68,8 @@ export const requestState = (store: Store, r: Request, about?: Concerned) => ({
   awaitingReply: r.awaitingReply,
 });
 
-/** A job as the agent sees it in lists. */
-const jobState = (j: JobSummary) => ({
+/** A job as the agent sees it in lists. Of one without messages that is all that was said: it is added to `shown`. */
+const jobState = (j: JobSummary, shown?: Set<string>) => (j.messages === 0 && shown?.add(key({ jobId: j.id })), {
   id: j.id,
   user: j.user,
   name: j.name,
@@ -176,7 +176,7 @@ export function snapshot(store: Store, about: Concerned = concernedWith()) {
     unfinishedJobs,
     unfinishedJobsNotListed: unfinishedJobs - [...jobs.values()].filter((j) => UNFINISHED_STATES.includes(j.state)).length,
     /** The newest of them, if there are many, and those that the events are about, finished or not. */
-    activeJobs: [...jobs.values()].map((j) => (about.jobs.has(j.id) ? concernedJob(store, j, about) : jobState(j))),
+    activeJobs: [...jobs.values()].map((j) => (about.jobs.has(j.id) ? concernedJob(store, j, about) : jobState(j, about.shown))),
     users: store.listUsers().map((u) => ({ login: u.login, isAdmin: u.isAdmin, quotaCores: u.quotaCores })),
     reservations: store.activeReservations().map((r) => ({
       id: r.id,
@@ -270,11 +270,10 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
   /**
    * Also before something that cannot be undone, on the word of a user: a
    * message if the run has not been shown all that was said there, which may
-   * have changed it. A job without messages has nothing but its intent, which
-   * is in the lists.
+   * have changed it. Of a job that is its intent, and its messages if it has any.
    */
   const unseen = (of: Subject): string | null => {
-    if (about.shown.has(key(of)) || ("jobId" in of && store.getJobSummary(of.jobId)!.messages === 0)) return null;
+    if (about.shown.has(key(of))) return null;
     return `you have not been shown all that was said about ${key(of)} in this run, which may have changed it: call ${"jobId" in of ? "query_job" : "query_request"} first`;
   };
 
@@ -324,7 +323,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       execute: async ({ user, afterId = 0 }) => ({
         /** On all pages together. */
         total: store.countJobs({ state: "unfinished", user }),
-        jobs: store.unfinishedJobsAfter(afterId, user, LISTED_JOBS).map(jobState),
+        jobs: store.unfinishedJobsAfter(afterId, user, LISTED_JOBS).map((j) => jobState(j, about.queried)),
       }),
     }),
     query_job: tool({

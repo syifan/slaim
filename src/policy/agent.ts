@@ -94,9 +94,9 @@ const ENDED_CHANGES = 50;
  * the request can no longer be withdrawn.
  */
 function endedRequests(store: Store, events: AgentEvent[], about: Concerned): string[] {
-  const ended = events.flatMap(({ id, event }) => {
+  const ended = events.flatMap(({ event }) => {
     const request = event.type === "request_ended" && store.getRequest(event.requestId);
-    return request ? { ...request, tried: store.wasTried(id) } : [];
+    return request ? { ...request, tried: !!about.requests.get(request.id) } : [];
   });
   if (ended.length === 0) return [];
   return [
@@ -131,8 +131,9 @@ function concerned(store: Store, events: AgentEvent[]): Concerned {
       about.jobs.set(event.jobId, (tried && finished) || (about.jobs.get(event.jobId) ?? false));
     }
     if ("requestId" in event) {
-      const answered = ["done", "declined"].includes(store.getRequest(event.requestId)?.status ?? "");
-      about.requests.set(event.requestId, (tried && answered) || (about.requests.get(event.requestId) ?? false));
+      // Only one that is open or in force can still be withdrawn.
+      const settled = !["open", "lasting"].includes(store.getRequest(event.requestId)?.status ?? "open");
+      about.requests.set(event.requestId, (tried && settled) || (about.requests.get(event.requestId) ?? false));
     }
   }
   return about;
