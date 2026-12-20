@@ -36,8 +36,8 @@ export interface ApiContext {
   policy: PolicyEngine;
   /** The model for these settings of a provider, or null without an API key. */
   agentModel: (settings: ProviderSettings) => LanguageModel | null;
-  /** Takes the policy agent's API keys out of what is returned. */
-  redact: Redact;
+  /** Takes the API keys the policy agent has at the time of this call out of what is returned. */
+  currentRedactor: () => Redact;
   headPublicKey: string;
   /** Directory of the built website; nothing is served if absent. */
   webDir?: string;
@@ -591,7 +591,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const section = c.req.param("section");
     if (!isSection(section) || !isProviderSection(section)) throw new HTTPException(404, { message: "nothing to test" });
     const model = ctx.agentModel(settings.get(section));
-    return c.json(model ? await testModel(model, ctx.redact) : { ok: false, error: "no API key is set" });
+    // Taken before the call: the keys may be replaced while it is under way.
+    const redact = ctx.currentRedactor();
+    return c.json(model ? await testModel(model, redact) : { ok: false, error: "no API key is set" });
   });
   app.get("/api/admin/audit", (c) => c.json(store.listAudit(limit(c, 200))));
 

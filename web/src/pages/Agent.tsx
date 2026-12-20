@@ -5,7 +5,7 @@ import { api, withQuery } from "../api/client.ts";
 import { useAction, useApiQuery, usePagedQuery } from "../api/hooks.ts";
 import type { AgentRequest, AgentRun, AgentStatus } from "../api/types.ts";
 import { runPath, RunState, WokenBy } from "../components/agent.tsx";
-import { Notice, Page, Section, StateChip } from "../components/bits.tsx";
+import { Notice, Page, QueryError, Section, StateChip } from "../components/bits.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { Pager, useLastPageAtMost } from "../components/marks.tsx";
 import { clock, count, when } from "../format.ts";
@@ -56,13 +56,17 @@ function Runs() {
 function Failing() {
   const status = useApiQuery<AgentStatus>("/api/agent/status");
   const failing = status.data?.failing;
-  if (!failing) return null;
   return (
-    <Notice tone="bad" title={`The policy agent has been failing since ${when(failing.since)}`}>
-      {failing.attempts === 1 ? "An attempt has" : `${count(failing.attempts)} attempts have`} failed, the latest with: {failing.error}
-      <br />
-      {failing.nextAttemptAt ? `It tries again at ${clock(failing.nextAttemptAt)}.` : "It is trying again now."} Nothing is lost: what it was asked waits until an attempt succeeds.
-    </Notice>
+    <>
+      <QueryError error={status.error} updatedAt={status.dataUpdatedAt} />
+      {failing && (
+        <Notice tone="bad" title={`The policy agent has been failing since ${when(failing.since)}`}>
+          {failing.attempts === 1 ? "An attempt has" : `${count(failing.attempts)} attempts have`} failed, the latest with: {failing.error}
+          <br />
+          {failing.nextAttemptAt ? `It tries again at ${clock(failing.nextAttemptAt)}.` : "It is trying again now."} Nothing is lost: what it was asked waits until an attempt succeeds.
+        </Notice>
+      )}
+    </>
   );
 }
 

@@ -1563,6 +1563,11 @@ export class Store {
     );
   }
 
+  /** All of them, oldest first. */
+  openRequests(): Request[] {
+    return this.all<Request>("SELECT * FROM requests WHERE status = 'open' ORDER BY id");
+  }
+
   resolveRequest(id: number, status: "done" | "declined", resolution: string, runId: number): boolean {
     return (
       this.run(
@@ -1728,16 +1733,27 @@ export class Store {
     ).map(this.toAgentLogEntry);
   }
 
-  /** The summary of the run that handled a request, and what all attempts at it changed. */
+  /**
+   * What the agent says about a request: what it changed in the runs that
+   * were given the request and in the one that answered it, which may have
+   * found it by itself; and the summary of the one that answered it, or if
+   * that failed afterwards, of the one that finished the work.
+   */
   agentAnswer(requestId: number): { agentSummary: string | null; agentChanges: AgentLogEntry[] } {
-    const events = "SELECT id FROM agent_events WHERE json_extract(event, '$.requestId') = ?";
-    const run = this.get<{ summary: string | null }>(
-      `SELECT summary FROM agent_runs WHERE id = (SELECT max(runId) FROM agent_events WHERE id IN (${events}))`, requestId,
-    );
+    const events = "SELECT id FROM agent_events WHERE json_extract(event, '$.requestId') = ?1";
+    const answering = "SELECT runId FROM requests WHERE id = ?1";
+    const { summary } = this.get<{ summary: string | null }>(
+      `SELECT coalesce(
+         (SELECT summary FROM agent_runs WHERE id = (${answering})),
+         (SELECT summary FROM agent_runs WHERE id = (SELECT max(runId) FROM agent_events WHERE id IN (${events})))
+       ) AS summary`,
+      requestId,
+    )!;
     const changes = this.all<Row>(
-      `SELECT * FROM agent_log WHERE runId IN (SELECT runId FROM agent_run_events WHERE eventId IN (${events})) ORDER BY id`, requestId,
+      `SELECT * FROM agent_log WHERE runId IN (SELECT runId FROM agent_run_events WHERE eventId IN (${events}) UNION ${answering}) ORDER BY id`,
+      requestId,
     );
-    return { agentSummary: run?.summary ?? null, agentChanges: changes.map(this.toAgentLogEntry) };
+    return { agentSummary: summary, agentChanges: changes.map(this.toAgentLogEntry) };
   }
 
   /** The columns of a run as listed: without what it was given, which may be long. */

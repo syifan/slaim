@@ -43,7 +43,7 @@ export function snapshot(store: Store) {
       constraints: { os: j.os, arch: j.arch, labels: j.labels },
       submittedAt: iso(j.createdAt),
     })),
-    users: store.listUsers().map((u) => ({ login: u.login, isAdmin: u.isAdmin, quotaCores: u.quotaCores })),
+    users: store.listUsers().map((u) => ({ login: u.login, quotaCores: u.quotaCores })),
     reservations: store.activeReservations().map((r) => ({
       id: r.id,
       machine: r.machine,
@@ -78,7 +78,8 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     store.transaction(() => {
       const detail = apply(redact(why));
       if (typeof detail === "string") return fail(detail);
-      store.logAgentAction(runId, action, redact(detail), redact(why));
+      // The details are numbers and names that exist in the database: no text of the model.
+      store.logAgentAction(runId, action, detail, redact(why));
       return { ok: true as const, ...detail };
     });
 

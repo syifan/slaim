@@ -48,19 +48,19 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
 
   const dispatcher = new Dispatcher(store, executor, config.publicUrl);
   const model = deps.agentModel ?? ((provider: ProviderSettings) => agentModel(provider));
-  const redact: Redact = (value) => redactor([settings.get("agent").apiKey, settings.get("agentBackup").apiKey])(value);
+  /** Takes out the API keys of this moment, also once they have been replaced. */
+  const currentRedactor = (): Redact => redactor([settings.get("agent").apiKey, settings.get("agentBackup").apiKey]);
   /** The agent with each provider that is set up, the main one first; none if that has no key. */
   const runners = (): AgentRunner[] => {
     const main = settings.get("agent");
     const backup = settings.get("agentBackup");
     if (!model(main)) return [];
-    // The keys of now: a run goes on with them if they are replaced meanwhile.
-    const redact = redactor([main.apiKey, backup.apiKey]);
+    const redact = currentRedactor();
     return [main, ...(backup.apiKey ? [backup] : [])].map((p) => (events, signal) =>
       runAgent(store, events, { model: model(p)!, provider: p.provider, modelName: modelName(p), maxSteps: main.maxSteps, redact, signal }),
     );
   };
-  const policy = new PolicyEngine(store, runners, () => dispatcher.schedule(), { redact, retry: deps.agentRetry });
+  const policy = new PolicyEngine(store, runners, () => dispatcher.schedule(), { redact: (value) => currentRedactor()(value), retry: deps.agentRetry });
   const monitor = new Monitor(store, executor, dispatcher, (e) => policy.emit(e), () => settings.get("monitor"));
   const auth = new Auth(store, config.auth, deps.fetch);
   // The cluster's use is recorded every few minutes, for the history on the Cluster page.
@@ -83,7 +83,7 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     monitor,
     policy,
     agentModel: model,
-    redact,
+    currentRedactor,
     headPublicKey: deps.headPublicKey,
     webDir: deps.webDir,
   });

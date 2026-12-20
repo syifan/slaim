@@ -1,6 +1,6 @@
 import type { AgentEvent, Store } from "../db.ts";
 import { INTERRUPTED } from "./agent.ts";
-import { wakesAgent, type PolicyEvent } from "./events.ts";
+import { redactEvent, wakesAgent, type PolicyEvent } from "./events.ts";
 import type { Redact } from "./redact.ts";
 
 /** One attempt at a batch of events with one provider; resolves to whether it succeeded. */
@@ -82,7 +82,7 @@ export class PolicyEngine {
   /** Records the event for the agent. While the agent is off, events are dropped. */
   emit(event: PolicyEvent): void {
     if (!wakesAgent(event) || !this.enabled) return;
-    this.store.addAgentEvent(this.redact(event));
+    this.store.addAgentEvent(redactEvent(event, this.redact));
     this.wake();
   }
 
@@ -117,9 +117,9 @@ export class PolicyEngine {
 
   /** Hands over the open requests: some may have come in while the agent was off. */
   private emitOpenRequests(): void {
-    for (const r of this.store.listRequests({ status: "open", limit: 1000 })) {
-      this.emit({ type: "request_submitted", requestId: r.id, user: r.user, text: r.text });
-    }
+    this.store.transaction(() => {
+      for (const r of this.store.openRequests()) this.emit({ type: "request_submitted", requestId: r.id, user: r.user, text: r.text });
+    });
   }
 
   private wake(): void {
@@ -129,32 +129,43 @@ export class PolicyEngine {
   private async drain(): Promise<void> {
     // Yield once, so events emitted together start in the same batch.
     await Promise.resolve();
-    while (!this.stopped) {
+    for (;;) {
       const { generation } = this;
-      const outcome = await this.runOnce();
-      if (outcome === "nothing to do") break;
-      if (outcome === "succeeded") this.failed = 0;
+      const next = this.next();
+      if (!next) break;
+      if (await this.run(next)) this.failed = 0;
       // Settings that changed during a failed run are tried without a pause.
       else if (generation === this.generation) await this.sleep(this.pauseAfterFailure());
     }
-    // In the same step as the last look at the events: one that comes later starts anew.
+    // No `await` since the look at the events that found none: one that comes from here on starts anew.
     this.running = null;
     this.reportIdle();
   }
 
-  private async runOnce(): Promise<"nothing to do" | "succeeded" | "failed"> {
-    this.attempt = new AbortController();
+  /** The next attempt, or null if there is nothing to do; a look at the events that fails counts as a failed attempt. */
+  private next(): ((signal: AbortSignal) => Promise<boolean>) | null {
+    if (this.stopped) return null;
     try {
       const runners = this.agent();
       const events = runners.length > 0 ? this.store.takeAgentEvents(BATCH) : [];
-      if (events.length === 0) return "nothing to do";
-      const provider = Math.floor(this.failed / (this.retry.pausesMs.length + 1));
-      const ok = await runners[provider]!(events, this.attempt.signal);
+      if (events.length === 0) return null;
+      const runner = runners[Math.floor(this.failed / (this.retry.pausesMs.length + 1))]!;
+      return (signal) => runner(events, signal);
+    } catch (e) {
+      return () => Promise.reject(e);
+    }
+  }
+
+  /** Makes one attempt; returns whether it succeeded. */
+  private async run(attempt: (signal: AbortSignal) => Promise<boolean>): Promise<boolean> {
+    this.attempt = new AbortController();
+    try {
+      const ok = await attempt(this.attempt.signal);
       this.onChange();
-      return ok ? "succeeded" : "failed";
+      return ok;
     } catch (e) {
       console.error("policy agent run failed:", e);
-      return "failed";
+      return false;
     } finally {
       this.attempt = null;
     }

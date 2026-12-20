@@ -16,6 +16,9 @@ export const workDirSchema = z
   .regex(/^[\w.-]+(\/[\w.-]+)*$/, "must be a relative path of letters, digits, '.', '_' and '-'")
   .refine((p) => p.split("/").every((s) => s !== "." && s !== ".."), { message: "must not contain . or .. segments" });
 
+/** Keys are blanked out of what is stored and shown; a shorter one would take ordinary words with it. */
+const MIN_KEY_LENGTH = 8;
+
 /** Where a model of the policy agent is and how to reach it: the same fields for the main and the backup provider. */
 const providerFields = {
   provider: z.enum(["openai", "anthropic"]).default("openai"),
@@ -24,7 +27,7 @@ const providerFields = {
   /** Another server that speaks the provider's API, e.g. an OpenAI-compatible one. */
   baseURL: z.url().optional(),
   /** Never sent back to a client: see `providerView`. */
-  apiKey: z.string().min(1).optional(),
+  apiKey: z.string().min(MIN_KEY_LENGTH, `an API key has at least ${MIN_KEY_LENGTH} characters`).optional(),
 };
 const withModel = <T extends z.ZodType<{ provider: string; model?: string | undefined }>>(schema: T) =>
   schema.refine((a) => a.provider === "openai" || a.model !== undefined, { message: "a model is required for this provider", path: ["model"] });

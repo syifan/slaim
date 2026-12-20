@@ -3,7 +3,9 @@ export type Redact = <T>(value: T) => T;
 
 /**
  * Replaces every one of `keys` by "[API key]" in a text, and in all texts
- * of an object or list (property names included).
+ * of an object or list, property names included. So it is for free text and
+ * for what goes in and out of tools, whose shape nothing depends on; of our
+ * own records, give it the fields that hold text, not the whole record.
  */
 export function redactor(keys: (string | undefined)[]): Redact {
   // The longest first: a key may contain another one.

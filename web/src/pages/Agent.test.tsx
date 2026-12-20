@@ -48,6 +48,8 @@ test("the runs about one job can be opened by address, and all shown again", asy
 test("a failing agent is reported, with since when and the next attempt", async () => {
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: { enabled: true, failing: { since: 1_800_000_000_000, attempts: 4, error: "401 wrong key", nextAttemptAt: 1_800_000_600_000 } } satisfies AgentStatus },
+    "GET /api/requests?limit=50": { body: [] },
+    "GET /api/agent/runs?limit=20": { body: [] },
   }));
   renderApp(<Agent agentEnabled />, "/agent");
   const notice = await screen.findByRole("alert");
@@ -85,14 +87,55 @@ test("a run's page has everything: what it was given, its steps and changes; lon
   expect(screen.getByText(/mmmm/)).toBeTruthy();
 });
 
+const failed = { status: 403, body: { error: "out of order" } };
+const failing = { body: { enabled: true, failing: { since: 1, attempts: 2, error: "provider down", nextAttemptAt: null } } satisfies AgentStatus };
+
+test("whether the agent is failing is not passed over when it cannot be read; what was known stays", async () => {
+  const routes: Parameters<typeof fakeFetch>[0] = {
+    "GET /api/agent/status": failed,
+    "GET /api/requests?limit=50": { body: [] },
+    "GET /api/agent/runs?limit=20": { body: [] },
+  };
+  vi.stubGlobal("fetch", fakeFetch(routes));
+  const { queryClient } = renderApp(<Agent agentEnabled />, "/agent");
+  expect((await screen.findByText("Could not load")).closest("[role=alert]")!.textContent).toContain("out of order");
+  routes["GET /api/agent/status"] = failing;
+  await queryClient.invalidateQueries();
+  expect(await screen.findByText(/latest with: provider down/)).toBeTruthy();
+  expect(screen.queryByText("Could not load")).toBeNull();
+  routes["GET /api/agent/status"] = failed;
+  await queryClient.invalidateQueries();
+  expect(await screen.findByText("Could not refresh")).toBeTruthy();
+  expect(screen.getByText(/latest with: provider down/)).toBeTruthy();
+});
+
+const one = { cores: 1, memoryMb: 512, gpus: 0, diskMb: 0 };
+const jobRoute = { body: { id: 7, user: "me", name: "sweep", state: "pending", intent: "", priority: 0, taskResources: { min: one, max: one }, coresInUse: 0, os: null, arch: null, labels: [], held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, createdAt: 1, taskCounts: { pending: 1 } } };
+const openJob = () => renderApp(<JobDetail id="7" me={{ login: "me", isAdmin: false, quotaCores: null, createdAt: 0 }} />, "/jobs/7");
+const agentSection = async () => within((await screen.findByRole("heading", { name: "Policy agent" })).closest("section") as HTMLElement);
+
 test("a job's page links to the runs about it", async () => {
-  const one = { cores: 1, memoryMb: 512, gpus: 0, diskMb: 0 };
-  vi.stubGlobal("fetch", fakeFetch({
-    "GET /api/jobs/7": { body: { id: 7, user: "me", name: "sweep", state: "pending", intent: "", priority: 0, taskResources: { min: one, max: one }, coresInUse: 0, os: null, arch: null, labels: [], held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, createdAt: 1, taskCounts: { pending: 1 } } },
-    "GET /api/agent/runs?job=7&limit=5": { body: [run(3)], total: 9 },
-  }));
-  renderApp(<JobDetail id="7" me={{ login: "me", isAdmin: false, quotaCores: null, createdAt: 0 }} />, "/jobs/7");
-  const section = (await screen.findByRole("heading", { name: "Policy agent" })).closest("section") as HTMLElement;
-  await waitFor(() => expect(within(section).getByRole("link", { name: "Run #3" }).getAttribute("href")).toBe("/agent/runs/3"));
-  expect(within(section).getByRole("link", { name: "All 9 runs" }).getAttribute("href")).toBe("/agent?job=7");
+  vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs/7": jobRoute, "GET /api/agent/runs?job=7&limit=5": { body: [run(3)], total: 9 } }));
+  openJob();
+  const section = await agentSection();
+  expect(section.getByRole("link", { name: "Run #3" }).getAttribute("href")).toBe("/agent/runs/3");
+  expect(section.getByRole("link", { name: "All 9 runs" }).getAttribute("href")).toBe("/agent?job=7");
+});
+
+test("a job's page says when its runs cannot be read, and leaves the section out only when there are none", async () => {
+  const path = "GET /api/agent/runs?job=7&limit=5";
+  const routes: Parameters<typeof fakeFetch>[0] = { "GET /api/jobs/7": jobRoute, [path]: failed };
+  vi.stubGlobal("fetch", fakeFetch(routes));
+  const { queryClient } = openJob();
+  expect(await (await agentSection()).findByText("Could not load")).toBeTruthy();
+  routes[path] = { body: [run(3)] };
+  await queryClient.invalidateQueries();
+  expect(await screen.findByText("Run #3")).toBeTruthy();
+  routes[path] = failed;
+  await queryClient.invalidateQueries();
+  expect(await (await agentSection()).findByText("Could not refresh")).toBeTruthy();
+  expect(screen.getByText("Run #3")).toBeTruthy();
+  routes[path] = { body: [] };
+  await queryClient.invalidateQueries();
+  await waitFor(() => expect(screen.queryByRole("heading", { name: "Policy agent" })).toBeNull());
 });

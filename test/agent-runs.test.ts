@@ -93,6 +93,33 @@ describe("events that wait for the agent", () => {
     expect(shown(model, 1)).toContain("three");
   });
 
+  it("start a run also when they come just as the last one found nothing more to do", async () => {
+    const c = testCluster({ model: scripted(say("First."), say("Second.")) });
+    const { store, policy } = c.slaim;
+    const take = store.takeAgentEvents.bind(store);
+    let late = false;
+    store.takeAgentEvents = (limit) => {
+      const events = take(limit);
+      if (events.length === 0 && !late) {
+        late = true;
+        queueMicrotask(() => policy.emit({ type: "policy_changed" }));
+      }
+      return events;
+    };
+    await ask(c, "please");
+    await vi.waitFor(async () => expect(await runs(c)).toMatchObject([{ summary: "Second.", events: [{ type: "policy_changed" }] }, { summary: "First." }]));
+  });
+
+  it("include every open request when the agent is turned on, the oldest first", async () => {
+    const model = scripted(say("Looked."));
+    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
+    for (let i = 0; i < 1005; i++) c.slaim.store.addRequest("alice", `wish ${i}`);
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: MAIN_KEY });
+    await vi.waitFor(async () => expect((await runs(c)).at(-1)).toMatchObject({ summary: "Looked." }));
+    expect((await runs(c)).at(-1).events.map((e: any) => e.requestId)).toEqual(Array.from({ length: 100 }, (_, i) => i + 1));
+    expect(c.slaim.store.takeAgentEvents(10_000).map((e) => (e.event as any).requestId)).toEqual(Array.from({ length: 905 }, (_, i) => i + 101));
+  });
+
   it("are not recorded while the agent is off; those that waited when it was turned off wait on", async () => {
     const model = scripted(new Error("down"), say("Done."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
@@ -140,6 +167,17 @@ describe("a failed attempt", () => {
     await ask(c, "another");
     await c.slaim.policy.idle();
     expect(shown(model, before)).not.toContain("Changes already made");
+  });
+
+  it("does not hide the run that answered a request it was not given", async () => {
+    const c = testCluster({ model: scripted(call(["query_state", {}], ["set_user_quota", { user: "bob", maxCores: 4, reason: "asked" }], ["resolve_request", { requestId: 1, status: "done", reason: "limited" }]), say("Found a request.")) });
+    c.slaim.store.addRequest("alice", "limit bob"); // no event
+    await c.api("admin", "POST", "/api/admin/policies", { text: "p" });
+    await c.slaim.policy.idle();
+    const request = (await c.api("alice", "GET", "/api/requests/1")).body;
+    expect(request).toMatchObject({ status: "done", agentSummary: "Found a request." });
+    expect(request.agentChanges.map((x: any) => x.action)).toEqual(["set_user_quota", "resolve_request"]);
+    expect((await runs(c, "?request=1")).map((r) => r.id)).toEqual([1]);
   });
 
   it("goes three times to the main provider, then three to the backup, then around again, until one recovers", async () => {
@@ -227,14 +265,14 @@ describe("a failed attempt", () => {
 
   it("is also one that used up its steps, or whose answer was cut off", async () => {
     const c = testCluster({
-      model: scripted(call(["query_state", {}]), { ...say("The pol"), finishReason: { unified: "length" as const, raw: undefined } as any }, say("Done.")),
+      model: scripted(call(["query_state", {}]), { ...say("The pol"), finishReason: { unified: "length" as const, raw: undefined } as any }, { ...say("Hm"), finishReason: { unified: "other" as const, raw: "?" } as any }, say("Done.")),
       agentRetry: AT_ONCE,
     });
     await c.api("admin", "PUT", `${SETTINGS}/agent`, { maxSteps: 1 });
     await ask(c, "please");
-    await vi.waitFor(async () => expect(await runs(c)).toHaveLength(3));
+    await vi.waitFor(async () => expect(await runs(c)).toHaveLength(4));
     await c.slaim.policy.idle();
-    expect((await runs(c)).map((r) => r.error)).toEqual([null, "The model's answer was cut off (length).", "The agent was not done after 1 steps, the most a run may take."]);
+    expect((await runs(c)).map((r) => r.error)).toEqual([null, "The model did not finish its answer (reason given: other).", "The model did not finish its answer (reason given: length).", "The agent was not done after 1 steps, the most a run may take."]);
   });
 
   it("is one whose steps could not be recorded", async () => {
@@ -325,6 +363,7 @@ describe("the record of a run", () => {
       say(`Summary with ${leak}`),
     );
     const c = await twoProviders(main, scripted());
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { model: `model-${MAIN_KEY}` }); // typed into the wrong field
     await c.api("alice", "POST", "/api/jobs", job(1));
     const { token } = c.slaim.store.getJob(1)!;
     await ask(c, `my text has ${leak}`);
@@ -338,8 +377,27 @@ describe("the record of a run", () => {
     ]);
     expect(seen).toContain("because [API key] and [API key]");
     expect(seen).toContain("Summary with [API key] and [API key]");
+    expect(seen).toContain('"model":"model-[API key]"');
     for (const secret of [MAIN_KEY, BACKUP_KEY, token]) expect(seen).not.toContain(secret);
     expect(redactor(["ab", "abc", undefined, ""])({ abc: ["xabcx", 1, null] })).toEqual({ "[API key]": ["x[API key]x", 1, null] });
+  });
+
+  it.each(["toolCalls", "requestId", "request_submitted", "set_user_quota", "maxCores"])("keeps its shape when a key is the word %s", async (key) => {
+    const model = scripted(call(["set_user_quota", { user: "bob", maxCores: 4, reason: `for ${key}` }], ["resolve_request", { requestId: 1, status: "done", reason: "ok" }]), say("Done."));
+    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: key });
+    await ask(c, `about ${key}`);
+    await c.slaim.policy.idle();
+    const run = (await c.api("bob", "GET", "/api/agent/runs/1")).body;
+    expect(run).toMatchObject({
+      summary: "Done.",
+      error: null,
+      events: [{ type: "request_submitted", requestId: 1, user: "alice", text: "about [API key]" }],
+      changes: [{ action: "set_user_quota", detail: { user: "bob", maxCores: 4 }, reason: "for [API key]" }, { action: "resolve_request" }],
+      steps: [{ step: 1, inputTokens: 100, toolCalls: [{ tool: "set_user_quota" }, { tool: "resolve_request" }] }, { step: 2, text: "Done.", toolCalls: [] }],
+    });
+    expect(run.steps[0].toolCalls[0].input.reason).toBe("for [API key]");
+    expect(await runs(c, "?request=1")).toHaveLength(1);
   });
 
   it("stays of a moderate size with 200 machines and 200 unfinished jobs", async () => {

@@ -61,15 +61,18 @@ function prompt(store: Store, events: AgentEvent[]): string {
   ].join("\n");
 }
 
-/** The tool calls of one step, each with what came back. */
-function toolCalls(content: ContentPart<ToolSet>[]): AgentToolCall[] {
+/** The tool calls of one step, each with what came back, without API keys. */
+function toolCalls(content: ContentPart<ToolSet>[], tools: ToolSet, redact: Redact): AgentToolCall[] {
   return content
     .filter((part) => part.type === "tool-call")
-    .map(({ toolCallId, toolName: tool, input }) => {
+    .map(({ toolCallId, toolName, input: given }) => {
+      // The model may also have asked for a tool that does not exist.
+      const tool = Object.hasOwn(tools, toolName) ? toolName : redact(toolName);
+      const input = redact(given);
       const result = content.find((part) => (part.type === "tool-result" || part.type === "tool-error") && part.toolCallId === toolCallId);
-      if (result?.type === "tool-result") return { tool, input, output: result.output };
+      if (result?.type === "tool-result") return { tool, input, output: redact(result.output) };
       const error = result?.type === "tool-error" ? result.error : "no result";
-      return { tool, input, error: error instanceof Error ? error.message : String(error) };
+      return { tool, input, error: redact(error instanceof Error ? error.message : String(error)) };
     });
 }
 
@@ -93,8 +96,9 @@ export interface AgentOptions {
 export async function runAgent(store: Store, events: AgentEvent[], options: AgentOptions): Promise<boolean> {
   const { model, provider, modelName, maxSteps, redact, signal } = options;
   const text = prompt(store, events);
-  const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider, model: modelName, instructions: redact(INSTRUCTIONS), prompt: redact(text) });
+  const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: redact(provider), model: redact(modelName), instructions: redact(INSTRUCTIONS), prompt: redact(text) });
 
+  const tools = agentTools(store, runId, redact, signal);
   let steps = 0;
   let unrecorded: unknown;
   // Also for a model that does not heed the signal: whatever it answers later, the tools refuse and no step is recorded.
@@ -106,7 +110,7 @@ export async function runAgent(store: Store, events: AgentEvent[], options: Agen
         model,
         instructions: INSTRUCTIONS,
         prompt: text,
-        tools: agentTools(store, runId, redact, signal),
+        tools,
         // Nobody sees an answer past a step that could not be recorded: no more steps then.
         stopWhen: [isStepCount(maxSteps), () => unrecorded !== undefined],
         abortSignal: signal,
@@ -115,7 +119,13 @@ export async function runAgent(store: Store, events: AgentEvent[], options: Agen
         onStepEnd: ({ text, content, usage }) => {
           if (signal.aborted) return;
           try {
-            store.addAgentStep(runId, redact({ step: ++steps, text, toolCalls: toolCalls(content), inputTokens: usage.inputTokens ?? null, outputTokens: usage.outputTokens ?? null }));
+            store.addAgentStep(runId, {
+              step: ++steps,
+              text: redact(text),
+              toolCalls: toolCalls(content, tools, redact),
+              inputTokens: usage.inputTokens ?? null,
+              outputTokens: usage.outputTokens ?? null,
+            });
           } catch (e) {
             unrecorded = e; // the SDK ignores what a callback throws
           }
@@ -124,7 +134,7 @@ export async function runAgent(store: Store, events: AgentEvent[], options: Agen
     ]);
     if (unrecorded !== undefined) throw unrecorded;
     if (result.finishReason === "tool-calls") throw new Error(`The agent was not done after ${maxSteps} steps, the most a run may take.`);
-    if (["length", "content-filter", "error"].includes(result.finishReason)) throw new Error(`The model's answer was cut off (${result.finishReason}).`);
+    if (result.finishReason !== "stop") throw new Error(`The model did not finish its answer (reason given: ${result.finishReason}).`);
     store.finishAgentRun(runId, { summary: redact(result.text) });
     return true;
   } catch (e) {

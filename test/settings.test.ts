@@ -101,7 +101,14 @@ describe("the policy agent's API key", () => {
     // The head itself has it.
     expect(c.slaim.settings.get("agent").apiKey).toBe(KEY);
     // A short key shows nothing of itself.
-    expect((await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: "short" })).body.agent.apiKeyHint).toBe("****");
+    expect((await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: "shortish" })).body.agent.apiKeyHint).toBe("****");
+    // One that could be part of ordinary text is refused, without repeating it.
+    for (const section of ["agent", "agentBackup"]) {
+      const refused = await c.api("admin", "PUT", `${SETTINGS}/${section}`, { apiKey: "shorter" });
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toContain("an API key has at least 8 characters");
+      expect(refused.body.error).not.toContain("shorter");
+    }
   });
 
   it("turns the agent on and off as it is set and removed, without a restart", async () => {
@@ -297,6 +304,24 @@ describe("where the policy agent's key can end up", () => {
     // Any user can read the runs.
     const seen = JSON.stringify([tested, run, (await c.api("alice", "GET", "/api/agent/runs")).body, (await c.api("alice", "GET", "/api/requests/1")).body, logged.map(String)]);
     expect(seen).not.toContain(KEY);
+  });
+
+  it.each([["replaced", "sk-new-0123456789"], ["removed", null]])("is taken out of a test's error also when it was %s during the test", async (_, next) => {
+    let fail!: () => void;
+    const hanging = new Promise<void>((r) => (fail = r));
+    const model = new MockLanguageModelV4({
+      doGenerate: async () => {
+        await hanging;
+        throw new Error(`Incorrect API key provided: ${KEY}`);
+      },
+    });
+    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: KEY });
+    const test = c.api("admin", "POST", `${SETTINGS}/agent/test`);
+    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: next });
+    fail();
+    expect((await test).body).toEqual({ ok: false, error: "Incorrect API key provided: [API key]" });
   });
 
   it.each([

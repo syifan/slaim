@@ -237,14 +237,15 @@ function Inputs({ path }: { path: string }) {
   );
 }
 
-/** The policy agent's latest runs about this job; nothing if there are none. */
+/** The policy agent's latest runs about this job; nothing while they load first, or if there are none. */
 function AgentRuns({ jobId }: { jobId: number }) {
   const runs = usePagedQuery<AgentRun>(withQuery("/api/agent/runs", { job: jobId, limit: 5 }), { poll: POLL.slow });
-  if (!runs.data?.total) return null;
+  if (!runs.error && !runs.data?.total) return null;
   return (
     <Section title="Policy agent" hint="Runs about this job: what the agent decided, and why.">
+      <QueryError error={runs.error} updatedAt={runs.dataUpdatedAt} />
       <div className="rule-list">
-        {runs.data.items.map((r) => (
+        {runs.data?.items.map((r) => (
           <div key={r.id}>
             <Group justify="space-between" gap="xs">
               <Link href={runPath(r.id)}>Run #{r.id}</Link>
@@ -254,7 +255,7 @@ function AgentRuns({ jobId }: { jobId: number }) {
           </div>
         ))}
       </div>
-      {runs.data.total > runs.data.items.length && <Link href={`/agent?job=${jobId}`}>All {count(runs.data.total)} runs</Link>}
+      {runs.data && runs.data.total > runs.data.items.length && <Link href={`/agent?job=${jobId}`}>All {count(runs.data.total)} runs</Link>}
     </Section>
   );
 }
