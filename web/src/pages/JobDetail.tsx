@@ -6,6 +6,7 @@ import { POLL, useAction, useApiQuery, usePagedQuery } from "../api/hooks.ts";
 import type { FailureGroup, FileEntry, Job, JobProgress, Task, TaskState, User } from "../api/types.ts";
 import { QueryError, Section, StateChip } from "../components/bits.tsx";
 import { FinishedBars } from "../components/charts.tsx";
+import { CancelTask } from "../components/CancelTask.tsx";
 import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
@@ -72,7 +73,7 @@ function useTaskParams(job: Job | undefined) {
 
 type Params = ReturnType<typeof useTaskParams>;
 
-function Tasks({ job, p, groups }: { job: Job; p: Params; groups: FailureGroup[] }) {
+function Tasks({ job, p, groups, mayChange }: { job: Job; p: Params; groups: FailureGroup[]; mayChange: boolean }) {
   const filter = TASK_FILTERS.find((f) => f.value === p.filter)!;
   const finishedOnly = p.filter === "failed" || p.filter === "succeeded" || p.filter === "cancelled";
   const path = withQuery(`/api/jobs/${job.id}/tasks`, {
@@ -142,6 +143,7 @@ function Tasks({ job, p, groups }: { job: Job; p: Params; groups: FailureGroup[]
           { header: "Peak mem", align: "right", nowrap: true, cell: (t) => t.peakMemoryMb != null && size(t.peakMemoryMb) },
           { header: "Ran for", align: "right", nowrap: true, cell: (t) => t.startedAt && duration((t.finishedAt ?? Date.now()) - t.startedAt) },
           { header: "Finished", nowrap: true, cell: (t) => <span className="muted">{ago(t.finishedAt)}</span> },
+          ...(mayChange ? [{ header: "", align: "right" as const, cell: (t: Task) => <CancelTask task={t} /> }] : []),
         ]}
         footer={tasks.data && <Pager page={p.page} pageSize={PAGE_SIZE} total={tasks.data.total} loading={tasks.isPlaceholderData} onChange={(page) => p.set({ page: page > 1 ? String(page) : null })} />}
       />
@@ -338,7 +340,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
             <QueryError error={progress.error} updatedAt={progress.data && progress.dataUpdatedAt} />
             {progress.data && <FinishedBars buckets={progress.data.finished} bucketMs={progress.data.bucketMs} />}
           </section>
-          <Tasks job={j} p={p} groups={progress.data?.failureGroups ?? []} />
+          <Tasks job={j} p={p} groups={progress.data?.failureGroups ?? []} mayChange={mayChange} />
         </div>
         <div>
           {progress.data && <Failures progress={progress.data} counts={c} p={p} />}
@@ -346,7 +348,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
           <Inputs path={path} />
         </div>
       </div>
-      {p.openTask !== null && <TaskModal taskId={p.openTask} onClose={() => p.set({ task: null })} />}
+      {p.openTask !== null && <TaskModal taskId={p.openTask} mayChange={mayChange} onClose={() => p.set({ task: null })} />}
     </Stack>
   );
 }

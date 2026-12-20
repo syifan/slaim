@@ -258,6 +258,58 @@ test("an idle open job can be closed or cancelled by its owner; closing asks fir
   expect(screen.queryByText(/open for more tasks/)).toBeNull();
 });
 
+test("a task that is not finished can be cancelled from the list and from its page, after asking", async () => {
+  let tasks = [task(1, { state: "running", machine: "m1" }), task(2, {}), task(3, { state: "lost" }), task(4, { state: "succeeded", machine: "m1" }), task(5, { state: "cancelled" })];
+  const { fetch } = serve(() => job({ running: 1, pending: 1, lost: 1, succeeded: 1, cancelled: 1 }), () => ({ body: tasks }));
+  const listed = fetch.getMockImplementation()!;
+  const posts: string[] = [];
+  let answer: Task["state"] = "cancelled";
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const [, id, cancel] = /^\/api\/tasks\/(\d+)(\/cancel)?$/.exec(String(input)) ?? [];
+    if (!id) return listed(input);
+    if (cancel) {
+      posts.push(`${init?.method} ${String(input)}`);
+      tasks = tasks.map((t) => (t.id === Number(id) ? { ...t, state: answer } : t));
+    }
+    return new Response(JSON.stringify(tasks.find((t) => t.id === Number(id))));
+  });
+  const { unmount } = renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
+  await userEvent.click(await screen.findByRole("button", { name: "Cancel task 1" }));
+  expect(screen.getAllByRole("button", { name: /^Cancel task / }).map((b) => b.getAttribute("aria-label"))).toEqual(["Cancel task 1", "Cancel task 2", "Cancel task 3"]);
+
+  // Only the question opens, not the task's page, and nothing is sent before the answer.
+  const dialog = await screen.findByRole("dialog");
+  expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  expect(dialog.textContent).toContain("It is killed");
+  expect(posts).toEqual([]);
+  await userEvent.click(within(dialog).getByRole("button", { name: "Cancel task" }));
+  expect(await screen.findByText("Task #1 cancelled")).toBeTruthy();
+  expect(posts).toEqual(["POST /api/tasks/1/cancel"]);
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel task 1" })).toBeNull());
+
+  // From the task's page; this one finishes before the request arrives.
+  answer = "succeeded";
+  await userEvent.click(screen.getByRole("button", { name: "2" }));
+  const page = await screen.findByRole("dialog", { name: "Task #2" });
+  await userEvent.click(await within(page).findByRole("button", { name: "Cancel task 2" }));
+  const question = await screen.findByRole("dialog", { name: "Cancel task #2" });
+  const layer = (dialog: HTMLElement) => Number(dialog.closest<HTMLElement>(".mantine-Modal-root")!.style.getPropertyValue("--mb-z-index"));
+  expect(layer(question)).toBeGreaterThan(layer(page)); // not hidden behind the task's page
+  await userEvent.click(within(question).getByRole("button", { name: "Cancel task" }));
+  expect(await screen.findByText("Task #2 had already succeeded")).toBeTruthy();
+  await waitFor(() => expect(within(page).queryByRole("button", { name: "Cancel task 2" })).toBeNull());
+  unmount();
+
+  // Not for other users, but for admins.
+  const theirs = renderApp(<JobDetail id="1" me={{ ...me, login: "other" }} />, "/jobs/1?task=3");
+  expect(await screen.findByText("./sim 3", { selector: "td *" })).toBeTruthy();
+  expect(await screen.findByText("Peak memory")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Cancel task 3" })).toBeNull();
+  theirs.unmount();
+  renderApp(<JobDetail id="1" me={{ ...me, login: "root", isAdmin: true }} />, "/jobs/1");
+  expect(await screen.findByRole("button", { name: "Cancel task 3" })).toBeTruthy();
+});
+
 test("only an open job offers Close, and only to those who may", async () => {
   serve(() => job({ running: 1 }), () => ({ body: [] }));
   const fixed = renderApp(<JobDetail id="1" me={me} />, "/jobs/1");

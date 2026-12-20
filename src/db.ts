@@ -240,6 +240,7 @@ export interface Job {
   labels: string[];
   token: string;
   held: boolean;
+  /** The job as a whole was cancelled. Its state is also `cancelled` if each of its tasks was. */
   cancelled: boolean;
   /** Tasks may be added: it was submitted as open, and neither closed nor cancelled since. */
   acceptsTasks: boolean;
@@ -587,13 +588,13 @@ const UNFINISHED = `cancelled = 0 AND (acceptsTasks = 1 OR ${has(LIVE)})`;
 
 /** Each job state, and group of them, in SQL; the same rules as `Store.summarize`. */
 const JOB_STATE_SQL: Record<JobFilterState, string> = {
-  cancelled: "cancelled = 1",
+  cancelled: `(cancelled = 1 OR (acceptsTasks = 0 AND ${has("('cancelled')")} AND NOT ${has("('pending', 'lost', 'running', 'succeeded', 'failed')")}))`,
   running: `cancelled = 0 AND ${has("('running')")}`,
   held: `cancelled = 0 AND held = 1 AND NOT ${has("('running')")} AND ${has(WAITING)}`,
   pending: `cancelled = 0 AND held = 0 AND NOT ${has("('running')")} AND ${has(WAITING)}`,
   idle: `cancelled = 0 AND acceptsTasks = 1 AND NOT ${has(LIVE)}`,
   failed: `cancelled = 0 AND acceptsTasks = 0 AND NOT ${has(LIVE)} AND ${has("('failed')")}`,
-  succeeded: `cancelled = 0 AND acceptsTasks = 0 AND NOT ${has(LIVE)} AND NOT ${has("('failed')")}`,
+  succeeded: `cancelled = 0 AND acceptsTasks = 0 AND NOT ${has(LIVE)} AND NOT ${has("('failed')")} AND (${has("('succeeded')")} OR NOT ${has("('cancelled')")})`,
   unfinished: UNFINISHED,
   finished: `NOT (${UNFINISHED})`,
   failures: has("('failed')"),
@@ -941,7 +942,9 @@ export class Store {
     else if (taskCounts.running) state = "running";
     else if (waiting) state = job.held ? "held" : "pending";
     else if (job.acceptsTasks) state = "idle";
-    else state = taskCounts.failed ? "failed" : "succeeded";
+    else if (taskCounts.failed) state = "failed";
+    // Every task was cancelled on its own. Without any task, the job succeeded.
+    else state = taskCounts.cancelled && !taskCounts.succeeded ? "cancelled" : "succeeded";
     const { token: _token, ...rest } = job;
     const coresInUse = byState.find((r) => r.state === "running")?.cores ?? 0;
     return { ...rest, state, taskCounts, taskResources: resourceRange(byState), coresInUse };
@@ -1033,6 +1036,19 @@ export class Store {
         `UPDATE tasks SET state = 'cancelled', finishedAt = ? WHERE jobId = ? AND state IN ('pending', 'lost', 'running')`,
         now, id,
       );
+    });
+  }
+
+  /**
+   * Cancels one task, if it is not finished: it will not run, or not again,
+   * and a running attempt gets a pending kill. The rest of the job goes on.
+   */
+  cancelTask(id: number): void {
+    this.transaction(() => {
+      const t = this.getTask(id);
+      if (!t) return;
+      if (t.state === "running") this.addKill(t.machine!, runDir(this.getJob(t.jobId)!, t));
+      this.run(`UPDATE tasks SET state = 'cancelled', finishedAt = ? WHERE id = ? AND state IN ${LIVE}`, Date.now(), id);
     });
   }
 

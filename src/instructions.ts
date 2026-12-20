@@ -118,7 +118,7 @@ start with none:
 - An open job without waiting or running tasks is \`idle\`: unfinished, but
   it uses nothing. \`acceptsTasks\` in the job says whether it is open.
 - After closing, the job's remaining tasks still run, and it ends as
-  succeeded or failed as any other; an idle job ends at once. Closing twice does no
+  succeeded, failed or cancelled as any other; an idle job ends at once. Closing twice does no
   harm. Cancelling also ends the intake. Please close jobs you are done with.
 - Creating a job is not safe to repeat: if you got no answer, you may end up
   with two. An extra empty open job does no harm; close it when you see it.
@@ -211,6 +211,14 @@ have only standard tools: sh, curl, tar and the like.
 - Lists return at most \`limit\` items from \`offset\` on; the
   \`X-Total-Count\` response header says how many match in all.
 - \`POST /api/jobs/<id>/cancel\`: stops the job and kills its running tasks.
+- \`POST /api/tasks/<taskId>/cancel\`: cancels one task of your job and
+  returns it. A waiting task will not run; a running one is killed. The rest
+  of the job goes on, and an open job still takes batches. Repeating it does
+  no harm, and a finished task stays as it is: read \`state\` in the
+  response. A task that had just exited, but whose result slaim had not read
+  yet, is recorded as cancelled too. What a task wrote before it was
+  cancelled stays on the worker. A job ends as cancelled if all its tasks
+  were cancelled; otherwise the other tasks decide.
 
 Poll at a calm pace (every 30 seconds or slower). slaim sends no messages.
 

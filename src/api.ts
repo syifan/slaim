@@ -272,11 +272,15 @@ export function createApi(ctx: ApiContext): Hono<Env> {
 
   // ---- jobs and tasks
 
+  /** Only a job's owner and admins may change it or its tasks. */
+  const requireOwner = (c: Context<Env>, job: Job) => {
+    const user = c.get("user");
+    if (userKey(job.user) !== userKey(user.login) && !user.isAdmin) throw new HTTPException(403, { message: "not your job" });
+  };
   const ownJob = (c: Context<Env>) => {
     const job = store.getJob(id(c));
     if (!job) throw new HTTPException(404, { message: "no such job" });
-    const user = c.get("user");
-    if (userKey(job.user) !== userKey(user.login) && !user.isAdmin) throw new HTTPException(403, { message: "not your job" });
+    requireOwner(c, job);
     return job;
   };
 
@@ -406,6 +410,15 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const task = store.getTask(id(c));
     if (!task) throw new HTTPException(404, { message: "no such task" });
     return c.json(task);
+  });
+  /** Cancels one task and leaves the rest of its job alone. A finished task stays as it is. */
+  app.post("/api/tasks/:id/cancel", (c) => {
+    const task = store.getTask(id(c));
+    if (!task) throw new HTTPException(404, { message: "no such task" });
+    requireOwner(c, store.getJob(task.jobId)!);
+    store.cancelTask(task.id);
+    void monitor.requestTick().catch((e) => console.error(e)); // as when a job is cancelled
+    return c.json(store.getTask(task.id));
   });
 
   /** Where a task's files are. Outputs stay on the worker; the head only passes them through. */
