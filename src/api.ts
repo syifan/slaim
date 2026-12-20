@@ -415,7 +415,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     if (token !== null && store.tokenMessages(about) >= TOKEN_MESSAGES) {
       const page = "jobId" in about ? `jobs/${about.jobId}` : `agent/requests/${about.requestId}`;
       throw new HTTPException(409, {
-        message: `the last ${TOKEN_MESSAGES} messages here were sent with API tokens: a person must go on, on the website: ${config.publicUrl}/${page}`,
+        message: `the last ${TOKEN_MESSAGES} messages here were sent with personal API tokens: go on on the website, then they are taken again: ${config.publicUrl}/${page}`,
       });
     }
     const message = store.addMessage(about, { author: c.get("user").login, token, text });

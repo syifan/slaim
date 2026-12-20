@@ -196,6 +196,8 @@ table.dense th.r, table.dense td.r { text-align: right; }
 table.dense td.nowrap { white-space: nowrap; }
 table.dense td.ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 0; }
 table.dense td.ellipsis a { font-weight: 600; text-decoration: none; }
+/* Sentences in a cell: not squeezed to a word per line by the other columns. */
+table.dense .cell-text { min-width: 190px; }
 table.dense td.title { overflow-wrap: anywhere; min-width: 120px; }
 table.dense tr.clickable-row:hover td { background: var(--s-wash); }
 table.dense th button { all: unset; cursor: pointer; }

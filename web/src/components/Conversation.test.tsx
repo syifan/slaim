@@ -51,6 +51,23 @@ test("shows who said what, from where, and which question waits for a reply; the
   expect(screen.getByRole("button", { name: "Withdraw request 5" })).toBeTruthy();
 });
 
+test("takes no typing while a message is being sent, as the field is cleared after it", async () => {
+  let done = () => {};
+  const sending = new Promise<void>((resolve) => (done = resolve));
+  const answer = fakeFetch({ "GET /api/requests/5": { body: request() }, [MESSAGES]: { body: [] }, [POST]: { status: 201, body: message(3, {}) } });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => (init?.method === "POST" && (await sending), answer(input, init)));
+  open(user("alice"));
+  const field = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+  await userEvent.type(field, "tonight");
+  await userEvent.click(screen.getByRole("button", { name: "Reply" }));
+  await userEvent.type(field, " and tomorrow");
+  expect(field.value).toBe("tonight");
+  done();
+  await waitFor(() => expect(field.value).toBe(""));
+  await userEvent.type(field, "and tomorrow");
+  expect(field.value).toBe("and tomorrow");
+});
+
 test("only its user and admins may write, and nobody once it is over", async () => {
   const routes: Parameters<typeof fakeFetch>[0] = { "GET /api/requests/5": { body: request() }, [MESSAGES]: { body: [] } };
   vi.stubGlobal("fetch", fakeFetch(routes));

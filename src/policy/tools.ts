@@ -504,7 +504,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           if (refused) return refused;
           const note = text === null ? "" : redact(text);
           store.updateMachine(machine, { note });
-          return { machine, note, noteBefore: before, because };
+          return { machine, note, noteBefore: redact(before), because };
         }),
     }),
     pause_machine: tool({

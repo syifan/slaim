@@ -216,8 +216,9 @@ Two layers.
   a question; until the reply it writes nothing more there, does not answer the
   request, and cancels nothing because of that conversation.
   A client can wait for new messages with a request that stays open for up to
-  a minute. After 20 messages from API tokens in a row a person must go on on
-  the website.
+  a minute. After 20 messages sent with personal API tokens in a row, the
+  conversation takes no more from such tokens until someone writes there from a
+  login session, which counts as the website.
 - **Notes on machines**: admins describe a machine in their own words; the
   agent keeps to it as to a policy. It may change a note itself only on the
   word of an admin, which it names and the code checks.

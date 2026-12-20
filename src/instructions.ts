@@ -313,8 +313,8 @@ With \`wait=<seconds>\`, up to 60, the answer comes as soon as there is a
 matching message, or is an empty list when the time is up.
 
 After you submit something, wait for the agent's messages in the background. This
-exits when the policy agent has written to your user, and prints all new messages,
-one per line, also what was said on the website:
+prints every new message once, one per line, also what was said on the website,
+and exits when the policy agent has written to your user:
 
     # SEEN: the id of the last message you have read, 0 at first.
     SEEN=\${SEEN:-0}
@@ -322,9 +322,8 @@ one per line, also what was said on the website:
       NEW=$(curl -fsS -H "Authorization: Bearer $SLAIM_TOKEN" \\
         "${url}/api/messages?user=<login>&after=$SEEN&wait=60") || { sleep 30; continue; }
       SEEN=$(printf %s "$NEW" | jq "last.id // $SEEN")
-      if printf %s "$NEW" | jq -e 'any(.[]; .author == null)' > /dev/null; then
-        printf %s "$NEW" | jq -c '.[]'; break
-      fi
+      printf %s "$NEW" | jq -c '.[]'
+      if printf %s "$NEW" | jq -e 'any(.[]; .author == null)' > /dev/null; then break; fi
     done
 
 Handle what it printed, then start it again with \`SEEN\` set to the last id.
@@ -341,9 +340,9 @@ Handle what it printed, then start it again with \`SEEN\` set to the last id.
   you.
 - Other messages need no answer. Send no thanks or confirmations: each message
   costs a run of the agent.
-- After 20 messages from API tokens without one from the website, a
-  conversation takes no more from tokens (status 409): ask your user to go on on
-  the website, at the address in the error.
+- After 20 messages sent with personal API tokens in a row, a conversation takes no
+  more from such tokens (status 409) until someone writes there from a login
+  session, i.e. on the website: ask your user to go on at the address in the error.
 
 ## Other endpoints
 

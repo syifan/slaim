@@ -186,9 +186,10 @@ is then marked as waiting for a reply, its owner finds it at the top of the
 Policy agent page. Until the reply the agent writes nothing more there, does
 not answer the request, and cancels nothing because of that conversation.
 slaim sends no e-mail: one has to look, or have one's agent wait for
-messages (`GET /api/messages`). After 20 messages from API tokens in a row a
-conversation goes on only when a person writes on the website, so that two
-agents do not talk for ever.
+messages (`GET /api/messages`). After 20 messages sent with personal API
+tokens in a row, a conversation takes no more from such tokens until someone
+writes there from a login session, i.e. on the website. That keeps two agents
+from talking for ever; it does not prove that a human wrote.
 
 A request can stay in force ("lasting"): the agent then sees it in every run
 until it ends, at a given time or because its user or an admin withdraws it

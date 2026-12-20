@@ -525,6 +525,22 @@ describe("a machine's note", () => {
   });
 });
 
+describe("a machine's earlier note", () => {
+  it("is on record without a key that it held", async () => {
+    const KEY = "sk-test-0123456789";
+    const model = scripted(call(["set_machine_note", { machine: "m1", note: null, because: { policyId: 1 }, reason: "policy 1" }]), say("Removed."));
+    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
+    await c.addMachine("m1");
+    await c.api("admin", "PUT", "/api/admin/machines/m1/note", { note: `use ${KEY} here` });
+    await c.api("admin", "POST", "/api/admin/policies", { text: "no notes" });
+    await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: KEY });
+    await vi.waitFor(() => expect(run(c, 1)).toMatchObject({ summary: "Removed." }));
+    expect(run(c, 1).changes).toMatchObject([{ action: "set_machine_note", detail: { noteBefore: "use [API key] here" } }]);
+    expect(JSON.stringify(run(c, 1))).not.toContain(KEY);
+    expect(JSON.stringify(await get(c, "/api/agent/runs/1"))).not.toContain(KEY);
+  });
+});
+
 describe("a paused machine", () => {
   const pause: Call = ["pause_machine", { machine: "m1", reason: "note of m1" }];
   const resume: Call = ["resume_machine", { machine: "m1", reason: "note of m1" }];

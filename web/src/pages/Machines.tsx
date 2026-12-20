@@ -246,11 +246,11 @@ export function Machines({ me }: { me: User }) {
         <span title={m.error ?? undefined}>
           <StateChip state={statusOf(m)} />
           {m.error && <Text size="xs" c="dimmed" maw={260} lineClamp={1}>{m.error}</Text>}
-          {m.paused && <Text size="xs" c="dimmed" maw={260}>Paused by the policy agent since {when(m.paused.since)}: {m.paused.reason}</Text>}
+          {m.paused && <Text className="cell-text" size="xs" c="dimmed" maw={260}>Paused by the policy agent since {when(m.paused.since)}: {m.paused.reason}</Text>}
         </span>
       ),
     },
-    ...(machines.data?.some((m) => m.note) ? [{ header: "Note", cell: (m: Machine) => m.note && <Text size="xs" maw={320} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{m.note}</Text> }] : []),
+    ...(machines.data?.some((m) => m.note) ? [{ header: "Note", cell: (m: Machine) => m.note && <Text className="cell-text" size="xs" maw={320} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{m.note}</Text> }] : []),
     { header: "System", nowrap: true, sort: byText((m) => `${m.os} ${m.arch}`), cell: (m) => m.os && <span className="muted">{m.os} {m.arch}</span> },
     { header: "Cores", sort: byNumber((m) => m.usedCores / (m.capacity.cores || 1)), cell: (m) => <Use used={m.usedCores} total={m.capacity.cores} format={num} /> },
     { header: "Memory scheduled", sort: byNumber((m) => m.scheduledMemoryMb / (m.capacity.memoryMb || 1)), cell: (m) => <Use used={m.scheduledMemoryMb} total={m.capacity.memoryMb} format={memory} warnWhenFull /> },

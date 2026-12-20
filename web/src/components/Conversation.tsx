@@ -67,6 +67,8 @@ export function Conversation({ about, opening, awaitingReply, mayWrite, closed }
               minRows={2}
               maxLength={4000}
               value={text}
+              // What is typed meanwhile would be cleared with what was sent.
+              readOnly={send.isPending}
               onChange={(e) => setText(e.currentTarget.value)}
             />
             {send.error && <Notice tone="bad" title="Not sent">{send.error.message}</Notice>}
