@@ -299,6 +299,95 @@ describe("decisions about a job", () => {
     expect([1, 2, 3, 4].map((id) => places(c, id)[0])).toEqual(["cancelled", "cancelled", "cancelled", "m1"]);
   });
 
+  it("cancel it not for a lasting request whose end has come, marked or not", async () => {
+    at("2027-03-01T06:00:00Z");
+    const model = scripted(
+      call(["resolve_request", { requestId: 1, status: "lasting", endsAt: "2027-03-01T08:00:00Z", reason: "x" }]), say("Kept."),
+      release(1), say("Released."),
+      call(["cancel_job", { jobId: 1, because: { requestId: 1 }, reason: "x" }]), say("Tried."),
+    );
+    const c = testCluster({ model });
+    await c.addMachine("m1");
+    await request(c, "until 8, cancel my jobs if m1 is needed");
+    await submit(c, job(1));
+    at("2027-03-01T08:00:00Z"); // the monitor has not looked yet
+    c.slaim.policy.emit({ type: "policy_changed" });
+    await settle(c);
+    expect(await getRequest(c, 1)).toMatchObject({ status: "lasting" });
+    expect(outputs(c, 3)).toMatchObject([{ ok: false, error: expect.stringContaining("its end has come") }]);
+    expect([places(c), c.slaim.store.pendingKills("m1")]).toEqual([["m1"], []]);
+  });
+
+  it("cancel it with its tasks, whose machine takes others only once they are killed", async () => {
+    const model = scripted(
+      release(1), say("1"), release(2), say("2"),
+      call(["cancel_job", { jobId: 1, because: { requestId: 1 }, reason: "request 1" }]), say("Cancelled."),
+    );
+    const c = testCluster({ model });
+    await c.addMachine("m1", { cores: 1 });
+    await submit(c, job(1));
+    await submit(c, job(1));
+    await request(c, "cancel job 1");
+    expect([places(c), places(c, 2)]).toEqual([["cancelled"], ["pending"]]);
+    expect(c.executor.task(dir("1-0"))!.status.state).toBe("running");
+    const start = c.executor.startTask.bind(c.executor);
+    c.executor.startTask = (...args) => {
+      expect(c.executor.task(dir("1-0"))!.status.state).toBe("gone");
+      return start(...args);
+    };
+    await c.tick(); // one poll is enough
+    expect(places(c, 2)).toEqual(["m1"]);
+  });
+
+  it("block a machine no longer than the start of a cancelled task is under way", async () => {
+    const c = testCluster(); // also without an agent
+    await c.addMachine("m1", { cores: 1 });
+    const start = c.executor.startTask.bind(c.executor);
+    let answer!: () => void;
+    const slow = new Promise<void>((r) => (answer = r));
+    c.executor.startTask = async (...args) => {
+      const sent = await start(...args);
+      if (args[1].runDir === dir("1-0")) await slow;
+      return sent;
+    };
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.api("alice", "POST", "/api/jobs/1/cancel");
+    await c.slaim.monitor.requestTick();
+    expect(places(c, 2)).toEqual(["pending"]); // the kill waits for the start
+    answer();
+    await c.slaim.dispatcher.settled();
+    await c.tick();
+    expect(c.executor.task(dir("1-0"))!.status.state).toBe("gone");
+    expect(places(c, 2)).toEqual(["m1"]);
+  });
+
+  it("are found for jobs beyond the 200 that the state lists", async () => {
+    const ids = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    const model = scripted(
+      call(["list_jobs", {}]),
+      call(["list_jobs", { afterId: 200 }], ["list_jobs", { user: "BOB" }]),
+      call(["hold_job", { jobId: 1, reason: "policy 1" }]),
+      say("Held."),
+    );
+    let on = false; // at first, so that the jobs need no decision
+    const c = testCluster({ agentModel: () => (on ? model : null) });
+    for (let i = 1; i <= 205; i++) await c.api(i === 3 ? "bob" : "alice", "POST", "/api/jobs", job(1));
+    on = true;
+    c.slaim.policy.settingsChanged();
+    c.slaim.policy.emit({ type: "wakeup_due", wakeupId: 1, at: Date.now(), note: "hold all" });
+    await settle(c);
+    const listed = JSON.parse(c.slaim.store.getAgentRun(1)!.prompt.split("## Cluster state\n")[1]!);
+    expect([listed.unfinishedJobs, listed.activeJobs.length, listed.activeJobs.some((j: any) => j.id === 1)]).toEqual([205, 200, false]);
+    const [first] = outputs(c, 1);
+    const [second, bobs] = outputs(c, 1, 1);
+    expect([first.total, first.jobs.map((j: any) => j.id)]).toEqual([205, ids(1, 200)]);
+    expect([second.total, second.jobs.map((j: any) => j.id)]).toEqual([205, ids(201, 205)]);
+    expect(bobs).toMatchObject({ total: 1, jobs: [{ id: 3, user: "bob" }] });
+    expect(Object.keys(first.jobs[0])).toEqual(Object.keys(listed.activeJobs[0]));
+    expect(await getJob(c, 1)).toMatchObject({ agentHold: { state: "held", reason: "policy 1" } });
+  });
+
   it("do not apply while the agent is off, and apply again when it is on", async () => {
     const model = scripted(
       release(1), say("Released."),
@@ -497,6 +586,34 @@ describe("a text the provider refuses", () => {
     expect(await getRequest(c, 1)).toMatchObject({ status: "ended" });
     await started(c, 1);
     expect((await runs(c))[0]).toMatchObject({ summary: "Released.", events: [{ type: "job_submitted", jobId: 1 }, { type: "request_ended", requestId: 1 }] });
+  });
+
+  it("leaves the prompt also where the agent repeated it", async () => {
+    const answers = [
+      call(
+        ["schedule_wakeup", { at: "2100-01-01T00:00:00Z", note: "end of what is forbidden", reason: "forbidden, request 1" }],
+        ["cancel_wakeup", { wakeupId: 1, reason: "forbidden after all, request 1" }],
+        ["resolve_request", { requestId: 1, status: "lasting", reason: "I keep to it: forbidden." }],
+      ),
+      say("Kept."),
+      release(1), say("Released."),
+    ];
+    const model = scripted();
+    model.doGenerate = async (options) => {
+      if (answers.length <= 2 && JSON.stringify(options.prompt).includes("forbidden")) throw new Error("content policy");
+      return answers.shift()!;
+    };
+    const c = testCluster({ model, agentRetry: AT_ONCE });
+    await c.addMachine("m1");
+    await request(c, "forbidden");
+    await c.api("bob", "POST", "/api/jobs", job(1));
+    await refused(c); // the request is in force, with its text
+    await c.api("alice", "POST", "/api/requests/1/withdraw");
+    await started(c, 1);
+    const last = c.slaim.store.getAgentRun((await runs(c))[0].id)!;
+    expect(last).toMatchObject({ summary: "Released.", events: [{ type: "job_submitted" }, { type: "request_ended" }] });
+    expect(last.prompt).toMatch(/left out after a failed attempt[^]*schedule_wakeup[^]*"wakeupId":1/); // enough to undo it
+    expect(JSON.stringify(c.slaim.store.agentLog(1))).toContain("end of what is forbidden"); // the record is complete
   });
 
   it("leaves the prompt after one more attempt if the agent had acted on the request, which it then undoes", async () => {

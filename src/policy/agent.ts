@@ -23,6 +23,8 @@ a wake-up you scheduled, a job's first failed task, an expired reservation, a jo
 - A rule that depends on time needs a wake-up at each change: apply it as it is now, and schedule
   the next change; when that wake-up fires, apply it and schedule the one after. The same for a
   hold that is to end at some time.
+- If unfinishedJobs is larger than the list of activeJobs, page through the rest with list_jobs
+  before you apply or undo a rule that may concern them.
 - When a rule ends, undo what was set for it, and cancel its wake-ups. Another rule may still need
   the same setting.
 - Name the policy, request or intent in each reason, e.g. "request 3" or "policy 2". Reasons are shown on the website.
@@ -40,6 +42,8 @@ export const INTERRUPTED = "The head stopped during this run.";
 const EARLIER_CHANGES = 200;
 
 const changeLine = (c: AgentLogEntry) => JSON.stringify({ at: new Date(c.at).toISOString(), run: c.runId, action: c.action, detail: c.detail, reason: c.reason });
+/** The same without what the model wrote, which may repeat the text that a provider refuses. */
+const bareChangeLine = (c: AgentLogEntry) => changeLine({ ...c, detail: { ...(c.detail as object), note: undefined }, reason: "(left out)" });
 
 /** What the next attempt must know when earlier ones at these events failed after they had changed something. */
 function earlierAttempts(store: Store, events: AgentEvent[]): string[] {
@@ -52,7 +56,7 @@ function earlierAttempts(store: Store, events: AgentEvent[]): string[] {
     "This is history: some may have been undone or changed since. Check the current state before you",
     "repeat one or rely on it, and do what is still missing.",
     ...(left > 0 ? [`(${left} older ones are not listed)`] : []),
-    ...changes.slice(-EARLIER_CHANGES).map(changeLine),
+    ...changes.slice(-EARLIER_CHANGES).map(bareChangeLine),
     "",
   ];
 }
@@ -62,13 +66,14 @@ const ENDED_CHANGES = 50;
 
 /**
  * What the agent needs to undo what it set for requests that are no longer in
- * force. A request's own text is given once only: after a failed attempt it is
- * left out, as it may be what the provider refuses, and can no longer be withdrawn.
+ * force. Free text, the user's and the model's, is given once only: after a
+ * failed attempt it is left out, as it may be what the provider refuses, and
+ * the request can no longer be withdrawn.
  */
 function endedRequests(store: Store, events: AgentEvent[]): string[] {
   const ended = events.flatMap(({ id, event }) => {
     const request = event.type === "request_ended" && store.getRequest(event.requestId);
-    return request ? { ...request, text: store.wasTried(id) ? "(left out after a failed attempt)" : request.text } : [];
+    return request ? { ...request, tried: store.wasTried(id) } : [];
   });
   if (ended.length === 0) return [];
   return [
@@ -76,8 +81,11 @@ function endedRequests(store: Store, events: AgentEvent[]): string[] {
     "Undo what is still set because of them. Below each are the latest changes made in the runs about it",
     "or with a reason that names it. That is history, some of it for other reasons: check the current state.",
     ...ended.flatMap((r) => [
-      JSON.stringify({ id: r.id, user: r.user, text: r.text, yourAnswer: r.resolution, status: r.status, why: r.endReason }),
-      ...store.changesForRequest(r.id).slice(-ENDED_CHANGES).map((c) => `  ${changeLine(c)}`),
+      JSON.stringify({
+        id: r.id, user: r.user, status: r.status,
+        ...(r.tried ? { text: "(left out after a failed attempt)" } : { text: r.text, yourAnswer: r.resolution, why: r.endReason }),
+      }),
+      ...store.changesForRequest(r.id).slice(-ENDED_CHANGES).map((c) => `  ${(r.tried ? bareChangeLine : changeLine)(c)}`),
     ]),
     "",
   ];

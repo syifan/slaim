@@ -278,7 +278,7 @@ describe("agent", () => {
     await c.slaim.policy.idle();
     const tools = (model.doGenerateCalls[0]!.tools ?? []).map((t) => t.name).sort();
     expect(tools).toEqual([
-      "cancel_job", "cancel_reservation", "cancel_wakeup", "create_reservation", "end_request", "hold_job", "query_job", "query_state",
+      "cancel_job", "cancel_reservation", "cancel_wakeup", "create_reservation", "end_request", "hold_job", "list_jobs", "query_job", "query_state",
       "release_jobs", "resolve_request", "schedule_wakeup", "set_job_machines", "set_job_priority", "set_machine_preference", "set_scheduler_params", "set_user_quota",
     ]);
   });

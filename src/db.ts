@@ -1134,6 +1134,14 @@ export class Store {
       .map((j) => this.summarize(j));
   }
 
+  /** Unfinished jobs after the one with the id `afterId`, oldest first. */
+  unfinishedJobsAfter(afterId: number, user: string | undefined, limit: number): JobSummary[] {
+    const { where, args } = this.jobWhere({ state: "unfinished", user }, Date.now());
+    return this.all<Row>(`SELECT * FROM jobs WHERE ${where} AND id > ? ORDER BY id LIMIT ?`, ...args, afterId, limit)
+      .map(this.toJob)
+      .map((j) => this.summarize(j));
+  }
+
   countJobs(filter: JobFilter, now = Date.now()): number {
     const { where, args } = this.jobWhere(filter, now);
     return this.get<{ n: number }>(`SELECT count(*) AS n FROM jobs WHERE ${where}`, ...args)!.n;
@@ -1364,6 +1372,11 @@ export class Store {
 
   pendingKills(machine: string): string[] {
     return this.all<{ runDir: string }>("SELECT runDir FROM pending_kills WHERE machine = ?", machine).map((r) => r.runDir);
+  }
+
+  /** Machines on which a cancelled or requeued attempt may still be running. */
+  machinesWithKills(): string[] {
+    return this.all<{ machine: string }>("SELECT DISTINCT machine FROM pending_kills").map((r) => r.machine);
   }
 
   clearKills(machine: string, runDirs: string[]): void {

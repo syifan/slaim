@@ -15,7 +15,29 @@ const iso = (ms: number) => new Date(ms).toISOString();
 export const localTime = (ms: number): string =>
   new Date(ms).toLocaleString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "longOffset" });
 
-/** The state lists this many unfinished jobs, the newest, besides those that are asked for. */
+/** A job as the agent sees it in lists. */
+const jobState = (j: JobSummary) => ({
+  id: j.id,
+  user: j.user,
+  name: j.name,
+  intent: j.intent,
+  priority: j.priority,
+  state: j.state,
+  /** `waiting`: for your first decision. */
+  yourHold: j.agentHold && { ...j.agentHold, since: iso(j.agentHold.since) },
+  machines: j.machines ?? "any",
+  ...(j.machinesReason ? { machinesReason: j.machinesReason } : {}),
+  /** Until its owner starts it. */
+  heldByOwner: j.held,
+  /** Its owner may add tasks to it later. */
+  acceptsTasks: j.acceptsTasks,
+  taskCounts: j.taskCounts,
+  perTask: j.taskResources,
+  constraints: { os: j.os, arch: j.arch, labels: j.labels },
+  submittedAt: iso(j.createdAt),
+});
+
+/** The state lists this many unfinished jobs, the newest, besides those that are asked for; `list_jobs` as many at a time. */
 const LISTED_JOBS = 200;
 
 /** A compact picture of the cluster for the agent, with the jobs `also` whether or not they are among the newest. */
@@ -58,26 +80,7 @@ export function snapshot(store: Store, also: number[] = []) {
     }),
     unfinishedJobs: store.countJobs({ state: "unfinished" }),
     /** The newest of them, if there are many. */
-    activeJobs: [...jobs.values()].map((j) => ({
-      id: j.id,
-      user: j.user,
-      name: j.name,
-      intent: j.intent,
-      priority: j.priority,
-      state: j.state,
-      /** `waiting`: for your first decision. */
-      yourHold: j.agentHold && { ...j.agentHold, since: iso(j.agentHold.since) },
-      machines: j.machines ?? "any",
-      ...(j.machinesReason ? { machinesReason: j.machinesReason } : {}),
-      /** Until its owner starts it. */
-      heldByOwner: j.held,
-      /** Its owner may add tasks to it later. */
-      acceptsTasks: j.acceptsTasks,
-      taskCounts: j.taskCounts,
-      perTask: j.taskResources,
-      constraints: { os: j.os, arch: j.arch, labels: j.labels },
-      submittedAt: iso(j.createdAt),
-    })),
+    activeJobs: [...jobs.values()].map(jobState),
     users: store.listUsers().map((u) => ({ login: u.login, quotaCores: u.quotaCores })),
     reservations: store.activeReservations().map((r) => ({
       id: r.id,
@@ -114,7 +117,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     store.transaction(() => {
       const detail = apply(redact(why));
       if (typeof detail === "string") return fail(detail);
-      // The details are numbers and names that exist in the database; of the model's text only what `apply` has redacted.
+      // The details are numbers and names that exist in the database; of the model's text only a `note`, which `apply` has redacted.
       store.logAgentAction(runId, action, detail, redact(why));
       return { ok: true as const, ...detail };
     });
@@ -131,6 +134,8 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     const request = store.getRequest(g.requestId);
     if (!request) return `no request ${g.requestId}`;
     if (userKey(request.user) !== userKey(user)) return `request ${g.requestId} is ${request.user}'s: only ${user}'s own requests and the admins' policies count here`;
+    // Its end may have come before the monitor has marked it.
+    if (request.status === "lasting" && request.endsAt !== null && request.endsAt <= Date.now()) return `request ${g.requestId} no longer counts: its end has come`;
     return ["open", "done", "lasting"].includes(request.status) ? null : `request ${g.requestId} no longer counts: it is ${request.status}`;
   };
 
@@ -139,6 +144,15 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       description: "The current state, as in the prompt: machines, unfinished jobs, requests in force and open, wake-ups, users and quotas, reservations and scheduler parameters.",
       inputSchema: z.object({}),
       execute: async () => snapshot(store),
+    }),
+    list_jobs: tool({
+      description: `All unfinished jobs, or one user's, by id: ${LISTED_JOBS} at a time, with the fields of activeJobs. For the next page pass the last id as afterId.`,
+      inputSchema: z.object({ user: z.string().optional(), afterId: z.number().int().optional() }),
+      execute: async ({ user, afterId = 0 }) => ({
+        /** On all pages together. */
+        total: store.countJobs({ state: "unfinished", user }),
+        jobs: store.unfinishedJobsAfter(afterId, user, LISTED_JOBS).map(jobState),
+      }),
     }),
     query_job: tool({
       description: "One job in detail, with up to 50 of its tasks in the given state.",

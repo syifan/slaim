@@ -59,10 +59,18 @@ export function usageInput(store: Store, now: number, history = store.memoryHist
   };
 }
 
-/** Reads the scheduler's input from the database. */
+/**
+ * Reads the scheduler's input from the database. A machine that still has an
+ * attempt to kill takes no tasks until a poll has delivered the kill: what
+ * the attempt uses, e.g. a GPU, is no longer booked, but still in use. A
+ * scheduling pass follows every poll.
+ */
 export function schedulerInput(store: Store, now: number): SchedulerInput {
+  const input = usageInput(store, now, store.memoryHistory());
+  const killing = new Set(store.machinesWithKills());
   return {
-    ...usageInput(store, now, store.memoryHistory()),
+    ...input,
+    machines: input.machines.map((m) => (killing.has(m.name) ? { ...m, schedulable: false } : m)),
     pending: store.tasksToSchedule("waiting").map((t) => ({
       ...base(t),
       priority: t.job.priority,

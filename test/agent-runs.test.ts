@@ -166,7 +166,7 @@ describe("a failed attempt", () => {
     const retry = shown(model, 2);
     expect(retry).toContain("Changes made earlier for these events");
     expect(retry).toContain("Check the current state");
-    expect(retry).toContain("alice asked for it");
+    expect(retry).not.toContain("alice asked for it"); // free text may be what made it fail
     expect(retry).toMatch(/set_user_quota.*maxCores[^}]*4/);
     expect(await runs(c)).toMatchObject([
       { attempt: 2, error: null, summary: "Nothing was missing.", changes: [] },

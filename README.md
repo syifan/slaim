@@ -194,8 +194,10 @@ the Policy agent page says so, since when and why.
 New jobs wait as long as attempts fail. If the same error comes back for ever
 because of a text, e.g. one the provider refuses, take that text out of the
 way: withdraw the request, remove the policy or cancel the job. The next
-attempt goes without it. Turning the agent off is the last way out, e.g. if
-its model is gone for good.
+attempt goes without it; the text of a withdrawn request is given to one more
+if the agent has something to undo for it. A copy that the agent made, e.g. in
+a wake-up's note or a job's hold reason, can outlive its source. Turning the
+agent off is then the way out, as it is if its model is gone for good.
 
 Every attempt is on record: the events, the exact instructions and prompt,
 each step with its tool calls and their results, the model's reasoning if
@@ -250,7 +252,7 @@ The data directory holds:
 | `staging/` | Uploads in progress. |
 
 There are no database migrations yet. A version that changes the schema
-(the latest change lets jobs wait for the policy agent)
+(the latest change, from version 2 to 3, lets jobs wait for the policy agent)
 refuses to start on a `slaim.db` of another version, and leaves the file as
 it is: start it with a new data directory.
 
