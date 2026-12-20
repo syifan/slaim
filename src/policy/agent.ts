@@ -3,7 +3,7 @@ import { UNFINISHED_STATES, type AgentEvent, type AgentLogEntry, type AgentToolC
 import type { PolicyEvent } from "./events.ts";
 import { modelError } from "./model.ts";
 import type { Redact } from "./redact.ts";
-import { LEFT_OUT, agentTools, localTime, requestState, snapshot, type Concerned } from "./tools.ts";
+import { LEFT_OUT, agentTools, concernedWith, localTime, requestState, snapshot, type Concerned } from "./tools.ts";
 
 const INSTRUCTIONS = `
 You are the policy agent of slaim, a job scheduler for a small team that shares a few machines.
@@ -36,6 +36,9 @@ reservation, a job that waits long.
   still decide a new job in this run; hold it only if whether it may start is the question. While
   awaitingReply is true, write nothing more there, and wait with what cannot be undone. The reply
   wakes another run, which is given it; a reply that comes during this run is not for this run.
+- A job's or a request's later messages may change what its intent or text says. Before you act on
+  the intent or a request, or on a message, in a way that cannot be undone, read all that was said
+  there: if the prompt does not show it, call query_job or query_request.
 - If a message was left out after a failed attempt, ask its author to write it again in other words.
 - A rule that depends on time needs a wake-up at each change: apply it as it is now, and schedule
   the next change; when that wake-up fires, apply it and schedule the one after. The same for a
@@ -118,7 +121,7 @@ function endedRequests(store: Store, events: AgentEvent[], about: Concerned): st
  * back by cancelling or withdrawing.
  */
 function concerned(store: Store, events: AgentEvent[]): Concerned {
-  const about: Concerned = { jobs: new Map(), requests: new Map(), messages: [] };
+  const about = concernedWith();
   for (const { id, event } of events) {
     const tried = store.wasTried(id);
     if (event.type === "message_posted") about.messages.push(event.messageId);

@@ -177,7 +177,7 @@ function MachineActions({ machine: m }: { machine: Machine }) {
         <Menu.Dropdown>
           <Menu.Label>{m.name}</Menu.Label>
           <Menu.Item onClick={() => post.mutate({ action: "probe", done: `${m.name} probed` })}>Probe</Menu.Item>
-          <Menu.Item onClick={() => post.mutate({ action: "drain", body: { draining: !m.draining }, done: m.draining ? `${m.name} takes tasks again` : `${m.name} is draining` })}>
+          <Menu.Item onClick={() => post.mutate({ action: "drain", body: { draining: !m.draining }, done: !m.draining ? `${m.name} is draining` : m.paused ? `${m.name} no longer drains; the policy agent has paused it` : `${m.name} takes tasks again` })}>
             {m.draining ? "Undrain" : "Drain"}
           </Menu.Item>
           <Menu.Item onClick={() => setEditingNote(true)}>Note</Menu.Item>

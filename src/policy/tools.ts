@@ -25,16 +25,23 @@ const NEWER = "there is a message there that this run was not given: leave this 
 /** The agent is shown this many messages of a conversation, the latest. */
 const SHOWN_MESSAGES = 20;
 
+/** `query_job` and `query_request` show this many messages, the latest. */
+const QUERIED_MESSAGES = 1000;
+
+/** How a conversation is named in `Concerned.shown`. */
+const key = (of: Subject) => ("jobId" in of ? `job ${of.jobId}` : `request ${of.requestId}`);
+
 const inConversation = (of: Subject) => ("jobId" in of ? { job: of.jobId } : { request: of.requestId });
 
 /**
  * What was said after the opening words, oldest first; nothing if that is
  * nothing. Of a long conversation the latest, and before them those that the
- * events name (`named`): the run counts as having been given them.
+ * events name (`named`): the run counts as having been given them. A
+ * conversation shown whole, with its opening words, is added to `shown`.
  */
-function conversation(store: Store, of: Subject, total: number, named: number[] = []) {
-  if (total === 0) return {};
-  const latest = store.listMessages({ ...inConversation(of), latest: true, limit: SHOWN_MESSAGES });
+function conversation(store: Store, of: Subject, total: number, named: number[] = [], shown?: Set<string>, limit = SHOWN_MESSAGES) {
+  if (total === 0) return (shown?.add(key(of)), {});
+  const latest = store.listMessages({ ...inConversation(of), latest: true, limit });
   const earlier = named
     .filter((id) => id < latest[0]!.id)
     .sort((a, b) => a - b)
@@ -47,6 +54,7 @@ function conversation(store: Store, of: Subject, total: number, named: number[] 
     text: m.text,
     ...(m.question ? { question: true } : {}),
   }));
+  if (messages.length === total) shown?.add(key(of));
   return { conversation: messages, ...(total > messages.length ? { earlierMessagesNotShown: total - messages.length } : {}) };
 }
 
@@ -56,7 +64,7 @@ export const requestState = (store: Store, r: Request, about?: Concerned) => ({
   user: r.user,
   text: r.text,
   submittedAt: iso(r.createdAt),
-  ...conversation(store, { requestId: r.id }, r.messages, about?.messages),
+  ...conversation(store, { requestId: r.id }, r.messages, about?.messages, about?.shown),
   awaitingReply: r.awaitingReply,
 });
 
@@ -96,16 +104,20 @@ export interface Concerned {
   requests: Map<number, boolean>;
   /** The messages that the events name. */
   messages: number[];
+  /** The conversations that the run has been shown whole, as `key` names them. */
+  shown: Set<string>;
 }
+
+export const concernedWith = (shown = new Set<string>()): Concerned => ({ jobs: new Map(), requests: new Map(), messages: [], shown });
 
 /** A job that the events are about, as the agent sees it. */
 function concernedJob(store: Store, j: JobSummary, about: Concerned) {
-  if (!about.jobs.get(j.id)) return { ...jobState(j), ...conversation(store, { jobId: j.id }, j.messages, about.messages) };
+  if (!about.jobs.get(j.id)) return { ...jobState(j), ...conversation(store, { jobId: j.id }, j.messages, about.messages, about.shown) };
   return { ...jobState(j), name: LEFT_OUT, intent: LEFT_OUT, ...(j.machinesReason ? { machinesReason: LEFT_OUT } : {}) };
 }
 
 /** A compact picture of the cluster for the agent, with the jobs and requests that its events are about, whether or not they are listed anyway. */
-export function snapshot(store: Store, about: Concerned = { jobs: new Map(), requests: new Map(), messages: [] }) {
+export function snapshot(store: Store, about: Concerned = concernedWith()) {
   const running = store.runningTasks();
   const jobs = new Map(store.listJobs({ state: "unfinished", limit: LISTED_JOBS }).map((j) => [j.id, j]));
   for (const id of about.jobs.keys()) {
@@ -247,12 +259,29 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     return "jobId" in of && store.getJob(of.jobId)!.cancelled ? `job ${of.jobId} was cancelled before you had read all that was said about it: that no longer counts` : NEWER;
   };
 
-  /** The same of the conversation that a ground is in, if any. */
-  const groundUnsettled = (g: z.infer<typeof ground>): string | null => {
+  /**
+   * Also before something that cannot be undone, on the word of a user: a
+   * message if the run has not been shown all that was said there, which may
+   * have changed it. A job without messages has nothing but its intent, which
+   * is in the lists.
+   */
+  const unseen = (of: Subject): string | null => {
+    if (about.shown.has(key(of)) || ("jobId" in of && store.getJobSummary(of.jobId)!.messages === 0)) return null;
+    return `you have not been shown all that was said about ${key(of)} in this run, which may have changed it: call ${"jobId" in of ? "query_job" : "query_request"} first`;
+  };
+
+  /** The conversation that a ground is in, if any. */
+  const groundSubject = (g: z.infer<typeof ground>): Subject | null => {
     if ("policyId" in g) return null;
-    if ("requestId" in g) return unsettled(g);
+    if ("requestId" in g) return g;
     const { jobId, requestId } = store.getMessage(g.messageId)!;
-    return unsettled(jobId !== null ? { jobId } : { requestId: requestId! });
+    return jobId !== null ? { jobId } : { requestId: requestId! };
+  };
+
+  /** What `unsettled` and `unseen` say of the conversation that a ground is in. */
+  const groundUnsettled = (g: z.infer<typeof ground>): string | null => {
+    const of = groundSubject(g);
+    return of && (unsettled(of) ?? unseen(of));
   };
 
   /**
@@ -277,7 +306,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     query_state: tool({
       description: "The current state, as in the prompt: machines, unfinished jobs, requests in force and open, wake-ups, users and quotas, reservations and scheduler parameters.",
       inputSchema: z.object({}),
-      execute: async () => snapshot(store),
+      execute: async () => snapshot(store, concernedWith(about.shown)),
     }),
     list_jobs: tool({
       description: `All unfinished jobs, or one user's, by id: ${LISTED_JOBS} at a time, with the fields of activeJobs. For the next page pass the last id as afterId.`,
@@ -289,7 +318,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       }),
     }),
     query_job: tool({
-      description: "One job in detail, with its conversation and up to 50 of its tasks in the given state.",
+      description: `One job in detail, with its conversation (the latest ${QUERIED_MESSAGES} messages) and up to 50 of its tasks in the given state.`,
       inputSchema: z.object({
         jobId: z.number().int(),
         taskState: z.enum(["pending", "running", "succeeded", "failed", "lost", "cancelled"]).optional(),
@@ -309,7 +338,19 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           exitCode: t.exitCode,
           peakMemoryMb: t.peakMemoryMb,
         }));
-        return { job, ...conversation(store, { jobId }, job.messages), tasks };
+        if (about.jobs.get(jobId)) return { job: { ...job, name: LEFT_OUT, intent: LEFT_OUT, ...(job.machinesReason ? { machinesReason: LEFT_OUT } : {}) }, tasks };
+        return { job, ...conversation(store, { jobId }, job.messages, [], about.shown, QUERIED_MESSAGES), tasks };
+      },
+    }),
+    query_request: tool({
+      description: `One request, also one that is answered or over, with its conversation (the latest ${QUERIED_MESSAGES} messages).`,
+      inputSchema: z.object({ requestId: z.number().int() }),
+      execute: async ({ requestId }) => {
+        const r = store.getRequest(requestId);
+        if (!r) return fail(`no request ${requestId}`);
+        const what = { id: r.id, user: r.user, status: r.status, submittedAt: iso(r.createdAt), yourAnswer: r.resolution, endsAt: r.endsAt === null ? null : iso(r.endsAt) };
+        if (about.requests.get(requestId)) return { ...what, text: LEFT_OUT };
+        return { ...what, text: r.text, ...conversation(store, { requestId }, r.messages, [], about.shown, QUERIED_MESSAGES), awaitingReply: r.awaitingReply };
       },
     }),
     release_jobs: tool({
@@ -361,7 +402,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         }),
     }),
     cancel_job: tool({
-      description: "Cancel a job for good and kill its running tasks. Only if its owner's request, a message about the owner's jobs or requests, an admin policy or the job's own intent calls for it, which you name. Not while a question of yours about it, or in the conversation you name, waits for a reply, nor if someone has written there what this run was not given.",
+      description: "Cancel a job for good and kill its running tasks. Only if its owner's request, a message about the owner's jobs or requests, an admin policy or the job's own intent calls for it, which you name. Not while a question of yours about it, or in the conversation you name, waits for a reply, nor if someone has written there what this run was not given. But for a policy, you must have been shown all that was said about the job, and about a request or message you name: call query_job or query_request first if not.",
       inputSchema: z.object({ jobId: z.number().int(), because: z.union([ground, z.object({ intent: z.literal(true) })]), reason }),
       execute: async ({ jobId, because, reason }) =>
         change("cancel_job", reason, () => {
@@ -369,7 +410,8 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           if (typeof job === "string") return job;
           const refused = "intent" in because ? (job.intent.trim() ? null : `job ${jobId} has no intent`) : checkGround(because, job.user);
           if (refused) return refused;
-          const wait = unsettled({ jobId }) ?? ("intent" in because ? null : groundUnsettled(because));
+          // A policy is the admins' word, whatever the owner said; on the owner's word, all of it counts.
+          const wait = unsettled({ jobId }) ?? ("policyId" in because ? null : unseen({ jobId })) ?? ("intent" in because ? null : groundUnsettled(because));
           if (wait) return wait;
           store.cancelJob(jobId);
           return { jobId, because };
@@ -482,7 +524,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         }),
     }),
     end_request: tool({
-      description: "End a lasting request because a later request or message of the same user, also one about this request since your answer, or an admin policy says so, which you name; not if someone has written about the request what this run was not given, and, but for a policy, not while a question of yours about it or in the conversation you name waits for a reply. You are woken once more to undo what was set for it.",
+      description: "End a lasting request because a later request or message of the same user, also one about this request since your answer, or an admin policy says so, which you name; not if someone has written about the request what this run was not given, and, but for a policy, not while a question of yours about it or in the conversation you name waits for a reply, nor before you have been shown all that was said there (query_request, query_job). You are woken once more to undo what was set for it.",
       inputSchema: z.object({ requestId: z.number().int(), because: ground, reason }),
       execute: async ({ requestId, because, reason }) =>
         change("end_request", reason, (reason) => {
@@ -491,7 +533,8 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           const refused = "requestId" in because && because.requestId <= requestId ? `request ${because.requestId} is not a later one` : checkGround(because, request.user);
           if (refused) return refused;
           // A policy needs no word from the user. But no run is given the messages of a request that has ended: all must be read before.
-          const wait = groundUnsettled(because) ?? unsettled({ requestId }, { evenIfAsked: "policyId" in because });
+          const policy = "policyId" in because;
+          const wait = groundUnsettled(because) ?? unsettled({ requestId }, { evenIfAsked: policy }) ?? (policy ? null : unseen({ requestId }));
           if (wait) return wait;
           // What the run that answered it was given, the answer has taken into account.
           if ("messageId" in because && store.wasRead(store.getMessage(because.messageId)!, request.runId!)) return `message ${because.messageId} is from before your answer`;
@@ -528,13 +571,21 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     }),
     set_machine_note: tool({
       description: "Replace a machine's note, or remove it with null. It is the admins' word and every user sees it: only for what an admin said in a policy, a request or a message, which you name.",
-      inputSchema: z.object({ machine: z.string(), note: z.string().min(1).max(4000).nullable(), because: ground, reason }),
-      execute: async ({ machine, note: text, because, reason }) =>
+      inputSchema: z.object({
+        machine: z.string(),
+        replaces: z.string().nullable().describe("The note you replace, exactly as you were shown it; null if it has none."),
+        note: z.string().min(1).max(4000).nullable(),
+        because: ground,
+        reason,
+      }),
+      execute: async ({ machine, replaces, note: text, because, reason }) =>
         change("set_machine_note", reason, () => {
           const before = store.getMachine(machine)?.note;
           if (before === undefined) return `no machine ${machine}`;
           const refused = checkAdmin(because);
           if (refused) return refused;
+          // An admin may have changed it while the model thought.
+          if (redact(before) !== (replaces ?? "")) return "the note was changed meanwhile: look at it again";
           const note = text === null ? "" : redact(text);
           store.updateMachine(machine, { note });
           return { machine, note, noteBefore: redact(before), because };

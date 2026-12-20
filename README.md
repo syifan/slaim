@@ -174,7 +174,10 @@ checks that this exists, that a request is the job owner's and still counts, tha
 a message was written by a user about the owner's own jobs or requests, and
 that in the job's conversation and in the one it names, no question of the
 agent's waits for a reply and there is no message that the run was not given,
-e.g. as it came while the agent was thinking: a later run is given it and decides. Whether the text calls for cancelling is the model's
+e.g. as it came while the agent was thinking: a later run is given it and decides.
+Unless a policy is the ground, the run must also have been shown all that was
+said about the job and in the conversation it names, as a later message may
+have changed it. Whether the text calls for cancelling is the model's
 judgment. Its decisions and their reasons are on the job's page.
 
 Each job and each request has a **conversation**. It opens with the job's intent
@@ -305,7 +308,7 @@ The Admin page, for admins only:
 | Policy agent | Policies in plain language; the agent's provider, model, base URL, API key and maximum steps per run; a backup provider. |
 | Monitor | Poll interval (default 10 s), failed polls before a worker is unreachable and its tasks are requeued (3), minutes between probes of a machine in the `error` state (5), minutes a job waits before the agent is told (60). |
 | SSH defaults | SSH user (`slaim`) and work directory (`slaim`, relative to that user's home) of newly added machines, and extra arguments for every `ssh` call. |
-| Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings, monitor settings, SSH defaults, and a machine's SSH settings and note. Changes of users and policies are not recorded. |
+| Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings, monitor settings, SSH defaults, and a machine's SSH settings and note. Changes of users and policies are not recorded, nor the agent's: its changes of notes are in its runs. |
 
 The policy agent cannot change these settings, apart from the scheduler
 parameters.

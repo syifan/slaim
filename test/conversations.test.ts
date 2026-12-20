@@ -443,6 +443,45 @@ describe("the agent and a conversation", () => {
     });
   });
 
+  it("does not let a later run act on an intent or a request that a message it was not shown may have changed", async () => {
+    const queryJob: Call = ["query_job", { jobId: 1 }];
+    const c = testCluster({
+      model: scripted(
+        release(1), say("Ok."), // 1: the job
+        say("Kept in mind."), // 2: the correction
+        say("Ok."), // 3: the request; its conversation is shown
+        // 4: about neither; reads them, then decides
+        call(["cancel_job", { jobId: 1, because: { intent: true }, reason: "its intent" }], ["cancel_job", { jobId: 1, because: { requestId: 1 }, reason: "request 1" }]),
+        call(queryJob, ["query_request", { requestId: 1 }]),
+        call(["cancel_job", { jobId: 1, because: { requestId: 1 }, reason: "request 1" }]), say("Cancelled."),
+      ),
+    });
+    await submit(c, job(1, { intent: "cancel it at once if m1 is busy" }));
+    await write(c, "jobs/1", "no longer: keep it in any case"); // 1
+    c.slaim.store.addRequest("alice", "cancel my jobs");
+    c.slaim.store.resolveRequest(1, "done", "Noted.", 3);
+    for (const text of ["only the old ones", ...Array.from({ length: 20 }, (_, i) => `part ${i}`)]) c.slaim.store.addMessage({ requestId: 1 }, { author: "admin", text });
+    c.slaim.store.addPolicy("p", "admin");
+    // Their events were handled long ago.
+    c.slaim.store.transaction(() => {
+      for (const m of c.slaim.store.listMessages({ request: 1, limit: 100 })) c.slaim.store.addAgentEvent({ type: "message_posted", messageId: m.id, user: "alice", requestId: 1 });
+    });
+    await post(c, "/api/admin/policies", { text: "q" }, "admin");
+    expect(c.slaim.store.countAgentRuns({})).toBe(3);
+    await post(c, "/api/admin/policies", { text: "r" }, "admin");
+    expect(state(c, 4).activeJobs[0]).not.toHaveProperty("conversation");
+    expect(outputs(c, 4).map((o) => o.error)).toEqual([
+      expect.stringContaining("all that was said about job 1 in this run, which may have changed it: call query_job first"),
+      expect.stringContaining("call query_job first"),
+    ]);
+    const [job1, request1] = run(c, 4).steps[1]!.toolCalls.map((x) => x.output as any);
+    expect(job1.conversation).toMatchObject([{ text: "no longer: keep it in any case" }]);
+    expect(request1).toMatchObject({ status: "done", text: "cancel my jobs" });
+    expect(request1.conversation).toHaveLength(21);
+    expect(request1).not.toHaveProperty("earlierMessagesNotShown");
+    expect(run(c, 4).steps[2]!.toolCalls[0]!.output).toMatchObject({ ok: true }); // the model has it in hand now
+  });
+
   it("is given every message that the events name, however many came after them; none once the job is finished and an attempt failed", async () => {
     const model = scripted();
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
@@ -650,7 +689,7 @@ describe("a message that the provider refuses", () => {
 
   it("leaves it after a failed attempt that answered the request, also where the agent repeated it", async () => {
     const answers = [
-      call(["set_machine_note", { machine: "m1", note: "forbidden", because: { requestId: 1 }, reason: "forbidden" }], ["set_machine_note", { machine: "m1", note: null, because: { requestId: 1 }, reason: "forbidden" }]),
+      call(["set_machine_note", { machine: "m1", replaces: null, note: "forbidden", because: { requestId: 1 }, reason: "forbidden" }], ["set_machine_note", { machine: "m1", replaces: "forbidden", note: null, because: { requestId: 1 }, reason: "forbidden" }]),
       call(resolve(1, "done", "What is forbidden is done.")), new Error("down"),
       say("Seen."),
     ];
@@ -705,7 +744,7 @@ describe("a machine's note", () => {
   });
 
   it("is written by the agent on the word of admins only, and wakes nobody", async () => {
-    const set = (because: object, note: string | null = "only from 8 pm", machine = "m1"): Call => ["set_machine_note", { machine, note, because, reason: "as said" }];
+    const set = (because: object, note: string | null = "only from 8 pm", machine = "m1"): Call => ["set_machine_note", { machine, replaces: note ? null : "only from 8 pm", note, because, reason: "as said" }];
     const c = testCluster({
       model: scripted(
         call(set({ requestId: 1 }), set({ requestId: 9 })), say("No."),
@@ -727,10 +766,34 @@ describe("a machine's note", () => {
   });
 });
 
+describe("a machine's note changed by an admin while the model thinks", () => {
+  it("is not overwritten by the agent", async () => {
+    const set = (replaces: string | null): Call => ["set_machine_note", { machine: "m1", replaces, note: "only at night", because: { policyId: 1 }, reason: "policy 1" }];
+    const answers: (Answer | (() => Promise<Answer>))[] = [
+      async () => (await c.api("admin", "PUT", "/api/admin/machines/m1/note", { note: "out of service" }), call(set(null))),
+      call(set("out of service")), say("Noted."), say("Seen."),
+    ];
+    const model = scripted();
+    model.doGenerate = async () => {
+      const next = answers.shift()!;
+      return typeof next === "function" ? next() : next;
+    };
+    const c: TestCluster = testCluster({ model });
+    await c.addMachine("m1");
+    await post(c, "/api/admin/policies", { text: "m1 only at night" }, "admin");
+    expect(run(c, 1).steps.map((s) => s.toolCalls.map((x) => x.output))).toEqual([
+      [{ ok: false, error: "the note was changed meanwhile: look at it again" }],
+      [expect.objectContaining({ ok: true, noteBefore: "out of service", note: "only at night" })],
+      [],
+    ]);
+    expect((await get(c, "/api/machines"))[0].note).toBe("only at night");
+  });
+});
+
 describe("a machine's earlier note", () => {
   it("is on record without a key that it held", async () => {
     const KEY = "sk-test-0123456789";
-    const model = scripted(call(["set_machine_note", { machine: "m1", note: null, because: { policyId: 1 }, reason: "policy 1" }]), say("Removed."));
+    const model = scripted(call(["set_machine_note", { machine: "m1", replaces: "use [API key] here", note: null, because: { policyId: 1 }, reason: "policy 1" }]), say("Removed."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
     await c.addMachine("m1");
     await c.api("admin", "PUT", "/api/admin/machines/m1/note", { note: `use ${KEY} here` });

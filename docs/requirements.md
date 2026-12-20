@@ -195,7 +195,10 @@ Two layers.
   the job's and the ground's conversations no question of the agent's waits for
   a reply and there is no user's message that the run was not given, be it that it
   came during the run or that its event waits for a later one. The run that is
-  given it decides. Whether its text calls for cancelling is the agent's judgment. After any cancel, the machine takes new
+  given it decides. Unless a policy is the ground, the run must also have been
+  shown all that was said about the job and in the ground's conversation, in its
+  prompt or by asking for it, as a later message may change an intent or a
+  request. The same holds for ending a lasting request. Whether its text calls for cancelling is the agent's judgment. After any cancel, the machine takes new
   tasks once the termination signal has been delivered; a process that ignores
   it may overlap with its replacement until it is killed 5 s later. Further tools: machine
   reservations (exclusive use for a time window), user quotas, slow-start
