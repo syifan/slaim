@@ -145,7 +145,9 @@ Two layers.
   executables and argument structure, without the values). On each level the
   same job's finished tasks go before those of other jobs.
 - Memory used for scheduling is never below the declaration:
-  - an exact command that has finished before: `its peak × margin`;
+  - an exact command that has succeeded before: `its peak × margin`. A run
+    that failed does not count here, as it may have stopped before it needed
+    much, nor does one too short to be measured;
   - otherwise, a program that was seen before:
     `min(highest peak, declared × worst overrun) × margin`, where a task's
     overrun is its peak relative to its own declaration, and counts as at
@@ -153,7 +155,7 @@ Two layers.
     a sweep that declares too little is still caught;
   - otherwise the declaration.
 - A running task's peak so far is a lower bound: it can raise these figures,
-  but does not stand in for the peak of a finished task.
+  but does not stand in for the peak of a run that succeeded.
 - **Slow start** (deterministic rule): when a program has no history,
   only a few tasks run first; once their peak memory is known, the scheduler
   computes how many fit per machine and opens up. The policy agent may tune

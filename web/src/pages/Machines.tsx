@@ -288,7 +288,7 @@ export function Machines({ me }: { me: User }) {
       )}
 
       {(!!mismatches?.length || memoryGroups.error) && (
-        <Section title="Memory: declared and observed differ" hint="Jobs whose tasks use much more or much less memory than they declared. The scheduler goes by what it observed: “Scheduled now” is what it books for such a task whose exact arguments have not finished before.">
+        <Section title="Memory: declared and observed differ" hint="Jobs whose tasks use much more or much less memory than they declared. The scheduler goes by what it observed: “Scheduled now” is what it books for such a task whose exact arguments have not succeeded before.">
           <DataTable
             rows={mismatches}
             error={memoryGroups.error} updatedAt={memoryGroups.dataUpdatedAt}

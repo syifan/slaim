@@ -85,8 +85,8 @@ The response is the job, with its \`id\`.
 
 Memory is not enforced but measured, and later tasks are scheduled by what
 slaim has seen, though never below their declaration. A command that has
-finished before with the same arguments and environment is booked by its own
-peak, plus a margin. One with new arguments is judged by the same program's
+succeeded before with the same arguments and environment is booked by its own
+peak, plus a margin. Any other is judged by the same program's
 other tasks: if they used more than they declared, it is taken to do so too,
 by the same factor, up to the highest peak seen. So declare more for larger
 configurations rather than one figure for all. Of a program slaim has not
@@ -207,7 +207,7 @@ changed, each with a reason). If \`GET /api/info\` says
   needs attention; \`GET /api/cluster/history?hours=24\`: use every 5 minutes
 - \`GET /api/memory\`: declared and observed memory by job, program and
   declared memory. \`scheduledMb\` is what is booked now for such a task with
-  arguments that have not finished before
+  arguments that have not succeeded before
 - \`GET /api/reservations\`, \`GET /api/agent/runs\`
 - \`GET /api/tokens\`, \`DELETE /api/tokens/<id>\`
 `;

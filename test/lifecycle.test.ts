@@ -651,6 +651,24 @@ describe("memory learning end to end", () => {
     expect(groups.map((g: any) => [g.declaredMb, g.observedPeakMb]).sort((a: number[], b: number[]) => a[0]! - b[0]!)).toEqual([[500, 1000], [8000, 8000]]);
   });
 
+  it("goes by a command's own peak only if it succeeded and was measured, else by its program's", async () => {
+    const c = testCluster();
+    await c.addMachine("m1", { cores: 16, memoryMb: 64000 });
+    const run = async (size: number, exitCode: number, peakMb: number) => {
+      const { body: j } = await c.api("alice", "POST", "/api/jobs", job(1, { tasks: [{ command: `./sim --size ${size}` }] }));
+      await c.slaim.dispatcher.settled();
+      const booked = (await c.api("alice", "GET", "/api/machines")).body[0].scheduledMemoryMb;
+      c.executor.finish(dir(`${j.id}-0`, j.id), exitCode, peakMb);
+      await c.tick();
+      return booked;
+    };
+    await run(1, 0, 4000); // the program is known to use four times the 1000 MB declared
+    expect(await run(2, 1, 20)).toBe(4800); // crashes at once...
+    expect(await run(2, 0, 0)).toBe(4800); // ...which says nothing about the next try; too short to be measured...
+    expect(await run(2, 0, 1500)).toBe(4800); // ...and neither does that
+    expect(await run(2, 0, 1500)).toBe(1800); // now it is known
+  });
+
   it("knows a command from an earlier job", async () => {
     const c = testCluster();
     await c.addMachine("m1");

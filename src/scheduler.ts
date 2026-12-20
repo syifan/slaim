@@ -111,7 +111,10 @@ export interface Learnt<T> {
   anyJob: Map<string, T>;
 }
 
-/** Memory use of finished tasks: per program (fingerprint), and the peak per exact command (command key). */
+/**
+ * Memory use of finished tasks: per program (fingerprint), and per exact
+ * command (command key) its peak in runs that succeeded and were measured.
+ */
 export interface MemoryHistory {
   programs: Learnt<ProgramMemory>;
   commands: Learnt<number>;
@@ -205,12 +208,12 @@ export function learntMemory({ now, running, history, params }: Pick<SchedulerIn
     return Math.max(declaredMb, Math.min(peakMb, declaredMb * overrun) * params.memoryMargin);
   };
 
-  /** Memory to book for a task: by its own command's peak if that has finished before, else the estimate. */
+  /** Memory to book for a task: by its own command's peak if that has succeeded before, else the estimate. */
   const bookedMb = (t: TaskBase) => {
-    const finished = lookUp(history.commands, t.jobId, t.commandKey);
+    const completed = lookUp(history.commands, t.jobId, t.commandKey);
     // What a running task has used so far is only a lower bound: it can raise the booking, not replace the estimate.
-    const atLeast = Math.max(finished ?? 0, liveCommands.get(t.commandKey) ?? 0) * params.memoryMargin;
-    return Math.max(atLeast, finished === undefined ? estimateMb(t, t.declared.memoryMb) : t.declared.memoryMb);
+    const atLeast = Math.max(completed ?? 0, liveCommands.get(t.commandKey) ?? 0) * params.memoryMargin;
+    return Math.max(atLeast, completed === undefined ? estimateMb(t, t.declared.memoryMb) : t.declared.memoryMb);
   };
 
   return { knowsProgram, estimateMb, bookedMb };

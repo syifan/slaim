@@ -83,9 +83,9 @@ CREATE INDEX IF NOT EXISTS tasks_job_finished ON tasks(jobId, finishedAt);
 CREATE INDEX IF NOT EXISTS tasks_state_finished ON tasks(state, finishedAt);
 CREATE INDEX IF NOT EXISTS tasks_machine_state ON tasks(machine, state);
 CREATE INDEX IF NOT EXISTS tasks_fingerprint ON tasks(fingerprint, finishedAt);
--- The peaks of exact commands (Store.commandPeaks).
-CREATE INDEX IF NOT EXISTS tasks_measured_command ON tasks(commandKey, finishedAt, jobId, state, peakMemoryMb)
-  WHERE state IN ('succeeded', 'failed') AND peakMemoryMb IS NOT NULL;
+-- The peaks of exact commands that ran to the end (Store.commandPeaks).
+CREATE INDEX IF NOT EXISTS tasks_completed_command ON tasks(commandKey, finishedAt, jobId, state, peakMemoryMb)
+  WHERE state = 'succeeded' AND peakMemoryMb > 0;
 CREATE TABLE IF NOT EXISTS pending_kills (
   machine TEXT NOT NULL,
   runDir TEXT NOT NULL,
@@ -518,8 +518,14 @@ export const runDir = (job: Pick<Job, "id" | "user">, t: { id: number; attempt: 
 
 const WAITING = "('pending', 'lost')";
 const LIVE = "('pending', 'lost', 'running')";
-/** Tasks whose peak memory is known for good; as in the index tasks_measured_command. */
+/** Finished tasks that tell something about their program's memory use. */
 const MEASURED = "state IN ('succeeded', 'failed') AND peakMemoryMb IS NOT NULL";
+/**
+ * Tasks that tell what their exact command needs; as in the index
+ * tasks_completed_command. Not a failed one, which may have stopped before
+ * it needed much, nor one too short to be sampled (a peak of 0).
+ */
+const COMPLETED = "state = 'succeeded' AND peakMemoryMb > 0";
 
 /** A job (`jobs` in the query) has a task in one of these states. */
 const has = (states: string) => `EXISTS (SELECT 1 FROM tasks WHERE jobId = jobs.id AND state IN ${states})`;
@@ -1280,12 +1286,12 @@ export class Store {
     // In a sweep hardly any command has run before: one lookup per live task
     // tells, and only those that have are looked at further. The index is
     // named because SQLite would otherwise read the whole job for `inJob`.
-    const measured = `tasks INDEXED BY tasks_measured_command WHERE commandKey = l.commandKey AND ${MEASURED}`;
+    const completed = `tasks INDEXED BY tasks_completed_command WHERE commandKey = l.commandKey AND ${COMPLETED}`;
     for (const r of this.all<{ jobId: number; commandKey: string; inJob: number | null; inAnyJob: number }>(
       `SELECT l.jobId, l.commandKey,
-         (SELECT max(peakMemoryMb) FROM ${measured} AND jobId = l.jobId) AS inJob,
-         (SELECT max(peakMemoryMb) FROM (SELECT peakMemoryMb FROM ${measured} ORDER BY finishedAt DESC LIMIT ?)) AS inAnyJob
-       FROM (SELECT DISTINCT jobId, commandKey FROM tasks l WHERE state IN ${live} AND EXISTS (SELECT 1 FROM ${measured})) l`,
+         (SELECT max(peakMemoryMb) FROM ${completed} AND jobId = l.jobId) AS inJob,
+         (SELECT max(peakMemoryMb) FROM (SELECT peakMemoryMb FROM ${completed} ORDER BY finishedAt DESC LIMIT ?)) AS inAnyJob
+       FROM (SELECT DISTINCT jobId, commandKey FROM tasks l WHERE state IN ${live} AND EXISTS (SELECT 1 FROM ${completed})) l`,
       recent,
     )) {
       if (r.inJob !== null) sameJob.set(`${r.jobId}|${r.commandKey}`, r.inJob);

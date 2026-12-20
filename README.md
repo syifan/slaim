@@ -214,7 +214,7 @@ captured there.
 A small wrapper records the exit code and samples the memory of the task's
 process group (VmHWM from `/proc` on Linux, RSS from `ps` on macOS). Memory
 limits are not enforced; the scheduler learns from the measured peaks, of the
-same command with the same arguments if it has run before, else of the same
+same command with the same arguments if it has succeeded before, else of the same
 program (see [Memory learning](docs/requirements.md#memory-learning)).
 Outputs stay on the worker until someone asks for them through the API; the
 head keeps only a text preview of the end of an exited task's `stderr`, to group

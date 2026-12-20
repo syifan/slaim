@@ -118,8 +118,9 @@ describe("paged and filtered lists", () => {
     expect(programs.sameJob.size).toBe(200);
     expect(programs.sameJob.get(`${id}|./c7/run`)).toEqual({ peakMb: 1007, overrun: 10.07 });
     expect(programs.anyJob.get("./c199/run")!.peakMb).toBe(1199);
-    expect(commands.sameJob.size).toBe(200);
-    expect(commands.anyJob.get(commandKey("./c199/run", {}))).toBe(1199);
+    expect(commands.sameJob.size).toBe(100); // those that succeeded
+    expect(commands.anyJob.get(commandKey("./c198/run", {}))).toBe(1198);
+    expect(commands.anyJob.has(commandKey("./c199/run", {}))).toBe(false);
     // Asked for some groups, the same peaks for those.
     const some = store.memoryHistory({ groups: [{ jobId: id, fingerprint: "./c7/run" }, { jobId: id, fingerprint: "./c9/run" }] }).programs;
     expect([...some.sameJob].map(([key, { peakMb }]) => [key, peakMb])).toEqual([[`${id}|./c7/run`, 1007], [`${id}|./c9/run`, 1009]]);
