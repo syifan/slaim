@@ -80,7 +80,7 @@ slaim.start();
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
     clearInterval(churn);
-    slaim.dispatcher.pause();
+    slaim.closing();
     server.close(() => void slaim.stop().finally(() => process.exit(0)));
   });
 }

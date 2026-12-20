@@ -4,6 +4,7 @@ import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono, type Context } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -11,7 +12,7 @@ import type { LanguageModel } from "ai";
 import { z } from "zod";
 import { newSecret, type Auth } from "./auth.ts";
 import { GITHUB_LOGIN, type Config } from "./config.ts";
-import { JOB_FILTER_STATES, REQUEST_STATES, contentHash, jobDir, runDir, userKey, type Job, type Machine, type NewTask, type Store, type User } from "./db.ts";
+import { JOB_FILTER_STATES, REQUEST_STATES, UNFINISHED_STATES, contentHash, jobDir, runDir, userKey, type Job, type Machine, type NewTask, type Store, type Subject, type User } from "./db.ts";
 import { targetOf, usageInput, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
@@ -41,9 +42,18 @@ export interface ApiContext {
   headPublicKey: string;
   /** Directory of the built website; nothing is served if absent. */
   webDir?: string;
+  /** Aborted when the head shuts down: nobody is kept waiting for messages then. */
+  closing: AbortSignal;
 }
 
-type Env = { Variables: { user: User } };
+/** `tokenName`: of the API token that the call came with; null for the website's. */
+type Env = { Variables: { user: User; tokenName: string | null } };
+
+/** After this many messages sent with API tokens in a row, a conversation goes on only once someone writes on the website: two agents must not talk for ever. */
+export const TOKEN_MESSAGES = 20;
+
+/** How often a request that waits for messages looks for them. */
+const LOOK_MS = 1000;
 
 const resourcesSchema = z.strictObject({
   cores: z.number().positive().optional(),
@@ -162,6 +172,9 @@ const limit = (c: Context, fallback: number) => {
 
 const TASK_STATES = ["pending", "running", "succeeded", "failed", "lost", "cancelled"] as const;
 
+/** A filter that is either left out or `true`. */
+const onlyTrue = z.literal("true").transform(() => true).optional();
+
 /** The filters of the job list; `active=true` is the older spelling of `state=unfinished`. */
 const jobQuery = z.object({
   user: z.string().optional(),
@@ -170,6 +183,7 @@ const jobQuery = z.object({
   label: z.string().optional(),
   q: z.string().optional(),
   days: z.coerce.number().positive().optional(),
+  awaitingReply: onlyTrue,
   offset: z.coerce.number().int().min(0).default(0),
 });
 
@@ -194,6 +208,17 @@ const runQuery = z.object({
   request: z.coerce.number().int().optional(),
   offset: z.coerce.number().int().min(0).default(0),
 });
+
+const messageQuery = z.object({
+  job: z.coerce.number().int().optional(),
+  request: z.coerce.number().int().optional(),
+  user: z.string().min(1).optional(),
+  after: z.coerce.number().int().min(0).default(0),
+  /** Seconds. */
+  wait: z.coerce.number().min(0).max(60).default(0),
+});
+
+const textSchema = z.object({ text: z.string().min(1).max(4000) });
 
 const query = <T>(c: Context, schema: z.ZodType<T>): T => parse(schema, c.req.query());
 
@@ -260,9 +285,10 @@ export function createApi(ctx: ApiContext): Hono<Env> {
 
   app.use("/api/*", async (c, next) => {
     const token = bearer(c);
-    const user = token ? auth.authenticate(token) : undefined;
-    if (!user) throw new HTTPException(401, { message: "missing or invalid token" });
-    c.set("user", user);
+    const known = token ? auth.authenticate(token) : undefined;
+    if (!known) throw new HTTPException(401, { message: "missing or invalid token" });
+    c.set("user", known.user);
+    c.set("tokenName", known.token.kind === "api" ? known.token.name : null);
     await next();
   });
   app.use("/api/admin/*", async (c, next) => {
@@ -381,6 +407,32 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     // polls, and gives the freed resources to other tasks.
     void monitor.requestTick().catch((e) => console.error(e));
     return c.json(store.getJobSummary(id(c)));
+  });
+
+  /** Adds a message of the caller's to a conversation and wakes the policy agent. To be called in a transaction. */
+  const say = (c: Context<Env>, about: Subject, owner: string, text: string) => {
+    const token = c.get("tokenName");
+    if (token !== null && store.tokenMessages(about) >= TOKEN_MESSAGES) {
+      const page = "jobId" in about ? `jobs/${about.jobId}` : `agent/requests/${about.requestId}`;
+      throw new HTTPException(409, {
+        message: `the last ${TOKEN_MESSAGES} messages here were sent with API tokens: a person must go on, on the website: ${config.publicUrl}/${page}`,
+      });
+    }
+    const message = store.addMessage(about, { author: c.get("user").login, token, text });
+    policy.emit({ type: "message_posted", messageId: message.id, user: owner, ...about });
+    return message;
+  };
+  app.post("/api/jobs/:id/messages", async (c) => {
+    const job = ownJob(c);
+    const { text } = parse(textSchema, await json(c));
+    const message = store.transaction(() => {
+      const { state } = store.getJobSummary(job.id)!;
+      if (!UNFINISHED_STATES.includes(state)) {
+        throw new HTTPException(409, { message: `the job is finished (${state}): nothing can be changed about it any more. For anything else, submit a request: POST /api/requests` });
+      }
+      return say(c, { jobId: job.id }, job.user, text);
+    });
+    return c.json(message, 201);
   });
 
   app.put("/api/jobs/:id/inputs/*", async (c) => {
@@ -510,7 +562,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   // ---- natural-language requests and the policy agent
 
   app.post("/api/requests", async (c) => {
-    const { text } = parse(z.object({ text: z.string().min(1).max(4000) }), await json(c));
+    const { text } = parse(textSchema, await json(c));
     const user = c.get("user").login;
     const requestId = store.transaction(() => {
       const requestId = store.addRequest(user, text);
@@ -520,7 +572,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     return c.json(store.getRequest(requestId), 201);
   });
   app.get("/api/requests", (c) => {
-    const filter = query(c, z.object({ user: z.string().optional(), status: z.enum(REQUEST_STATES).optional() }));
+    const filter = query(c, z.object({ user: z.string().optional(), status: z.enum(REQUEST_STATES).optional(), awaitingReply: onlyTrue }));
     return c.json(store.listRequests({ ...filter, limit: limit(c, 100) }));
   });
   app.get("/api/requests/:id", (c) => {
@@ -529,12 +581,52 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     // The agent's reasoning: what it changed in the runs that were given the request, and its summary.
     return c.json({ ...request, ...store.agentAnswer(request.id) });
   });
-  /** Ends a lasting request, or takes an open one back. For its user and admins. */
-  app.post("/api/requests/:id/withdraw", (c) => {
+  /** Only a request's user and admins may write about it or end it. */
+  const ownRequest = (c: Context<Env>) => {
     const user = c.get("user");
     const request = store.getRequest(id(c));
     if (!request) throw new HTTPException(404, { message: "no such request" });
     if (userKey(request.user) !== userKey(user.login) && !user.isAdmin) throw new HTTPException(403, { message: "not your request" });
+    return request;
+  };
+  /** A message to an answered request opens it again. */
+  app.post("/api/requests/:id/messages", async (c) => {
+    const { text } = parse(textSchema, await json(c));
+    const message = store.transaction(() => {
+      const request = ownRequest(c);
+      if (request.status === "ended" || request.status === "withdrawn") {
+        throw new HTTPException(409, { message: `the request is over (${request.status}): submit a new one` });
+      }
+      const message = say(c, { requestId: request.id }, request.user, text);
+      store.reopenRequest(request.id);
+      return message;
+    });
+    return c.json(message, 201);
+  });
+  /**
+   * Messages of all conversations, oldest first. With `wait`, if there are
+   * none yet, the answer comes as soon as there is one, or is an empty list
+   * after that many seconds.
+   */
+  app.get("/api/messages", async (c) => {
+    const { wait, ...filter } = query(c, messageQuery);
+    const find = () => store.listMessages({ ...filter, limit: limit(c, 100) });
+    // Not by the date, which may be set meanwhile.
+    const until = performance.now() + wait * 1000;
+    const gone = wait > 0 ? AbortSignal.any([c.req.raw.signal, ctx.closing]) : ctx.closing;
+    let messages = find();
+    while (messages.length === 0 && performance.now() < until && !gone.aborted) {
+      await sleep(Math.min(LOOK_MS, until - performance.now()), undefined, { signal: gone }).catch(() => {});
+      if (!gone.aborted) messages = find();
+    }
+    // Else the open connection would hold up the shutdown.
+    if (ctx.closing.aborted) c.header("connection", "close");
+    return c.json(messages);
+  });
+  /** Ends a lasting request, or takes an open one back. */
+  app.post("/api/requests/:id/withdraw", (c) => {
+    const user = c.get("user");
+    const request = ownRequest(c);
     store.transaction(() => {
       if (!store.endRequest(request.id, "withdrawn", `withdrawn by ${user.login}`)) {
         throw new HTTPException(409, { message: `the request is ${request.status}: only an open or a lasting one can be withdrawn` });
@@ -564,7 +656,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
 
   app.get("/api/admin/policies", (c) => c.json(store.listPolicies()));
   app.post("/api/admin/policies", async (c) => {
-    const { text } = parse(z.object({ text: z.string().min(1).max(4000) }), await json(c));
+    const { text } = parse(textSchema, await json(c));
     const policyId = store.transaction(() => {
       const policyId = store.addPolicy(text, c.get("user").login);
       policy.emit({ type: "policy_changed" });
@@ -702,6 +794,18 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const { draining } = parse(z.object({ draining: z.boolean().default(true) }), await json(c).catch(() => ({})));
     store.updateMachine(machine(c).name, { draining });
     dispatcher.schedule();
+    return c.json(machineView(machine(c)));
+  });
+  /** What the policy agent and everybody should know about the machine, in plain words; may be empty. */
+  app.put("/api/admin/machines/:name/note", async (c) => {
+    const { note } = parse(z.strictObject({ note: z.string().trim().max(4000) }), await json(c));
+    store.transaction(() => {
+      const m = machine(c);
+      if (note === m.note) return;
+      store.updateMachine(m.name, { note });
+      auditChanges(store, c.get("user").login, `machines.${m.name}`, { note: m.note }, { note });
+      policy.emit({ type: "machine_note_changed", machine: m.name });
+    });
     return c.json(machineView(machine(c)));
   });
   /** Machines with a higher preference are used first. */

@@ -9,7 +9,7 @@ import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, ty
  * database of another version is refused. It is kept in the file as SQLite's
  * `user_version`, which is 0 in those from before versions were counted.
  */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 /**
  * SQLite schema and data access. Column names are camelCase so rows map
@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS machines (
   preference INTEGER NOT NULL DEFAULT 0,    -- higher is used first
   status TEXT NOT NULL DEFAULT 'unprobed',  -- 'unprobed' | 'ready' | 'unreachable' | 'error'
   draining INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',            -- what the admins say about it, in their words
+  pausedAt INTEGER, pauseReason TEXT,       -- the policy agent lets no task start there; without effect while it is off
   error TEXT,
   os TEXT, arch TEXT, cores INTEGER, memoryMb REAL, gpus INTEGER,
   load1 REAL, freeMemoryMb REAL, freeDiskMb REAL, measuredAt INTEGER,
@@ -131,6 +133,20 @@ CREATE TABLE IF NOT EXISTS requests (
   endedAt INTEGER,
   endReason TEXT
 );
+CREATE TABLE IF NOT EXISTS messages (    -- what is said about a job or a request after its opening words (jobs.intent, requests.text)
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  requestId INTEGER REFERENCES requests(id),
+  jobId INTEGER REFERENCES jobs(id),
+  author TEXT,                           -- null: the policy agent
+  token TEXT,                            -- the name of the API token it was sent with; null: on the website, or by the agent
+  text TEXT NOT NULL,
+  question INTEGER NOT NULL DEFAULT 0,   -- the agent waits for a reply
+  runId INTEGER REFERENCES agent_runs(id), -- in which the agent wrote it
+  at INTEGER NOT NULL,
+  CHECK ((requestId IS NULL) <> (jobId IS NULL))
+);
+CREATE INDEX IF NOT EXISTS messages_request ON messages(requestId, id);
+CREATE INDEX IF NOT EXISTS messages_job ON messages(jobId, id);
 CREATE TABLE IF NOT EXISTS wakeups (     -- what the policy agent wants to be woken for
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at INTEGER NOT NULL,
@@ -269,6 +285,10 @@ export interface Machine {
   /** `error`: a task could not be started there; a successful probe makes it ready again. */
   status: "unprobed" | "ready" | "unreachable" | "error";
   draining: boolean;
+  /** What the admins say about it, in their words; may be empty. */
+  note: string;
+  /** The policy agent lets no task start there, for anybody. Null if it does, and while the agent is off. */
+  paused: { since: number; reason: string } | null;
   error: string | null;
   os: string | null;
   arch: string | null;
@@ -323,6 +343,10 @@ export interface JobSummary extends Omit<Job, "token"> {
   taskResources: ResourceRange | null;
   /** Held by the job's running tasks. */
   coresInUse: number;
+  /** In its conversation, besides its intent. */
+  messages: number;
+  /** The last of them is a question of the policy agent, and its owner can still answer. */
+  awaitingReply: boolean;
 }
 
 /** Tasks that were added to a job together. Their indices follow each other. */
@@ -387,6 +411,38 @@ export interface Request {
   endsAt: number | null;
   endedAt: number | null;
   endReason: string | null;
+  /** In its conversation, besides its text. */
+  messages: number;
+  /** The last of them is a question of the policy agent, and its user can still answer. */
+  awaitingReply: boolean;
+}
+
+/** A conversation is about one job or one request. */
+export type Subject = { jobId: number } | { requestId: number };
+
+/** Something said in a conversation after its opening words, which are the job's intent or the request's text. */
+export interface Message {
+  id: number;
+  requestId: number | null;
+  jobId: number | null;
+  /** Null: the policy agent. */
+  author: string | null;
+  /** The name of the API token it was sent with; null if it was written on the website, or by the agent. */
+  token: string | null;
+  text: string;
+  /** The agent waits for a reply. */
+  question: boolean;
+  /** The run in which the agent wrote it. */
+  runId: number | null;
+  at: number;
+}
+
+/** `user`: in the conversations about that user's jobs and requests. `after`: a message's id. */
+export interface MessageFilter {
+  job?: number;
+  request?: number;
+  user?: string;
+  after?: number;
 }
 
 /** A time at which the policy agent wants to be woken. */
@@ -547,6 +603,7 @@ export interface JobFilter {
   label?: string;
   q?: string;
   days?: number;
+  awaitingReply?: boolean;
 }
 
 export const JOB_FILTER_STATES = ["idle", "held", "pending", "running", "succeeded", "failed", "cancelled", "unfinished", "finished", "failures"] as const;
@@ -730,6 +787,12 @@ const JOB_STATE_SQL: Record<JobFilterState, string> = {
   failures: has("('failed')"),
 };
 
+/** The last message about a job or a request (`of` names its id) is a question of the policy agent. */
+const asked = (key: "jobId" | "requestId", of: string) => `coalesce((SELECT question FROM messages WHERE ${key} = ${of} ORDER BY id DESC LIMIT 1), 0) = 1`;
+/** To a finished job or a request that is over nobody can reply. */
+const REQUEST_AWAITS_REPLY = `status NOT IN ('ended', 'withdrawn') AND ${asked("requestId", "requests.id")}`;
+const REQUEST_COLUMNS = `*, (SELECT count(*) FROM messages WHERE requestId = requests.id) AS messages, (${REQUEST_AWAITS_REPLY}) AS awaitingReply`;
+
 /** `text` for a LIKE pattern that matches it anywhere. */
 const contains = (text: string) => `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 
@@ -903,12 +966,12 @@ export class Store {
     ).id;
   }
 
-  /** The owner of the token with this hash; also records the use. */
-  useToken(hash: string): User | undefined {
-    const t = this.get<{ id: number; user: string }>("SELECT id, user FROM tokens WHERE hash = ?", hash);
+  /** The token with this hash and its owner; also records the use. */
+  useToken(hash: string): { user: User; token: Pick<Token, "name" | "kind"> } | undefined {
+    const t = this.get<Token>("SELECT id, user, name, kind FROM tokens WHERE hash = ?", hash);
     if (!t) return undefined;
     this.run("UPDATE tokens SET lastUsedAt = ? WHERE id = ?", Date.now(), t.id);
-    return this.getUser(t.user);
+    return { user: this.getUser(t.user)!, token: { name: t.name, kind: t.kind } };
   }
 
   listTokens(user: string): Token[] {
@@ -924,8 +987,9 @@ export class Store {
 
   // ---- machines
 
-  private toMachine = (r: Row): Machine => ({
+  private toMachine = ({ pausedAt, pauseReason, ...r }: Row): Machine => ({
     ...(r as unknown as Machine),
+    paused: this.agentOn && pausedAt !== null ? { since: pausedAt as number, reason: pauseReason as string } : null,
     labels: JSON.parse(r.labels as string),
     draining: !!r.draining,
   });
@@ -964,11 +1028,19 @@ export class Store {
   }
 
   /** Updates the given columns of a machine. */
-  updateMachine(name: string, fields: Partial<Omit<Machine, "id" | "name" | "labels" | "draining">> & { draining?: boolean }): void {
+  updateMachine(name: string, fields: Partial<Omit<Machine, "id" | "name" | "labels" | "draining" | "paused">> & { draining?: boolean }): void {
     const entries = Object.entries(fields).filter(([, v]) => v !== undefined);
     if (entries.length === 0) return;
     const values = entries.map(([, v]) => (typeof v === "boolean" ? Number(v) : v)) as SQLInputValue[];
     this.run(`UPDATE machines SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE name = ?`, ...values, name);
+  }
+
+  /** The policy agent lets no task start on the machine, or with null lets them start again. Running tasks finish. */
+  pauseMachine(name: string, reason: string | null): void {
+    this.run(
+      "UPDATE machines SET pausedAt = CASE WHEN ?1 IS NULL THEN NULL ELSE coalesce(pausedAt, ?2) END, pauseReason = ?1 WHERE name = ?3",
+      reason, Date.now(), name,
+    );
   }
 
   /** Removes a machine, and with it the kills still pending there. */
@@ -1087,8 +1159,14 @@ export class Store {
     else state = taskCounts.cancelled && !taskCounts.succeeded ? "cancelled" : "succeeded";
     const { token: _token, ...rest } = job;
     const coresInUse = byState.find((r) => r.state === "running")?.cores ?? 0;
-    if (!UNFINISHED_STATES.includes(state)) rest.agentHold = null; // nothing is left to hold
-    return { ...rest, state, taskCounts, taskResources: resourceRange(byState), coresInUse };
+    const unfinished = UNFINISHED_STATES.includes(state);
+    if (!unfinished) rest.agentHold = null; // nothing is left to hold
+    // `question` is that of the row with the highest id.
+    const { messages, question } = this.get<{ messages: number; question: number | null }>(
+      "SELECT count(*) AS messages, max(id), question FROM messages WHERE jobId = ?", job.id,
+    )!;
+    const awaitingReply = unfinished && question === 1;
+    return { ...rest, state, taskCounts, taskResources: resourceRange(byState), coresInUse, messages, awaitingReply };
   }
 
   getJobSummary(id: number): JobSummary | undefined {
@@ -1104,6 +1182,7 @@ export class Store {
       args.push(filter.user);
     }
     if (filter.state) where.push(JOB_STATE_SQL[filter.state]);
+    if (filter.awaitingReply) where.push(UNFINISHED, asked("jobId", "jobs.id"));
     if (filter.label) {
       where.push("EXISTS (SELECT 1 FROM json_each(jobs.labels) WHERE value = ?)");
       args.push(filter.label);
@@ -1554,9 +1633,9 @@ export class Store {
     });
   }
 
-  /** What the policy agent changed since `since`, newest first, but for letting jobs start, which it does with every one. */
+  /** What the policy agent changed since `since`, newest first, but for letting jobs start, which it does with every one, and for what it only said. */
   agentActions(since: number, limit: number): AgentLogEntry[] {
-    return this.all<Row>("SELECT * FROM agent_log WHERE at >= ? AND action <> 'release_jobs' ORDER BY id DESC LIMIT ?", since, limit).map(this.toAgentLogEntry);
+    return this.all<Row>("SELECT * FROM agent_log WHERE at >= ? AND action NOT IN ('release_jobs', 'send_message') ORDER BY id DESC LIMIT ?", since, limit).map(this.toAgentLogEntry);
   }
 
   // ---- memory history
@@ -1648,39 +1727,55 @@ export class Store {
     );
   }
 
-  // ---- requests, policies, reservations, params
+  // ---- requests
 
   addRequest(user: string, text: string): number {
     return this.run("INSERT INTO requests (user, text, createdAt) VALUES (?, ?, ?)", user, text, Date.now()).id;
   }
 
-  getRequest(id: number): Request | undefined {
-    return this.get<Request>("SELECT * FROM requests WHERE id = ?", id);
+  private toRequest = (r: Row): Request => ({ ...(r as unknown as Request), awaitingReply: !!r.awaitingReply });
+
+  private requests(where: string, ...args: SQLInputValue[]): Request[] {
+    return this.all<Row>(`SELECT ${REQUEST_COLUMNS} FROM requests WHERE ${where}`, ...args).map(this.toRequest);
   }
 
-  listRequests(filter: { user?: string; status?: Request["status"]; limit: number }): Request[] {
-    return this.all<Request>(
-      "SELECT * FROM requests WHERE (?1 IS NULL OR user = ?1 COLLATE NOCASE) AND (?2 IS NULL OR status = ?2) ORDER BY id DESC LIMIT ?3",
+  getRequest(id: number): Request | undefined {
+    return this.requests("id = ?", id)[0];
+  }
+
+  listRequests(filter: { user?: string; status?: Request["status"]; awaitingReply?: boolean; limit: number }): Request[] {
+    return this.requests(
+      `(?1 IS NULL OR user = ?1 COLLATE NOCASE) AND (?2 IS NULL OR status = ?2) AND ${filter.awaitingReply ? REQUEST_AWAITS_REPLY : "1"} ORDER BY id DESC LIMIT ?3`,
       filter.user ?? null, filter.status ?? null, filter.limit,
     );
   }
 
   /** All of them, oldest first. */
   openRequests(): Request[] {
-    return this.all<Request>("SELECT * FROM requests WHERE status = 'open' ORDER BY id");
+    return this.requests("status = 'open' ORDER BY id");
   }
 
   /** Those in force, oldest first. */
   lastingRequests(): Request[] {
-    return this.all<Request>("SELECT * FROM requests WHERE status = 'lasting' ORDER BY id");
+    return this.requests("status = 'lasting' ORDER BY id");
   }
 
+  /** The agent's answer, also in place of an earlier one; one in force stays in force. False, changing nothing, if the request cannot get it. */
   resolveRequest(id: number, status: "done" | "declined" | "lasting", resolution: string, runId: number, endsAt: number | null = null): boolean {
     return (
       this.run(
-        "UPDATE requests SET status = ?, resolution = ?, runId = ?, resolvedAt = ?, endsAt = ? WHERE id = ? AND status = 'open'",
+        `UPDATE requests SET status = ?1, resolution = ?2, runId = ?3, resolvedAt = ?4, endsAt = ?5
+         WHERE id = ?6 AND (status IN ('open', 'done', 'declined') OR (status = 'lasting' AND ?1 = 'lasting'))`,
         status, resolution, runId, Date.now(), endsAt, id,
       ).changes > 0
+    );
+  }
+
+  /** An answered request is open again; one in force stays so. */
+  reopenRequest(id: number): void {
+    this.run(
+      "UPDATE requests SET status = 'open', resolution = NULL, runId = NULL, resolvedAt = NULL, endsAt = NULL WHERE id = ? AND status IN ('done', 'declined')",
+      id,
     );
   }
 
@@ -1692,10 +1787,64 @@ export class Store {
 
   /** Ends the lasting requests whose end has come and returns them. */
   expireRequests(now: number): Request[] {
-    const due = this.all<Request>("SELECT * FROM requests WHERE status = 'lasting' AND endsAt <= ?", now);
+    const due = this.requests("status = 'lasting' AND endsAt <= ?", now);
     for (const r of due) this.endRequest(r.id, "ended", "its end has come");
     return due;
   }
+
+  // ---- conversations
+
+  private toMessage = (r: Row): Message => ({ ...(r as unknown as Message), question: !!r.question });
+
+  addMessage(subject: Subject, m: Pick<Message, "text"> & Partial<Pick<Message, "author" | "token" | "question" | "runId">>): Message {
+    const { jobId = null, requestId = null } = subject as { jobId?: number; requestId?: number };
+    const { id } = this.run(
+      "INSERT INTO messages (requestId, jobId, author, token, text, question, runId, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      requestId, jobId, m.author ?? null, m.token ?? null, m.text, m.question ? 1 : 0, m.runId ?? null, Date.now(),
+    );
+    return this.getMessage(id)!;
+  }
+
+  getMessage(id: number): Message | undefined {
+    const r = this.get<Row>("SELECT * FROM messages WHERE id = ?", id);
+    return r && this.toMessage(r);
+  }
+
+  /** Oldest first; with `latest` the last ones rather than the first, still oldest first. */
+  listMessages(filter: MessageFilter & { limit: number; latest?: boolean }): Message[] {
+    const where = ["id > ?"];
+    const args: SQLInputValue[] = [filter.after ?? 0];
+    if (filter.job !== undefined) (where.push("jobId = ?"), args.push(filter.job));
+    if (filter.request !== undefined) (where.push("requestId = ?"), args.push(filter.request));
+    if (filter.user !== undefined) {
+      where.push("coalesce((SELECT user FROM jobs WHERE jobs.id = jobId), (SELECT user FROM requests WHERE requests.id = requestId)) = ? COLLATE NOCASE");
+      args.push(filter.user);
+    }
+    const found = this.all<Row>(`SELECT * FROM messages WHERE ${where.join(" AND ")} ORDER BY id ${filter.latest ? "DESC" : ""} LIMIT ?`, ...args, filter.limit);
+    return (filter.latest ? found.reverse() : found).map(this.toMessage);
+  }
+
+  /** How many messages of a conversation were sent with API tokens since the last one from the website. */
+  tokenMessages(subject: Subject): number {
+    const [key, id] = "jobId" in subject ? ["jobId", subject.jobId] : ["requestId", subject.requestId];
+    return this.get<{ n: number }>(
+      `SELECT count(*) AS n FROM messages WHERE ${key} = ?1 AND token IS NOT NULL
+         AND id > coalesce((SELECT max(id) FROM messages WHERE ${key} = ?1 AND author IS NOT NULL AND token IS NULL), 0)`,
+      id as number,
+    )!.n;
+  }
+
+  /** Whether the run, or one before it, was given the message's event. */
+  wasGiven(message: Message, runId: number): boolean {
+    const [key, id] = message.jobId !== null ? ["jobId", message.jobId] : ["requestId", message.requestId];
+    return this.get(
+      `SELECT 1 FROM agent_run_events re JOIN agent_events e ON e.id = re.eventId
+       WHERE re.runId <= ? AND json_extract(event, '$.${key}') = ? AND json_extract(event, '$.messageId') = ?`,
+      runId, id, message.id,
+    ) !== undefined;
+  }
+
+  // ---- wake-ups, policies, reservations, params
 
   addWakeup(w: Pick<Wakeup, "at" | "note" | "reason" | "runId">): number {
     return this.run("INSERT INTO wakeups (at, note, reason, runId, createdAt) VALUES (?, ?, ?, ?, ?)", w.at, w.note, w.reason, w.runId, Date.now()).id;
@@ -1802,8 +1951,8 @@ export class Store {
    * only: of events that say the same it keeps the first, as the next run
    * sees the state after all of them. A request that a successful run has
    * answered meanwhile, or a job it has decided, needs no other run. Left
-   * out are new requests that are over by now and all about jobs that were
-   * cancelled: so a text that a provider refuses can be taken out of the way.
+   * out are new requests and messages whose request is over by now, and all
+   * about jobs that were cancelled: so a text that a provider refuses can be taken out of the way.
    */
   takeAgentEvents(limit: number): AgentEvent[] {
     return this.transaction(() => {
@@ -1818,7 +1967,7 @@ export class Store {
       return this.all<Row>(
         `SELECT id, at, event FROM agent_events WHERE runId IS NULL
            AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id = json_extract(event, '$.jobId') AND cancelled = 1)
-           AND NOT (json_extract(event, '$.type') = 'request_submitted'
+           AND NOT (json_extract(event, '$.type') IN ('request_submitted', 'message_posted')
              AND EXISTS (SELECT 1 FROM requests WHERE requests.id = json_extract(event, '$.requestId') AND status IN ('withdrawn', 'ended')))
          ORDER BY id LIMIT ?`,
         limit,
@@ -1925,9 +2074,9 @@ export class Store {
     return [...byId.values()].sort((a, b) => a.id - b.id);
   }
 
-  /** Whether the agent may have changed something because of a request, or may be about to: a run in progress may have read it. */
+  /** Whether the agent may have changed something because of a request, not only said something, or may be about to: a run in progress may have read it. */
   mayHaveActedOn(requestId: number): boolean {
-    return this.get("SELECT 1 FROM agent_runs WHERE finishedAt IS NULL") !== undefined || this.changesForRequest(requestId).length > 0;
+    return this.get("SELECT 1 FROM agent_runs WHERE finishedAt IS NULL") !== undefined || this.changesForRequest(requestId).some((c) => c.action !== "send_message");
   }
 
   /** The columns of a run as listed: without what it was given, which may be long. */

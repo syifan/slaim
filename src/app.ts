@@ -36,6 +36,8 @@ export interface Slaim {
   policy: PolicyEngine;
   /** Starts the monitor; its first tick reconciles the database with the workers. */
   start(): void;
+  /** Call before the HTTP server is closed: no task is placed from here on, and nobody is kept waiting for messages. */
+  closing(): void;
   stop(): Promise<void>;
 }
 
@@ -65,6 +67,7 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
   };
   const policy = new PolicyEngine(store, runners, () => dispatcher.schedule(), { redact: (value) => currentRedactor()(value), retry: deps.agentRetry });
   const monitor = new Monitor(store, executor, dispatcher, (e) => policy.emit(e), () => settings.get("monitor"));
+  const closing = new AbortController();
   const auth = new Auth(store, config.auth, deps.fetch);
   // The cluster's use is recorded every few minutes, for the history on the Cluster page.
   let sampler: NodeJS.Timeout | null = null;
@@ -89,6 +92,7 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     currentRedactor,
     headPublicKey: deps.headPublicKey,
     webDir: deps.webDir,
+    closing: closing.signal,
   });
 
   return {
@@ -104,10 +108,14 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
       sample();
       sampler = setInterval(sample, USAGE_SAMPLE_MS);
     },
+    closing() {
+      dispatcher.pause();
+      closing.abort();
+    },
     /** Call after the HTTP server has closed, so that no request starts new work. */
     async stop() {
       if (sampler) clearInterval(sampler);
-      dispatcher.pause();
+      this.closing();
       await monitor.stop();
       await policy.stop();
       // The starts under way are waited for.

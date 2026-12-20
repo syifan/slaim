@@ -118,6 +118,7 @@ const TONES: Record<string, Tone> = {
   ready: "good",
   unprobed: "neutral",
   draining: "warning",
+  paused: "warning",
   unreachable: "bad",
   error: "bad",
   // requests
@@ -127,6 +128,7 @@ const TONES: Record<string, Tone> = {
   lasting: "active",
   ended: "neutral",
   withdrawn: "neutral",
+  awaiting: "warning",
   // the policy agent
   enabled: "good",
   disabled: "warning",

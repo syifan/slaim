@@ -55,7 +55,7 @@ export type Attention =
 
 /** What `GET /api/cluster/summary` returns. */
 export interface ClusterSummary {
-  /** Of ready machines (draining ones too: their tasks still run), against what running tasks hold. */
+  /** Of ready machines (draining and paused ones too: their tasks still run), against what running tasks hold. */
   cores: { capacity: number; used: number };
   memoryMb: { capacity: number; scheduled: number };
   gpus: { capacity: number; used: number };
@@ -87,7 +87,7 @@ export function clusterSummary(store: Store, now = Date.now()): ClusterSummary {
     cores: { capacity: sum(ready, (m) => m.capacity.cores), used: sum(machines, (m) => m.usedCores) },
     memoryMb: { capacity: sum(ready, (m) => m.capacity.memoryMb), scheduled: sum(machines, (m) => m.scheduledMemoryMb) },
     gpus: { capacity: sum(ready, (m) => m.capacity.gpus), used: sum(machines, (m) => m.usedGpus) },
-    machines: { total: machines.length, ready: ready.filter((m) => !m.draining).length, draining: ready.filter((m) => m.draining).length, down: down.length },
+    machines: { total: machines.length, ready: ready.filter((m) => !m.draining && !m.paused).length, draining: ready.filter((m) => m.draining).length, down: down.length },
     tasks: { running: sum(users, (u) => u.running), waiting: sum(users, (u) => u.waiting) },
     users,
     attention,

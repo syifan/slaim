@@ -59,7 +59,7 @@ describe("tokens", () => {
     expect(JSON.stringify(list)).not.toContain(token);
     expect(list[1].lastUsedAt).toBeGreaterThan(0);
     // The database holds the hash, never the token.
-    expect(c.slaim.store.useToken(hashToken(token))?.login).toBe("alice");
+    expect(c.slaim.store.useToken(hashToken(token))).toMatchObject({ user: { login: "alice" }, token: { kind: "api" } });
     expect(c.slaim.store.useToken(token)).toBeUndefined();
 
     expect((await c.api("bob", "DELETE", `/api/tokens/${id}`)).status).toBe(404); // not bob's

@@ -8,6 +8,7 @@ import { Failing, runPath, RunState } from "../components/agent.tsx";
 import { Notice, QueryError, Section, StateChip } from "../components/bits.tsx";
 import { FinishedBars } from "../components/charts.tsx";
 import { CancelTask } from "../components/CancelTask.tsx";
+import { Conversation } from "../components/Conversation.tsx";
 import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
@@ -362,6 +363,9 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
         )}
       </Group>
 
+      {j.awaitingReply && (
+        <Stack mt="sm"><Notice tone="warning" title="The policy agent has a question about this job"><a href="#conversation">Read it and reply</a></Notice></Stack>
+      )}
       {unfinished && <AgentDecision job={j} />}
 
       <div className="counts">
@@ -388,6 +392,13 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
           <Tasks job={j} p={p} groups={progress.data?.failureGroups ?? []} mayChange={mayChange} />
         </div>
         <div>
+          <Conversation
+            about={{ job: j.id }}
+            opening={{ author: j.user, at: j.createdAt, text: j.intent }}
+            awaitingReply={j.awaitingReply}
+            mayWrite={mayChange}
+            closed={unfinished ? null : "This job is finished. For anything else, ask on the Policy agent page."}
+          />
           {progress.data && <Failures progress={progress.data} counts={c} p={p} />}
           {progress.data && <WhereItRuns progress={progress.data} p={p} />}
           <AgentRuns jobId={j.id} />

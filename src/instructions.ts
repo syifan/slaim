@@ -78,8 +78,10 @@ A task's command is a shell command line; this job needs no input files:
   deadline Friday", "do not use marin-5 between 8 am and 10 pm" or "not
   before Monday". Write it as your user would say it, with
   the time zone if it is not the cluster's. Leave it out if
-  there is nothing to say. For a wish about more than this job see section 6.
-  Put no secrets into an intent, a request or a command: the agent's runs are
+  there is nothing to say. It opens the job's conversation: the policy agent may
+  ask something back, and you can add to it later (section 7). For a wish
+  about more than this job see section 6.
+  Put no secrets into an intent, a request, a message or a command: the agent's runs are
   on record, and every user can read them there.
 - \`hold: true\` keeps the job from starting until you call
   \`POST /api/jobs/<id>/start\`. Use it when you upload input files (section 3).
@@ -205,7 +207,8 @@ have only standard tools: sh, curl, tar and the like.
   no need to submit it again: while the agent's model cannot be reached
   (\`GET /api/agent/status\` says whether it is \`failing\`), new jobs wait.
   \`machines\` lists the machines the agent allows, null for any, and
-  \`machinesReason\` says why.
+  \`machinesReason\` says why. \`awaitingReply\` is true while the agent
+  waits for an answer to a question about the job (section 7).
 - \`GET /api/jobs/<id>/summary\`: counts by task state, finished tasks per
   10 minutes, an estimate of the time left, and failures grouped by exit code
   and the last line of stderr: the 20 largest groups, each with a \`key\`,
@@ -238,7 +241,8 @@ have only standard tools: sh, curl, tar and the like.
   cancelled stays on the worker. A job ends as cancelled if all its tasks
   were cancelled; otherwise the other tasks decide.
 
-Poll at a calm pace (every 30 seconds or slower). slaim sends no messages.
+Poll at a calm pace (every 30 seconds or slower). slaim does not call you: look
+for messages of its policy agent as section 7 says.
 
 ## 5. Fetch outputs
 
@@ -257,8 +261,8 @@ This also works while the task is running.
 
 For wishes that are not about one job, e.g. "I need machine marin-3 to
 myself for two days" or "until Friday, do not run my jobs on marin-5 between
-8 am and 10 pm", and for jobs you have already submitted, e.g. "let job 12
-wait until tonight":
+8 am and 10 pm", submit a request. (What is about one unfinished job you can
+also write in its conversation, section 7.)
 
     curl -X POST ${url}/api/requests \\
       -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
@@ -282,12 +286,64 @@ while, or until the agent is on again. \`GET /api/requests?user=<login>&status=l
 in force. While the agent's model cannot be reached
 (\`GET /api/agent/status\` says whether it is \`failing\`), requests wait and are
 answered later; do not send them again. If \`GET /api/info\` says
-\`"agentEnabled": false\`, nobody will answer requests. Put no secrets into a
-request: every user can read it.
+\`"agentEnabled": false\`, nobody will answer requests or messages until the
+agent is on. Put no secrets into a request or a message: every user can read it.
+
+## 7. Talk with the policy agent
+
+Every job and every request has a conversation. Its opening words are the job's
+\`intent\` or the request's \`text\`, which the list of messages does not
+repeat. Say more at any time, e.g. "this is urgent now" or "let it wait until
+tonight":
+
+    curl -X POST ${url}/api/jobs/<id>/messages \\
+      -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
+      -d '{"text": "this is urgent now"}'
+
+and the same at \`/api/requests/<id>/messages\`. Status 409 means that the job
+is finished or the request over: submit a new request. A message to a request
+that was done or declined opens it again.
+
+\`GET /api/messages\` lists messages, oldest first: \`id\`, \`jobId\` or
+\`requestId\`, \`author\` (null for slaim's policy agent), \`token\` (the name
+of the API token it was sent with, if any), \`text\`, \`question\` and
+\`at\`. Filters: \`job=<id>\`, \`request=<id>\`, \`user=<login>\` (all
+conversations about that user's jobs and requests), \`after=<message id>\`.
+With \`wait=<seconds>\`, up to 60, the answer comes as soon as there is a
+matching message, or is an empty list when the time is up.
+
+After you submit something, wait for the agent's messages in the background. This
+prints what the policy agent writes to your user and exits, so that you notice:
+
+    # SEEN: the id of the last message you have read, 0 at first.
+    SEEN=\${SEEN:-0}
+    while true; do
+      NEW=$(curl -fsS -H "Authorization: Bearer $SLAIM_TOKEN" \\
+        "${url}/api/messages?user=<login>&after=$SEEN&wait=60") || { sleep 30; continue; }
+      SEEN=$(printf %s "$NEW" | jq "last.id // $SEEN")
+      FROM_AGENT=$(printf %s "$NEW" | jq -c '.[] | select(.author == null)')
+      if [ -n "$FROM_AGENT" ]; then printf "%s\\n" "$FROM_AGENT"; break; fi
+    done
+
+Handle what it printed, then start it again with \`SEEN\` set to the last id.
+
+- A message with \`question: true\` waits for a reply. Answer it if you know the
+  answer; if not, ask your user, and do not guess. The agent says what it does
+  until then. \`GET /api/jobs?user=<login>&awaitingReply=true\` and
+  \`GET /api/requests?user=<login>&awaitingReply=true\` list what waits for
+  you.
+- Other messages need no answer. Send no thanks or confirmations: each message
+  costs a run of the agent.
+- After 20 messages from API tokens without one from the website, a
+  conversation takes no more from tokens (status 409): ask your user to go on on
+  the website, at the address in the error.
 
 ## Other endpoints
 
-- \`GET /api/machines\`: machines with OS, arch, labels, size and current use
+- \`GET /api/machines\`: machines with OS, arch, labels, size and current use.
+  \`note\` is what the admins say about the machine, e.g. when it may be used;
+  while \`paused\` is not null, the policy agent lets no new tasks start there,
+  for the \`reason\` in it
 - \`GET /api/tasks?state=running\`: tasks across all jobs, newest first
 - \`GET /api/agent/runs?job=<jobId>\`: the policy agent's runs that were woken
   by an event about the job or changed something about it, newest first;

@@ -343,6 +343,7 @@ describe("decisions about a job", () => {
   it.each([
     ["hold it", ["hold_job", { jobId: 1, reason: "request 1" }], ["pending"]],
     ["take it off the machine", machinesFor(["m2"], "request 1"), ["m2"]],
+    ["pause the machine", ["pause_machine", { machine: "m1", reason: "request 1" }], ["m2"]],
   ] as [string, [string, unknown], string[]][])("%s also while its start still waits on the head", async (_, decision, then) => {
     const c = testCluster({ model: scripted(release(1), say("Released."), call(decision), say("Done.")) });
     await c.addMachine("m1", {}, { preference: 1 });

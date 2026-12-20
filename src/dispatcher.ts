@@ -8,13 +8,13 @@ const declared = ({ cores, memoryMb, gpus, diskMb }: Resources): Resources => ({
 
 /**
  * What the scheduler needs to know about a machine. A machine takes tasks
- * only when it is ready, not draining, and its load and free memory have
- * been measured.
+ * only when it is ready, neither draining nor paused by the policy agent, and
+ * its load and free memory have been measured.
  */
 function machineState(m: Machine): MachineState {
   return {
     name: m.name,
-    schedulable: m.status === "ready" && !m.draining && m.measuredAt !== null,
+    schedulable: m.status === "ready" && !m.draining && !m.paused && m.measuredAt !== null,
     os: m.os ?? "",
     arch: m.arch ?? "",
     labels: m.labels,
@@ -155,10 +155,10 @@ export class Dispatcher {
       const now = this.store.getTask(task.id);
       return now?.state === "running" && now.attempt === task.attempt;
     };
-    /** The policy agent may have held the job or taken the machine off its list meanwhile. */
+    /** The policy agent may have held the job, taken the machine off its list or paused the machine meanwhile. */
     const allowed = () => {
       const { agentHold, machines } = this.store.getJob(task.jobId)!;
-      return !agentHold && (!machines || machines.includes(machine.name));
+      return !agentHold && (!machines || machines.includes(machine.name)) && !this.store.getMachine(machine.name)?.paused;
     };
     try {
       // A start can wait for a connection to its worker. If the task was

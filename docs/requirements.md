@@ -11,9 +11,9 @@ Items under **Deferred** are agreed to be left out of the first version.
 ## Users and roles
 
 - **Users** are members of a team. They submit and query work through their
-  own agents, which call slaim's REST API. There is no chat with slaim and
-  slaim sends no messages to users; users and their agents look at the API
-  and the website.
+  own agents, which call slaim's REST API. They and slaim's policy agent can
+  write to each other about a job or a request; slaim sends nothing by itself:
+  users and their agents look at the API and the website.
 - **Admins** (one or more) manage the cluster and write scheduling policy in
   natural language, e.g. "use the x86 machines before the arm64 ones" or
   "user alice has higher priority this week".
@@ -202,22 +202,37 @@ Two layers.
   ends it for a later request of the same user or a policy. The agent is
   woken to undo what it had set because of it. Policies take precedence over
   requests.
+- **Conversations**: a job's intent and a request's text each open a
+  conversation, in which the owner, admins and the agent can write at any time
+  while the job is unfinished or the request not over. A message to an answered
+  request opens it again. It makes no difference whether a person writes on the
+  website or an agent with an API token, whose name is shown. The agent can ask
+  a question; until the reply it cancels nothing because of that conversation.
+  A client can wait for new messages with a request that stays open for up to
+  a minute. After 20 messages from API tokens in a row a person must go on on
+  the website.
+- **Notes on machines**: admins describe a machine in their own words; the
+  agent keeps to it as to a policy. It may change a note itself only on the
+  word of an admin, which it names and the code checks.
+- **Pausing a machine**: the agent can keep new tasks of everybody from
+  starting there until it resumes it. Running tasks finish. This is apart from
+  an admin's draining.
 - **Wake-ups**: for rules that depend on time the agent schedules when it is
   to be woken next. One that was missed fires as soon as the head is up and
   the agent on. Times are meant in the head's time zone unless the text says
   otherwise. They are not exact: until the agent has answered a wake-up, tasks
   of released jobs may start under the old settings, and then run to their
   end.
-- While the agent is off, jobs start at once, and its holds and machine
-  limits are suspended until it is on again.
+- While the agent is off, jobs start at once, and its holds, machine
+  limits and pauses are suspended until it is on again.
 - Users submit natural-language requests that are not tied to one job (e.g.
   "I need marin-3 exclusively for two days") through a dedicated API
   endpoint. Each request's status and the agent's reasoning are queryable.
 - Every change the agent makes is logged with a reason and shown on the
   website.
 - It is **event-triggered**, not periodic. A rule-based filter decides which
-  events wake it: new job or request, end of a lasting request, admin policy
-  change, a wake-up, task failure, reservation expiry, long-waiting jobs. Ordinary task completion
+  events wake it: new job or request, a message, end of a lasting request, change of
+  the admins' policies or of a machine's note, a wake-up, task failure, reservation expiry, long-waiting jobs. Ordinary task completion
   does not wake it.
 - Events are coalesced: at most one agent run at a time; events arriving
   during a run are batched into the next run. They wait in the database until
@@ -279,13 +294,15 @@ Two layers.
     current rate, failures grouped by exit code and last line of stderr,
     the machines it runs on, and a paged, filtered table of its tasks.
   - **Machines**: a dense, sortable table of every machine's resources
-    (cores, memory, disk, GPUs) and use.
+    (cores, memory, disk, GPUs) and use, its note, and whether the agent has
+    paused it.
   - A **Go to** box: a job, a task or a machine by its id or name.
 - A **policy agent log**: every run, with all that is on record about it, and
   whether the agent is failing; the requests in force, with a way to withdraw
-  them, and the agent's pending wake-ups. A job's page shows whether the agent
-  holds it, since when and why, and the machines it is limited to, and links
-  to the runs about it.
+  them, and the agent's pending wake-ups. First comes what waits for the
+  reader's own reply. Each request has a page with its conversation. A job's page shows whether the agent
+  holds it, since when and why, and the machines it is limited to, its
+  conversation, and links to the runs about it.
 - An **admin console**, for admins only, with a tab per area: users;
   scheduler parameters; the policy agent (natural-language policies, and its
   model and API key, with a connection test); the monitor (poll interval,
@@ -293,7 +310,7 @@ Two layers.
   SSH defaults (user and work directory of new machines, extra ssh
   arguments); and an **audit log** of the changes to the scheduler parameters, the
   agent's model settings, the monitor, the SSH defaults and a machine's SSH
-  settings (not of users and policies): who, when,
+  settings and note (not of users and policies): who, when,
   which setting, old and new value (secrets masked).
 
 ## Implementation
@@ -320,7 +337,8 @@ Two layers.
 - PostgreSQL as the database, and migrating existing deployments' data and
   configuration.
 - Abuse prevention.
-- Chat with slaim and messages from slaim to users.
+- Messages that reach users outside the website and the API: e-mail, webhooks.
+- Conversations about single tasks, and attachments.
 - Using a small model, instead of rules, to decide when to wake the policy
   agent.
 - Exposing slaim outside the private network.

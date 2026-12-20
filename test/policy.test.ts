@@ -20,6 +20,8 @@ describe("event filter", () => {
     expect(wakes({ type: "job_waiting_long", jobId: 1 })).toBe(true);
     expect(wakes({ type: "job_submitted", jobId: 1, user: "a", intent: "urgent" })).toBe(true);
     expect(wakes({ type: "job_submitted", jobId: 1, user: "a", intent: "" })).toBe(true);
+    expect(wakes({ type: "message_posted", messageId: 1, user: "a", jobId: 1 })).toBe(true);
+    expect(wakes({ type: "machine_note_changed", machine: "m" })).toBe(true);
     expect(wakes({ type: "task_finished", taskId: 1, jobId: 1, exitCode: 0, firstFailureOfJob: false })).toBe(false);
     expect(wakes({ type: "task_finished", taskId: 1, jobId: 1, exitCode: 1, firstFailureOfJob: true })).toBe(true);
     expect(wakes({ type: "task_finished", taskId: 2, jobId: 1, exitCode: 1, firstFailureOfJob: false })).toBe(false);
@@ -278,8 +280,8 @@ describe("agent", () => {
     await c.slaim.policy.idle();
     const tools = (model.doGenerateCalls[0]!.tools ?? []).map((t) => t.name).sort();
     expect(tools).toEqual([
-      "cancel_job", "cancel_reservation", "cancel_wakeup", "create_reservation", "end_request", "hold_job", "list_jobs", "query_job", "query_state",
-      "release_jobs", "resolve_request", "schedule_wakeup", "set_job_machines", "set_job_priority", "set_machine_preference", "set_scheduler_params", "set_user_quota",
+      "cancel_job", "cancel_reservation", "cancel_wakeup", "create_reservation", "end_request", "hold_job", "list_jobs", "pause_machine", "query_job", "query_state",
+      "release_jobs", "resolve_request", "resume_machine", "schedule_wakeup", "send_message", "set_job_machines", "set_job_priority", "set_machine_note", "set_machine_preference", "set_scheduler_params", "set_user_quota",
     ]);
   });
 
