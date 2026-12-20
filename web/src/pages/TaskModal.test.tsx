@@ -24,7 +24,7 @@ test("the output shown is that of the task's current attempt, and is read again 
         return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
     }
   });
-  const { queryClient } = renderApp(<TaskModal taskId={7} mayChange={false} onClose={() => {}} />);
+  const { queryClient } = renderApp(<TaskModal taskId={7} cancelFor={null} onClose={() => {}} />);
   expect(await screen.findByText("first attempt, so far")).toBeTruthy();
   expect(screen.getByText("result-1.csv")).toBeTruthy();
 

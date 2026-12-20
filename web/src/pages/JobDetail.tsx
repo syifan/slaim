@@ -142,8 +142,7 @@ function Tasks({ job, p, groups, mayChange }: { job: Job; p: Params; groups: Fai
           { header: "Exit", align: "right", cell: (t) => t.exitCode !== null && <span className={t.exitCode ? "fail-text" : undefined}>{t.exitCode}</span> },
           { header: "Peak mem", align: "right", nowrap: true, cell: (t) => t.peakMemoryMb != null && size(t.peakMemoryMb) },
           { header: "Ran for", align: "right", nowrap: true, cell: (t) => t.startedAt && duration((t.finishedAt ?? Date.now()) - t.startedAt) },
-          { header: "Finished", nowrap: true, cell: (t) => <span className="muted">{ago(t.finishedAt)}</span> },
-          ...(mayChange ? [{ header: "", align: "right" as const, cell: (t: Task) => <CancelTask task={t} /> }] : []),
+          { header: "Finished", nowrap: true, cell: (t) => (mayChange && t.finishedAt === null ? <CancelTask task={t} /> : <span className="muted">{ago(t.finishedAt)}</span>) },
         ]}
         footer={tasks.data && <Pager page={p.page} pageSize={PAGE_SIZE} total={tasks.data.total} loading={tasks.isPlaceholderData} onChange={(page) => p.set({ page: page > 1 ? String(page) : null })} />}
       />
@@ -348,7 +347,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
           <Inputs path={path} />
         </div>
       </div>
-      {p.openTask !== null && <TaskModal taskId={p.openTask} mayChange={mayChange} onClose={() => p.set({ task: null })} />}
+      {p.openTask !== null && <TaskModal taskId={p.openTask} cancelFor={mayChange ? j.id : null} onClose={() => p.set({ task: null })} />}
     </Stack>
   );
 }

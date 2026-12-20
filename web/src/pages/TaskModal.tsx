@@ -1,4 +1,5 @@
 import { Code, Group, Modal, ScrollArea, SimpleGrid, Stack, Text, Title } from "@mantine/core";
+import { useModals } from "@mantine/modals";
 import { useQuery } from "@tanstack/react-query";
 import { encodePath, previewFile } from "../api/client.ts";
 import { POLL, useApiQuery } from "../api/hooks.ts";
@@ -107,14 +108,20 @@ function Details({ task, mayChange }: { task: Task; mayChange: boolean }) {
   );
 }
 
-/** One task: its facts, its stdout and stderr, and its output files. With `mayChange` it can be cancelled. */
-export function TaskModal({ taskId, mayChange, onClose }: { taskId: number; mayChange: boolean; onClose: () => void }) {
+/**
+ * One task: its facts, its stdout and stderr, and its output files.
+ * An address can name a task of any job; it can be cancelled here only if it
+ * is one of the job `cancelFor` (null: none).
+ */
+export function TaskModal({ taskId, cancelFor, onClose }: { taskId: number; cancelFor: number | null; onClose: () => void }) {
   const narrow = useIsNarrow();
+  const asking = useModals().modals.length > 0;
   const task = useApiQuery<Task>(`/api/tasks/${taskId}`);
   return (
-    <Modal opened onClose={onClose} title={`Task #${taskId}`} size="xl" fullScreen={narrow}>
+    // Escape answers an open question, and does not close this page under it as well.
+    <Modal opened onClose={onClose} closeOnEscape={!asking} title={`Task #${taskId}`} size="xl" fullScreen={narrow}>
       <QueryError error={task.error} updatedAt={task.dataUpdatedAt} />
-      {task.data ? <Details task={task.data} mayChange={mayChange} /> : !task.error && <Text size="sm" c="dimmed">Loading…</Text>}
+      {task.data ? <Details task={task.data} mayChange={task.data.jobId === cancelFor} /> : !task.error && <Text size="sm" c="dimmed">Loading…</Text>}
     </Modal>
   );
 }
