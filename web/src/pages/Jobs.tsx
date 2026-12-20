@@ -8,7 +8,7 @@ import { Page, StateChip } from "../components/bits.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
-import { ago, cores, count, resources } from "../format.ts";
+import { ago, cores, count, resourceRange } from "../format.ts";
 import { pageOf, useQueryParams } from "../useQueryParams.ts";
 
 const PAGE_SIZE = 25;
@@ -31,7 +31,7 @@ const LABELS: Record<Filter, string> = {
 /** What a job holds now, or why it holds nothing. */
 function Now({ job }: { job: Job }) {
   const running = job.taskCounts.running ?? 0;
-  if (running > 0) return <>{cores(running * job.cores)}</>;
+  if (running > 0) return <>{cores(job.coresInUse)}</>;
   return <StateChip state={job.state} label={job.state === "pending" ? "waiting" : job.state} />;
 }
 
@@ -139,7 +139,7 @@ export function Jobs({ me }: { me: User }) {
             },
             { header: "Owner", nowrap: true, cell: (j) => <UserName user={j.user} /> },
             { header: "Tasks", nowrap: true, cell: (j) => <Progress job={j} /> },
-            { header: "Per task", nowrap: true, cell: (j) => <span className="muted">{resources(j)}</span> },
+            { header: "Per task", nowrap: true, cell: (j) => <span className="muted">{resourceRange(j.taskResources)}</span> },
             { header: "Cores now", align: "right", nowrap: true, cell: (j) => <Now job={j} /> },
             { header: "Priority", align: "right", cell: (j) => j.priority },
             { header: "Submitted ↓", nowrap: true, cell: (j) => <span className="muted">{ago(j.createdAt)}</span> },

@@ -100,3 +100,22 @@ test("the history names who used the cluster in that time, also when it is idle 
   const bar = screen.getByRole("img", { name: "Cores in use by user" });
   expect(within(bar).getByTitle("carol: 5").style.background).toBe("var(--s-user-1)");
 });
+
+test("explains a long wait by what even the smallest waiting task needs", async () => {
+  const needs = (cores: number) => ({ cores, memoryMb: 1024, gpus: 0, diskMb: 0 });
+  const waiting = { kind: "waiting", jobId: 5, user: "alice", name: "sweep", intent: "", waiting: 3, since: Date.now() - 7_200_000 };
+  const machine = { name: "m1", status: "ready", draining: false, labels: [], cores: 8, capacity: { cores: 8, memoryMb: 8192, gpus: 0 }, usedCores: 6, usedGpus: 0, runningTasks: 1 };
+  const show = (min: number, max: number) => {
+    vi.stubGlobal("fetch", fakeFetch({
+      "GET /api/cluster/summary": { body: { ...summary, attention: [{ ...waiting, taskResources: { min: needs(min), max: needs(max) } }] } },
+      "GET /api/cluster/history?hours=24": { body: [] },
+      "GET /api/machines": { body: [machine] },
+    }));
+    return renderApp(<Cluster />, "/");
+  };
+  const { unmount } = show(1, 4); // the smallest fits: the cores are not what it waits for
+  expect(await screen.findByText(/each needs 1 to 4 cores, 1\.0 GB\.$/)).toBeTruthy();
+  unmount();
+  show(3, 4);
+  expect(await screen.findByText(/each needs 3 to 4 cores, 1\.0 GB; the most free on any machine is 2 cores\./)).toBeTruthy();
+});

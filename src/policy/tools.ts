@@ -24,7 +24,7 @@ export function snapshot(store: Store) {
         memoryMb: Math.round(capacity(m).memoryMb),
         gpus: capacity(m).gpus,
         runningTasks: here.length,
-        coresInUse: here.reduce((n, t) => n + t.job.cores, 0),
+        coresInUse: here.reduce((n, t) => n + t.cores, 0),
         measuredLoad: m.load1,
       };
     }),
@@ -36,7 +36,7 @@ export function snapshot(store: Store) {
       priority: j.priority,
       state: j.state,
       taskCounts: j.taskCounts,
-      perTask: { cores: j.cores, memoryMb: j.memoryMb, gpus: j.gpus },
+      perTask: j.taskResources,
       constraints: { os: j.os, arch: j.arch, labels: j.labels },
       submittedAt: iso(j.createdAt),
     })),
@@ -173,7 +173,7 @@ export function agentTools(store: Store, runId: number) {
     }),
     set_scheduler_params: tool({
       description:
-        "Tune memory learning. slowStartTasks: tasks of a command with unknown memory use that may run at once. slowStartProbeSeconds: how long such a task must run before its memory use counts as known. memoryMargin: scheduled memory is max(declared, observed peak × margin). maxLoadFactor and loadToleranceCores: a machine counts as full when its measured load exceeds cores × maxLoadFactor + loadToleranceCores.",
+        "Tune memory learning. slowStartTasks: tasks of a program with unknown memory use that may run at once. slowStartProbeSeconds: how long such a task must run before its memory use counts as known. memoryMargin: observed peaks are booked with this factor on top. maxLoadFactor and loadToleranceCores: a machine counts as full when its measured load exceeds cores × maxLoadFactor + loadToleranceCores.",
       inputSchema: z.object({
         slowStartTasks: z.number().int().min(1).optional(),
         slowStartProbeSeconds: z.number().min(0).optional(),

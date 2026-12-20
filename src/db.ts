@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import { DEFAULT_PARAMS, type SchedulerParams } from "./scheduler.ts";
+import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, type Resources, type SchedulerParams } from "./scheduler.ts";
 
 /**
  * SQLite schema and data access. Column names are camelCase so rows map
@@ -46,7 +46,6 @@ CREATE TABLE IF NOT EXISTS jobs (
   name TEXT NOT NULL DEFAULT '',
   intent TEXT NOT NULL DEFAULT '',
   priority INTEGER NOT NULL DEFAULT 0,
-  cores REAL NOT NULL, memoryMb REAL NOT NULL, gpus INTEGER NOT NULL, diskMb REAL NOT NULL,
   os TEXT, arch TEXT, labels TEXT NOT NULL DEFAULT '[]',
   token TEXT NOT NULL,             -- handed to the job's tasks; grants read access to its inputs only
   held INTEGER NOT NULL DEFAULT 0,
@@ -62,7 +61,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   idx INTEGER NOT NULL,
   command TEXT NOT NULL,
   env TEXT NOT NULL DEFAULT '{}',
-  fingerprint TEXT NOT NULL,
+  cores REAL NOT NULL, memoryMb REAL NOT NULL, gpus INTEGER NOT NULL, diskMb REAL NOT NULL,
+  fingerprint TEXT NOT NULL,       -- names the program, whatever its argument values
+  commandKey TEXT NOT NULL,        -- names the exact command and environment
   state TEXT NOT NULL DEFAULT 'pending',
   machine TEXT,
   attempt INTEGER NOT NULL DEFAULT 0,
@@ -75,12 +76,16 @@ CREATE TABLE IF NOT EXISTS tasks (
   errorLine TEXT,                  -- the last line of that
   failureKey TEXT                  -- of a failed task: names its group, by exit code and that line
 );
--- Also covers the peaks learned per command group (Store.memoryHistory).
-CREATE INDEX IF NOT EXISTS tasks_job_state ON tasks(jobId, state, fingerprint, peakMemoryMb);
+-- Holds all that is read of each task to sum up a job (Store.tasksByState) or
+-- to learn a program's memory use in it (Store.programMemory).
+CREATE INDEX IF NOT EXISTS tasks_job_state ON tasks(jobId, state, fingerprint, memoryMb, peakMemoryMb, cores, gpus, diskMb);
 CREATE INDEX IF NOT EXISTS tasks_job_finished ON tasks(jobId, finishedAt);
 CREATE INDEX IF NOT EXISTS tasks_state_finished ON tasks(state, finishedAt);
 CREATE INDEX IF NOT EXISTS tasks_machine_state ON tasks(machine, state);
 CREATE INDEX IF NOT EXISTS tasks_fingerprint ON tasks(fingerprint, finishedAt);
+-- The peaks of exact commands (Store.commandPeaks).
+CREATE INDEX IF NOT EXISTS tasks_measured_command ON tasks(commandKey, finishedAt, jobId, state, peakMemoryMb)
+  WHERE state IN ('succeeded', 'failed') AND peakMemoryMb IS NOT NULL;
 CREATE TABLE IF NOT EXISTS pending_kills (
   machine TEXT NOT NULL,
   runDir TEXT NOT NULL,
@@ -212,10 +217,6 @@ export interface Job {
   name: string;
   intent: string;
   priority: number;
-  cores: number;
-  memoryMb: number;
-  gpus: number;
-  diskMb: number;
   os: string | null;
   arch: string | null;
   labels: string[];
@@ -227,18 +228,31 @@ export interface Job {
   createdAt: number;
 }
 
+/** The least and the most that any of some tasks declares, of each resource by itself. */
+export interface ResourceRange {
+  min: Resources;
+  max: Resources;
+}
+
 export interface JobSummary extends Omit<Job, "token"> {
   state: JobState;
   taskCounts: Partial<Record<TaskState, number>>;
+  taskResources: ResourceRange;
+  /** Held by the job's running tasks. */
+  coresInUse: number;
 }
 
-export interface Task {
+/** A task, with the resources it declares. */
+export interface Task extends Resources {
   id: number;
   jobId: number;
   idx: number;
   command: string;
   env: Record<string, string>;
+  /** Names the program: tasks that differ only in argument values share it. */
   fingerprint: string;
+  /** Names the exact command and environment (see `commandKey`). */
+  commandKey: string;
   state: TaskState;
   machine: string | null;
   attempt: number;
@@ -254,6 +268,10 @@ export interface Task {
   /** Of a failed task: its failure group's key (see `failureKey`). */
   failureKey: string | null;
 }
+
+const SCHEDULED_COLUMNS = ["id", "jobId", "fingerprint", "commandKey", "cores", "memoryMb", "gpus", "diskMb", "machine", "startedAt", "peakMemoryMb"] as const;
+/** What the scheduler reads of a task, with its job. */
+export type ScheduledTask = Pick<Task, (typeof SCHEDULED_COLUMNS)[number]> & { job: Job };
 
 export interface Request {
   id: number;
@@ -317,19 +335,21 @@ export interface NewJob {
   name: string;
   intent: string;
   priority: number;
-  cores: number;
-  memoryMb: number;
-  gpus: number;
-  diskMb: number;
   os: string | null;
   arch: string | null;
   labels: string[];
   token: string;
   held: boolean;
-  tasks: { command: string; env: Record<string, string>; fingerprint: string }[];
+  tasks: NewTask[];
 }
 
-/** Memory declared by a job against what its tasks actually used. */
+export interface NewTask extends Resources {
+  command: string;
+  env: Record<string, string>;
+  fingerprint: string;
+}
+
+/** Memory declared against memory used, for the tasks of one job that run the same program and declare the same. */
 export interface MemoryGroup {
   jobId: number;
   user: string;
@@ -444,9 +464,8 @@ export interface WaitingJob {
   user: string;
   name: string;
   intent: string;
-  cores: number;
-  memoryMb: number;
-  gpus: number;
+  /** Of its waiting tasks. */
+  taskResources: ResourceRange;
   waiting: number;
   /** When a task of it was last placed, or else when it was submitted. */
   since: number;
@@ -459,6 +478,12 @@ export interface WaitingJob {
  */
 export function failureKey(exitCode: number, line: string | null): string {
   return createHash("sha256").update(`${exitCode}\n${line ?? ""}`).digest("base64url").slice(0, 16);
+}
+
+/** Names a command with its arguments and environment: equal for tasks that run exactly the same thing. */
+export function commandKey(command: string, env: Record<string, string>): string {
+  const sorted = Object.entries(env).sort(([a], [b]) => (a < b ? -1 : 1));
+  return createHash("sha256").update(JSON.stringify([command, sorted])).digest("base64url").slice(0, 16);
 }
 
 /** The last non-empty line of a text; what groups failures. */
@@ -493,6 +518,8 @@ export const runDir = (job: Pick<Job, "id" | "user">, t: { id: number; attempt: 
 
 const WAITING = "('pending', 'lost')";
 const LIVE = "('pending', 'lost', 'running')";
+/** Tasks whose peak memory is known for good; as in the index tasks_measured_command. */
+const MEASURED = "state IN ('succeeded', 'failed') AND peakMemoryMb IS NOT NULL";
 
 /** A job (`jobs` in the query) has a task in one of these states. */
 const has = (states: string) => `EXISTS (SELECT 1 FROM tasks WHERE jobId = jobs.id AND state IN ${states})`;
@@ -525,6 +552,25 @@ export const USAGE_KEEP_MS = 7 * DAY;
  * reservation can differ from the user's current one: compare users by this.
  */
 export const userKey = (login: string) => login.toLowerCase();
+
+/** Some tasks of a job: how many, the cores they declare together, and the range of each resource. */
+interface TasksInState {
+  state: TaskState;
+  n: number;
+  cores: number;
+  minCores: number; minMemoryMb: number; minGpus: number; minDiskMb: number;
+  maxCores: number; maxMemoryMb: number; maxGpus: number; maxDiskMb: number;
+}
+
+/** Over the tasks of all these states; there is at least one. */
+function resourceRange(rows: TasksInState[]): ResourceRange {
+  const min = (of: (r: TasksInState) => number) => Math.min(...rows.map(of));
+  const max = (of: (r: TasksInState) => number) => Math.max(...rows.map(of));
+  return {
+    min: { cores: min((r) => r.minCores), memoryMb: min((r) => r.minMemoryMb), gpus: min((r) => r.minGpus), diskMb: min((r) => r.minDiskMb) },
+    max: { cores: max((r) => r.maxCores), memoryMb: max((r) => r.maxMemoryMb), gpus: max((r) => r.maxGpus), diskMb: max((r) => r.maxDiskMb) },
+  };
+}
 
 export class Store {
   private db: DatabaseSync;
@@ -717,13 +763,16 @@ export class Store {
   createJob(j: NewJob): number {
     return this.transaction(() => {
       const jobId = this.run(
-        `INSERT INTO jobs (user, name, intent, priority, cores, memoryMb, gpus, diskMb, os, arch, labels, token, held, createdAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        j.user, j.name, j.intent, j.priority, j.cores, j.memoryMb, j.gpus, j.diskMb, j.os, j.arch,
+        `INSERT INTO jobs (user, name, intent, priority, os, arch, labels, token, held, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        j.user, j.name, j.intent, j.priority, j.os, j.arch,
         JSON.stringify(j.labels), j.token, j.held ? 1 : 0, Date.now(),
       ).id;
-      const insert = this.prepare("INSERT INTO tasks (jobId, idx, command, env, fingerprint) VALUES (?, ?, ?, ?, ?)");
-      j.tasks.forEach((t, idx) => insert.run(jobId, idx, t.command, JSON.stringify(t.env), t.fingerprint));
+      const insert = this.prepare(
+        "INSERT INTO tasks (jobId, idx, command, env, cores, memoryMb, gpus, diskMb, fingerprint, commandKey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      j.tasks.forEach((t, idx) =>
+        insert.run(jobId, idx, t.command, JSON.stringify(t.env), t.cores, t.memoryMb, t.gpus, t.diskMb, t.fingerprint, commandKey(t.command, t.env)));
       return jobId;
     });
   }
@@ -733,14 +782,20 @@ export class Store {
     return r && this.toJob(r);
   }
 
+  /** The job's tasks in each state: how many, and what they declare. */
+  private tasksByState(jobId: number): TasksInState[] {
+    return this.all<TasksInState>(
+      `SELECT state, count(*) AS n, total(cores) AS cores,
+         min(cores) AS minCores, min(memoryMb) AS minMemoryMb, min(gpus) AS minGpus, min(diskMb) AS minDiskMb,
+         max(cores) AS maxCores, max(memoryMb) AS maxMemoryMb, max(gpus) AS maxGpus, max(diskMb) AS maxDiskMb
+       FROM tasks WHERE jobId = ? GROUP BY state`,
+      jobId,
+    );
+  }
+
   private summarize(job: Job): JobSummary {
-    const taskCounts: JobSummary["taskCounts"] = {};
-    for (const r of this.all<{ state: TaskState; n: number }>(
-      "SELECT state, count(*) AS n FROM tasks WHERE jobId = ? GROUP BY state",
-      job.id,
-    )) {
-      taskCounts[r.state] = r.n;
-    }
+    const byState = this.tasksByState(job.id);
+    const taskCounts: JobSummary["taskCounts"] = Object.fromEntries(byState.map((r) => [r.state, r.n]));
     const waiting = (taskCounts.pending ?? 0) + (taskCounts.lost ?? 0);
     let state: JobState;
     if (job.cancelled) state = "cancelled";
@@ -748,7 +803,8 @@ export class Store {
     else if (waiting) state = job.held ? "held" : "pending";
     else state = taskCounts.failed ? "failed" : "succeeded";
     const { token: _token, ...rest } = job;
-    return { ...rest, state, taskCounts };
+    const coresInUse = byState.find((r) => r.state === "running")?.cores ?? 0;
+    return { ...rest, state, taskCounts, taskResources: resourceRange(byState), coresInUse };
   }
 
   getJobSummary(id: number): JobSummary | undefined {
@@ -892,23 +948,28 @@ export class Store {
     return this.get<{ n: number }>(`SELECT count(*) AS n FROM tasks WHERE ${where}`, ...args)!.n;
   }
 
-  /** Running tasks, optionally of one machine, each with its job's declaration. */
+  /** Running tasks, optionally of one machine, each with its job. */
   runningTasks(machine?: string): (Task & { job: Job })[] {
-    return this.joinJobs("t.state = 'running'" + (machine === undefined ? "" : " AND t.machine = ?"), machine);
+    const rows = this.withJobs<Row>("t.*", "t.state = 'running'" + (machine === undefined ? "" : " AND t.machine = ?"), machine);
+    return rows.map((r) => this.toTask(r) as Task & { job: Job });
   }
 
-  /** Tasks waiting for a machine, of jobs that are neither held nor cancelled. */
-  waitingTasks(): (Task & { job: Job })[] {
-    return this.joinJobs(`t.state IN ${WAITING} AND j.held = 0 AND j.cancelled = 0`);
+  /**
+   * The tasks the scheduler works with: the running ones, or those waiting
+   * for a machine, of jobs that are neither held nor cancelled. Read for
+   * every pass, and there may be 100,000, so only what it needs of each.
+   */
+  tasksToSchedule(state: "running" | "waiting"): ScheduledTask[] {
+    const where = state === "running" ? "t.state = 'running'" : `t.state IN ${WAITING} AND j.held = 0 AND j.cancelled = 0`;
+    return this.withJobs<ScheduledTask>(SCHEDULED_COLUMNS.map((c) => `t.${c}`).join(", "), where);
   }
 
-  private joinJobs(where: string, ...args: (SQLInputValue | undefined)[]): (Task & { job: Job })[] {
+  private withJobs<T extends object>(columns: string, where: string, ...args: (SQLInputValue | undefined)[]): (T & { job: Job })[] {
     const jobs = new Map<number, Job>();
-    return this.all<Row>(
-      `SELECT t.* FROM tasks t JOIN jobs j ON j.id = t.jobId WHERE ${where} ORDER BY t.id`,
+    return this.all<T & { jobId: number }>(
+      `SELECT ${columns} FROM tasks t JOIN jobs j ON j.id = t.jobId WHERE ${where} ORDER BY t.id`,
       ...args.filter((a) => a !== undefined),
-    ).map((r) => {
-      const task = this.toTask(r);
+    ).map((task) => {
       if (!jobs.has(task.jobId)) jobs.set(task.jobId, this.getJob(task.jobId)!);
       return Object.assign(task, { job: jobs.get(task.jobId)! });
     });
@@ -1077,8 +1138,8 @@ export class Store {
   usageByUser(): UserUsage[] {
     return this.all<UserUsage>(
       `SELECT min(j.user) AS user,
-         total(CASE WHEN t.state = 'running' THEN j.cores END) AS cores,
-         total(CASE WHEN t.state = 'running' THEN j.gpus END) AS gpus,
+         total(CASE WHEN t.state = 'running' THEN t.cores END) AS cores,
+         total(CASE WHEN t.state = 'running' THEN t.gpus END) AS gpus,
          sum(t.state = 'running') AS running,
          sum(t.state IN ${WAITING}) AS waiting,
          count(DISTINCT t.jobId) AS jobs
@@ -1141,13 +1202,14 @@ export class Store {
    * last placement was about an earlier one.
    */
   waitingJobs(limit: number): WaitingJob[] {
-    return this.all<WaitingJob>(
-      `SELECT jobs.id AS jobId, user, name, intent, cores, memoryMb, gpus,
-         (SELECT count(*) FROM tasks WHERE jobId = jobs.id AND state IN ${WAITING}) AS waiting,
-         coalesce(lastPlacedAt, createdAt) AS since
+    return this.all<Omit<WaitingJob, "waiting" | "taskResources">>(
+      `SELECT jobs.id AS jobId, user, name, intent, coalesce(lastPlacedAt, createdAt) AS since
        FROM jobs WHERE longWaitNotifiedAt > since AND ${JOB_STATE_SQL.pending} ORDER BY since LIMIT ?`,
       limit,
-    );
+    ).map((job) => {
+      const waiting = this.tasksByState(job.jobId).filter((r) => r.state === "pending" || r.state === "lost");
+      return { ...job, waiting: waiting.reduce((n, r) => n + r.n, 0), taskResources: resourceRange(waiting) };
+    });
   }
 
   /** What the policy agent changed since `since`, newest first. */
@@ -1161,61 +1223,86 @@ export class Store {
   // ---- memory history
 
   /**
-   * Peak memory of finished tasks whose command group is still waiting or
-   * running: per (job, fingerprint), and per fingerprint over its most recent
-   * `recent` finished tasks in any job.
+   * What finished tasks tell about the memory use of those still waiting or
+   * running: in the same job, and over the most recent `recent` of any job.
    */
   memoryHistory({ runningOnly = false, groups, recent = 20 }: {
-    /** Only the groups of running tasks: what running tasks book. */
+    /** Only for running tasks: what running tasks book. */
     runningOnly?: boolean;
-    /** Only these groups, e.g. those a page lists. */
+    /** Only these programs, e.g. those a page lists, and no exact commands. */
     groups?: { jobId: number; fingerprint: string }[];
     recent?: number;
-  } = {}): { sameJob: Map<string, number>; anyJob: Map<string, number> } {
-    // By default the groups of every live task: placing waiting tasks needs them all.
+  } = {}): MemoryHistory {
+    // By default for every live task: placing waiting tasks needs them all.
+    const live = runningOnly ? "('running')" : LIVE;
+    return {
+      programs: this.programMemory(live, groups, recent),
+      commands: groups ? { sameJob: new Map(), anyJob: new Map() } : this.commandPeaks(live, recent),
+    };
+  }
+
+  private programMemory(live: string, groups: { jobId: number; fingerprint: string }[] | undefined, recent: number): Learnt<ProgramMemory> {
     const pairs = groups
       ? "SELECT DISTINCT value ->> '$.jobId' AS jobId, value ->> '$.fingerprint' AS fingerprint FROM json_each(?1)"
-      : `SELECT DISTINCT jobId, fingerprint FROM tasks WHERE state IN ${runningOnly ? "('running')" : LIVE}`;
-    const given = groups ? [JSON.stringify(groups)] : [];
-    // Each query starts from the few command groups that still have work and
-    // looks up their finished tasks through an index, rather than reading
-    // every finished task: there may be hundreds of thousands.
-    // Each live group's peak in its own job is a lookup in tasks_job_state,
-    // which holds (jobId, state, fingerprint, peakMemoryMb): it reads only
-    // that group's finished tasks, however many other groups the job has.
-    const done = "state IN ('succeeded', 'failed') AND peakMemoryMb IS NOT NULL";
-    const sameJob = new Map<string, number>();
-    for (const r of this.all<{ jobId: number; fingerprint: string; peak: number | null }>(
-      `SELECT l.jobId, l.fingerprint,
-         (SELECT max(peakMemoryMb) FROM tasks WHERE jobId = l.jobId AND fingerprint = l.fingerprint AND ${done}) AS peak
+      : `SELECT DISTINCT jobId, fingerprint FROM tasks WHERE state IN ${live}`;
+    const given = groups ? JSON.stringify(groups) : null;
+    // Each query starts from the few programs that still have work and looks
+    // up their finished tasks through an index, rather than reading every
+    // finished task: there may be hundreds of thousands. Within a job that
+    // index is tasks_job_state, which holds all that is read here: only the
+    // program's own finished tasks are visited, however many others the job has.
+    const sameJob = new Map<string, ProgramMemory>();
+    const inJob = `FROM tasks WHERE jobId = l.jobId AND fingerprint = l.fingerprint AND ${MEASURED}`;
+    for (const r of this.all<{ jobId: number; fingerprint: string; peakMb: number | null; overrun: number }>(
+      `SELECT l.jobId, l.fingerprint, (SELECT max(peakMemoryMb) ${inJob}) AS peakMb, (SELECT max(peakMemoryMb / memoryMb) ${inJob}) AS overrun
        FROM (${pairs}) l`,
-      ...given,
+      ...(groups ? [given] : []),
     )) {
-      if (r.peak !== null) sameJob.set(`${r.jobId}|${r.fingerprint}`, r.peak);
+      if (r.peakMb !== null) sameJob.set(`${r.jobId}|${r.fingerprint}`, { peakMb: r.peakMb, overrun: r.overrun });
     }
-    const anyJob = new Map<string, number>();
-    for (const r of this.all<{ fingerprint: string; peak: number | null }>(
-      `SELECT l.fingerprint,
-         (SELECT max(peakMemoryMb) FROM (
-            SELECT peakMemoryMb FROM tasks WHERE fingerprint = l.fingerprint AND ${done} ORDER BY finishedAt DESC LIMIT ?2
-         )) AS peak
-       FROM (SELECT DISTINCT fingerprint FROM (${pairs})) l`,
-      groups ? JSON.stringify(groups) : null, recent,
+    const anyJob = new Map<string, ProgramMemory>();
+    for (const r of this.all<{ fingerprint: string } & ProgramMemory>(
+      `SELECT l.fingerprint, max(t.peakMemoryMb) AS peakMb, max(t.peakMemoryMb / t.memoryMb) AS overrun
+       FROM (SELECT DISTINCT fingerprint FROM (${pairs})) l CROSS JOIN tasks t ON t.id IN (
+         SELECT id FROM tasks WHERE fingerprint = l.fingerprint AND ${MEASURED} ORDER BY finishedAt DESC LIMIT ?2
+       )
+       GROUP BY l.fingerprint`,
+      given, recent,
     )) {
-      if (r.peak !== null) anyJob.set(r.fingerprint, r.peak);
+      anyJob.set(r.fingerprint, { peakMb: r.peakMb, overrun: r.overrun });
     }
     return { sameJob, anyJob };
   }
 
-  /** Declared against observed memory per command group of the most recent jobs. */
+  private commandPeaks(live: string, recent: number): Learnt<number> {
+    const sameJob = new Map<string, number>();
+    const anyJob = new Map<string, number>();
+    // In a sweep hardly any command has run before: one lookup per live task
+    // tells, and only those that have are looked at further. The index is
+    // named because SQLite would otherwise read the whole job for `inJob`.
+    const measured = `tasks INDEXED BY tasks_measured_command WHERE commandKey = l.commandKey AND ${MEASURED}`;
+    for (const r of this.all<{ jobId: number; commandKey: string; inJob: number | null; inAnyJob: number }>(
+      `SELECT l.jobId, l.commandKey,
+         (SELECT max(peakMemoryMb) FROM ${measured} AND jobId = l.jobId) AS inJob,
+         (SELECT max(peakMemoryMb) FROM (SELECT peakMemoryMb FROM ${measured} ORDER BY finishedAt DESC LIMIT ?)) AS inAnyJob
+       FROM (SELECT DISTINCT jobId, commandKey FROM tasks l WHERE state IN ${live} AND EXISTS (SELECT 1 FROM ${measured})) l`,
+      recent,
+    )) {
+      if (r.inJob !== null) sameJob.set(`${r.jobId}|${r.commandKey}`, r.inJob);
+      anyJob.set(r.commandKey, r.inAnyJob);
+    }
+    return { sameJob, anyJob };
+  }
+
+  /** Declared against observed memory, for each program and declaration in the most recent jobs. */
   memoryGroups(limit: number): MemoryGroup[] {
     return this.all<MemoryGroup>(
-      `SELECT t.jobId, j.user, t.fingerprint, j.memoryMb AS declaredMb, max(t.peakMemoryMb) AS observedPeakMb, count(*) AS tasks,
-         (SELECT count(*) FROM tasks l WHERE l.jobId = t.jobId AND l.fingerprint = t.fingerprint
+      `SELECT t.jobId, j.user, t.fingerprint, t.memoryMb AS declaredMb, max(t.peakMemoryMb) AS observedPeakMb, count(*) AS tasks,
+         (SELECT count(*) FROM tasks l WHERE l.jobId = t.jobId AND l.fingerprint = t.fingerprint AND l.memoryMb = t.memoryMb
             AND l.state IN ('pending', 'lost', 'running')) AS liveTasks
        FROM tasks t JOIN jobs j ON j.id = t.jobId
        WHERE t.peakMemoryMb IS NOT NULL AND t.state IN ('succeeded', 'failed', 'running')
-       GROUP BY t.jobId, t.fingerprint ORDER BY t.jobId DESC LIMIT ?`,
+       GROUP BY t.jobId, t.fingerprint, t.memoryMb ORDER BY t.jobId DESC LIMIT ?`,
       limit,
     );
   }

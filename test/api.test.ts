@@ -17,7 +17,8 @@ describe("job submission", () => {
     expect(res.status).toBe(201);
     expect(res.body).toMatchObject({
       id: 1, user: "alice", name: "sweep", intent: "urgent", priority: 5,
-      cores: 2, memoryMb: 4000, gpus: 1, diskMb: 100, os: "linux", arch: "arm64", labels: ["gpu"],
+      taskResources: { min: { cores: 2, memoryMb: 4000, gpus: 1, diskMb: 100 }, max: { cores: 2, memoryMb: 4000, gpus: 1, diskMb: 100 } },
+      os: "linux", arch: "arm64", labels: ["gpu"],
       state: "pending", taskCounts: { pending: 2 },
     });
     const tasks = (await c.api("alice", "GET", "/api/jobs/1/tasks")).body;
@@ -38,6 +39,29 @@ describe("job submission", () => {
     const res = await c.api("alice", "POST", "/api/jobs", lines, { "content-type": "application/x-ndjson" });
     expect(res.status).toBe(201);
     expect(res.body).toMatchObject({ name: "jsonl", taskCounts: { pending: 2 } });
+  });
+
+  it("takes resources from the task, and what it leaves out from the job", async () => {
+    const c = testCluster();
+    const res = await c.api("alice", "POST", "/api/jobs", {
+      resources: { cores: 1, memoryMb: 500, diskMb: 10 },
+      tasks: [{ command: "a" }, { command: "b", resources: { memoryMb: 8000 } }, { command: "c", resources: { cores: 4, gpus: 1, diskMb: 0 } }],
+    });
+    expect(res.status).toBe(201);
+    const declared = (await c.api("alice", "GET", "/api/jobs/1/tasks")).body.map((t: any) => [t.cores, t.memoryMb, t.gpus, t.diskMb]);
+    expect(declared).toEqual([[1, 500, 0, 10], [1, 8000, 0, 10], [4, 500, 1, 0]]);
+    // The job need not say anything if every task does.
+    expect((await c.api("alice", "POST", "/api/jobs", { tasks: [{ command: "a", resources: { cores: 1, memoryMb: 1 } }] })).status).toBe(201);
+  });
+
+  it("refuses the whole job if one task is left without cores or memory, and names it", async () => {
+    const c = testCluster();
+    const res = await c.api("alice", "POST", "/api/jobs", { resources: { cores: 1 }, tasks: [{ command: "a", resources: { memoryMb: 1 } }, { command: "b" }] });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain("tasks[1] has no memoryMb");
+    expect((await c.api("alice", "POST", "/api/jobs", { tasks: [{ command: "a" }] })).body.error).toContain("tasks[0] has no cores and memoryMb");
+    expect((await c.api("alice", "POST", "/api/jobs", job(1, { tasks: [{ command: "a", resources: { cores: 0 } }] }))).status).toBe(400);
+    expect((await c.api("alice", "GET", "/api/jobs")).body).toEqual([]);
   });
 
   it("rejects malformed jobs", async () => {

@@ -1,4 +1,5 @@
 /** How values are written out for people. */
+import type { ResourceRange, Resources } from "./api/types.ts";
 
 export const when = (ms: number | null | undefined): string => (ms ? new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "");
 
@@ -13,10 +14,18 @@ export function bytes(n: number): string {
 /** A number without needless decimals: 2, 0.5, 1.25. */
 export const num = (n: number): string => String(Math.round(n * 100) / 100);
 
-export const resources = (r: { cores: number; memoryMb: number; gpus: number; diskMb?: number }): string =>
-  [`${num(r.cores)} ${r.cores === 1 ? "core" : "cores"}`, size(r.memoryMb), r.gpus ? `${r.gpus} GPU` : "", r.diskMb ? `${size(r.diskMb)} disk` : ""]
-    .filter(Boolean)
-    .join(", ");
+/** What tasks declare: "1 core, 500 MB", or "1 to 8 cores, 500 MB to 8.0 GB" where they differ. */
+export function resourceRange({ min, max }: ResourceRange): string {
+  const span = (lo: number, hi: number, write: (n: number) => string) => (write(lo) === write(hi) ? write(hi) : `${write(lo)} to ${write(hi)}`);
+  return [
+    `${span(min.cores, max.cores, num)} ${max.cores === 1 ? "core" : "cores"}`,
+    span(min.memoryMb, max.memoryMb, size),
+    max.gpus ? `${span(min.gpus, max.gpus, num)} GPU` : "",
+    max.diskMb ? `${span(min.diskMb, max.diskMb, size)} disk` : "",
+  ].filter(Boolean).join(", ");
+}
+
+export const resources = (r: Resources): string => resourceRange({ min: r, max: r });
 
 /** The page to show of `total` items: the wanted one, or the last one if the list has become shorter. */
 export const pageWithin = (wanted: number, total: number, pageSize: number): number => Math.min(Math.max(wanted, 1), Math.max(Math.ceil(total / pageSize), 1));

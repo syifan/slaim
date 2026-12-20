@@ -7,8 +7,9 @@ import { fakeFetch, renderApp } from "../test/render.tsx";
 import { Jobs } from "./Jobs.tsx";
 
 const me: User = { login: "me", isAdmin: false, quotaCores: null, createdAt: 0 };
+const two = { cores: 2, memoryMb: 4096, gpus: 0, diskMb: 0 };
 const job = (id: number, user: string, state: Job["state"], name: string): Job => ({
-  id, user, name, state, intent: "", priority: 0, cores: 2, memoryMb: 4096, gpus: 0, diskMb: 0, os: null, arch: null, labels: [],
+  id, user, name, state, intent: "", priority: 0, taskResources: { min: two, max: two }, coresInUse: state === "running" ? 6 : 0, os: null, arch: null, labels: [],
   held: false, cancelled: false, lastPlacedAt: null, longWaitNotifiedAt: null, createdAt: 1_800_000_000_000, taskCounts: { [state === "held" ? "pending" : state]: 3 },
 });
 const mine = job(1, "me", "running", "fir sweep");
@@ -153,7 +154,7 @@ test("a label no machine has can be asked for, from the address or typed", async
 });
 
 test("a job of quarter-core tasks holds a fraction of a core", async () => {
-  const small = { ...job(3, "me", "running", "tiny"), cores: 0.25, taskCounts: { running: 3 } };
+  const small = { ...job(3, "me", "running", "tiny"), taskResources: { min: { ...two, cores: 0.25 }, max: { ...two, cores: 0.25 } }, coresInUse: 0.75, taskCounts: { running: 3 } };
   serve({ "GET /api/jobs?state=unfinished&limit=25": { body: [small] } });
   renderApp(<Jobs me={me} />, "/jobs");
   const row = (await screen.findByRole("link", { name: "tiny" })).closest("tr")!;

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { FAILURE_GROUPS, USAGE_KEEP_MS, USAGE_SAMPLE_MS, lastLine } from "../src/db.ts";
+import { FAILURE_GROUPS, USAGE_KEEP_MS, USAGE_SAMPLE_MS, commandKey, lastLine, type NewJob, type NewTask } from "../src/db.ts";
 import { dir, job, testCluster as baseCluster } from "./helpers.ts";
 
 /** A test cluster that starts all tasks of a new command at once, without the slow start. */
@@ -61,10 +61,10 @@ describe("paged and filtered lists", () => {
   it("filters tasks by their exact machine, apart from text in their commands", async () => {
     const c = testCluster();
     const store = c.slaim.store;
-    const id = store.createJob({ ...newJob(), tasks: [
-      { command: "./sim --host m1", env: {}, fingerprint: "./sim --host _" }, // names m1, runs on m2
-      { command: "./sim", env: {}, fingerprint: "./sim" },
-    ] });
+    const id = store.createJob(newJob([
+      { command: "./sim --host m1", fingerprint: "./sim --host _" }, // names m1, runs on m2
+      { command: "./sim", fingerprint: "./sim" },
+    ]));
     const [a, b] = store.listTasks({ jobId: id, limit: 2 });
     store.placeTask(a!.id, "m2");
     store.placeTask(b!.id, "m1");
@@ -72,7 +72,7 @@ describe("paged and filtered lists", () => {
     expect(await ids("machine=m1")).toEqual([b!.id]);
     expect(await ids("q=m1")).toEqual([a!.id, b!.id]); // free text: the command, or the machine
     // Free text matches part of a machine's name, on both routes; `machine` only the whole.
-    const other = store.createJob({ ...newJob(), tasks: [{ command: "./x", env: {}, fingerprint: "./x" }] });
+    const other = store.createJob(newJob([{ command: "./x", fingerprint: "./x" }]));
     const [x] = store.listTasks({ jobId: other, limit: 1 });
     store.placeTask(x!.id, "epyc-031");
     expect((await c.api("alice", "GET", `/api/jobs/${other}/tasks?q=PYC-03`)).body.map((t: any) => t.id)).toEqual([x!.id]);
@@ -83,7 +83,7 @@ describe("paged and filtered lists", () => {
 
   it("keeps failures apart that differ only late in a long last line", () => {
     const store = testCluster().slaim.store;
-    const id = store.createJob({ ...newJob(), tasks: [0, 1, 2].map((i) => ({ command: `x ${i}`, env: {}, fingerprint: "x _" })) });
+    const id = store.createJob(newJob([0, 1, 2].map((i) => ({ command: `x ${i}`, fingerprint: "x _" }))));
     const shared = "E".repeat(320);
     store.listTasks({ jobId: id, limit: 3 }).forEach((t, i) => {
       store.placeTask(t.id, "m1");
@@ -97,9 +97,9 @@ describe("paged and filtered lists", () => {
 
   it("pages all tasks in submission order across jobs without repeats", () => {
     const store = testCluster().slaim.store;
-    const tasks = (n: number) => Array.from({ length: n }, (_, i) => ({ command: `x ${i}`, env: {}, fingerprint: "x _" }));
-    const a = store.createJob({ ...newJob(), tasks: tasks(3) });
-    const b = store.createJob({ ...newJob(), tasks: tasks(3) });
+    const tasks = (n: number) => Array.from({ length: n }, (_, i) => ({ command: `x ${i}`, fingerprint: "x _" }));
+    const a = store.createJob(newJob(tasks(3)));
+    const b = store.createJob(newJob(tasks(3)));
     const pages = [0, 2, 4].flatMap((offset) => store.listTasks({ order: "index", limit: 2, offset }).map((t) => [t.jobId, t.idx]));
     expect(pages).toEqual([[a, 0], [a, 1], [a, 2], [b, 0], [b, 1], [b, 2]]);
   });
@@ -107,29 +107,72 @@ describe("paged and filtered lists", () => {
   it("learns each command group's peak from its own finished tasks, among many groups in one job", () => {
     const store = testCluster().slaim.store;
     // Every task its own command: half finished with a peak, half still waiting.
-    const tasks = Array.from({ length: 400 }, (_, i) => ({ command: `./c${i % 200}/run`, env: {}, fingerprint: `./c${i % 200}/run` }));
-    const id = store.createJob({ ...newJob(), tasks });
+    const tasks = Array.from({ length: 400 }, (_, i) => ({ command: `./c${i % 200}/run`, fingerprint: `./c${i % 200}/run` }));
+    const id = store.createJob(newJob(tasks));
     for (const t of store.listTasks({ jobId: id, limit: 200 })) {
       store.placeTask(t.id, "m1");
       store.recordTaskPeak(t.id, 1000 + t.idx);
       store.finishTask(t.id, t.idx % 2);
     }
-    const { sameJob, anyJob } = store.memoryHistory();
-    expect(sameJob.size).toBe(200);
-    expect(sameJob.get(`${id}|./c7/run`)).toBe(1007);
-    expect(anyJob.get("./c199/run")).toBe(1199);
+    const { programs, commands } = store.memoryHistory();
+    expect(programs.sameJob.size).toBe(200);
+    expect(programs.sameJob.get(`${id}|./c7/run`)).toEqual({ peakMb: 1007, overrun: 10.07 });
+    expect(programs.anyJob.get("./c199/run")!.peakMb).toBe(1199);
+    expect(commands.sameJob.size).toBe(200);
+    expect(commands.anyJob.get(commandKey("./c199/run", {}))).toBe(1199);
     // Asked for some groups, the same peaks for those.
-    const some = store.memoryHistory({ groups: [{ jobId: id, fingerprint: "./c7/run" }, { jobId: id, fingerprint: "./c9/run" }] });
-    expect([...some.sameJob]).toEqual([[`${id}|./c7/run`, 1007], [`${id}|./c9/run`, 1009]]);
-    expect(some.anyJob.get("./c9/run")).toBe(1009);
+    const some = store.memoryHistory({ groups: [{ jobId: id, fingerprint: "./c7/run" }, { jobId: id, fingerprint: "./c9/run" }] }).programs;
+    expect([...some.sameJob].map(([key, { peakMb }]) => [key, peakMb])).toEqual([[`${id}|./c7/run`, 1007], [`${id}|./c9/run`, 1009]]);
+    expect(some.anyJob.get("./c9/run")!.peakMb).toBe(1009);
     // What running tasks book needs only their groups: none runs here.
-    expect(store.memoryHistory({ runningOnly: true }).sameJob.size).toBe(0);
+    const running = store.memoryHistory({ runningOnly: true });
+    expect([running.programs.sameJob.size, running.commands.anyJob.size]).toEqual([0, 0]);
+  });
+
+  it("learns from the most recent tasks of other jobs, and how far each overran its own declaration", () => {
+    const store = testCluster().slaim.store;
+    const run = (tasks: [memoryMb: number, peakMb: number][]) => {
+      const id = store.createJob(newJob(tasks.map(([memoryMb]) => ({ command: "./sim 1", fingerprint: "./sim _", memoryMb }))));
+      store.listTasks({ jobId: id, limit: -1 }).forEach((t, i) => {
+        store.placeTask(t.id, "m1");
+        store.recordTaskPeak(t.id, tasks[i]![1]);
+        store.finishTask(t.id, 0);
+      });
+    };
+    vi.useFakeTimers({ toFake: ["Date"], now: 1_000_000 });
+    run([[100, 90_000]]); // long ago: no longer among the 20 most recent
+    vi.setSystemTime(2_000_000);
+    run([[8000, 6000], [10, 30], ...Array.from({ length: 18 }, (): [number, number] => [100, 50])]);
+    vi.useRealTimers();
+    const waiting = store.createJob(newJob([{ command: "./sim 1", fingerprint: "./sim _" }]));
+    const { programs, commands } = store.memoryHistory();
+    expect(programs.anyJob.get("./sim _")).toEqual({ peakMb: 6000, overrun: 3 });
+    expect(commands.anyJob.get(commandKey("./sim 1", {}))).toBe(6000);
+    expect(programs.sameJob.has(`${waiting}|./sim _`)).toBe(false);
+    expect(commands.sameJob.size).toBe(0);
+  });
+
+  it("sums up what a job's tasks declare, and the cores its running ones hold", () => {
+    const store = testCluster().slaim.store;
+    const id = store.createJob(newJob([
+      { command: "a", fingerprint: "a", cores: 1, memoryMb: 8000 },
+      { command: "b", fingerprint: "b", cores: 4, memoryMb: 500, gpus: 1 },
+      { command: "c", fingerprint: "c", cores: 2, memoryMb: 1000 },
+    ]));
+    const [a, b] = store.listTasks({ jobId: id, limit: 3 });
+    store.placeTask(a!.id, "m1");
+    store.placeTask(b!.id, "m1");
+    expect(store.getJobSummary(id)).toMatchObject({
+      coresInUse: 5,
+      taskResources: { min: { cores: 1, memoryMb: 500, gpus: 0, diskMb: 0 }, max: { cores: 4, memoryMb: 8000, gpus: 1, diskMb: 0 } },
+    });
+    expect(store.usageByUser()).toMatchObject([{ user: "alice", cores: 5, gpus: 1, running: 2, waiting: 1 }]);
   });
 
   it("keeps finished jobs within a number of days", () => {
     const c = testCluster();
     const store = c.slaim.store;
-    const id = store.createJob({ ...newJob(), tasks: [{ command: "x", env: {}, fingerprint: "f" }] });
+    const id = store.createJob(newJob([{ command: "x", fingerprint: "f" }]));
     store.cancelJob(id);
     const now = Date.now();
     expect(store.listJobs({ state: "finished", days: 7, limit: 10 }, now)).toHaveLength(1);
@@ -217,8 +260,8 @@ describe("job summary", () => {
     const c = testCluster();
     const store = c.slaim.store;
     // 25 groups: group g has g + 1 failed tasks, so groups 5..24 are the largest 20.
-    const tasks = Array.from({ length: 25 }, (_, g) => Array.from({ length: g + 1 }, () => ({ command: `./run ${g}`, env: {}, fingerprint: "./run _", group: g }))).flat();
-    const id = store.createJob({ ...newJob(), tasks });
+    const tasks = Array.from({ length: 25 }, (_, g) => Array.from({ length: g + 1 }, () => ({ command: `./run ${g}`, fingerprint: "./run _", group: g }))).flat();
+    const id = store.createJob(newJob(tasks));
     store.listTasks({ jobId: id, limit: tasks.length }).forEach((t, i) => {
       store.placeTask(t.id, "m1");
       store.finishTask(t.id, 1, `error ${tasks[i]!.group}\n`);
@@ -233,7 +276,7 @@ describe("job summary", () => {
   it("has no time left for a finished job and none known when nothing finished lately", () => {
     const c = testCluster();
     const store = c.slaim.store;
-    const id = store.createJob({ ...newJob(), tasks: [{ command: "x", env: {}, fingerprint: "f" }] });
+    const id = store.createJob(newJob([{ command: "x", fingerprint: "f" }]));
     expect(store.jobProgress(id, Date.now() + 10)!.etaMs).toBeNull();
     store.cancelJob(id);
     expect(store.jobProgress(id)!.etaMs).toBe(0);
@@ -296,7 +339,7 @@ describe("cluster summary and history", () => {
     await c.api("alice", "POST", "/api/jobs", job(2, { resources: { cores: 4, memoryMb: 1000 } }));
     await new Promise((r) => setTimeout(r, 20));
     await c.tick();
-    expect(await waiting()).toMatchObject([{ jobId: 1, waiting: 2 }]);
+    expect(await waiting()).toMatchObject([{ jobId: 1, waiting: 2, taskResources: { min: { cores: 4 }, max: { cores: 4 } } }]);
 
     // One task runs and finishes; the other has only just begun to wait again.
     c.slaim.store.setParam("monitor", { longWaitMinutes: 60 });
@@ -362,9 +405,10 @@ describe("cluster summary and history", () => {
   });
 });
 
-function newJob() {
+/** A job of alice's; its tasks declare 1 core and 100 MB unless they say otherwise. */
+function newJob(tasks: (Pick<NewTask, "command" | "fingerprint"> & Partial<NewTask>)[]): NewJob {
   return {
-    user: "alice", name: "j", intent: "test", priority: 0, cores: 1, memoryMb: 100, gpus: 0, diskMb: 0,
-    os: null, arch: null, labels: [], token: "t", held: false,
+    user: "alice", name: "j", intent: "test", priority: 0, os: null, arch: null, labels: [], token: "t", held: false,
+    tasks: tasks.map((t) => ({ env: {}, cores: 1, memoryMb: 100, gpus: 0, diskMb: 0, ...t })),
   };
 }

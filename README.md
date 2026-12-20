@@ -185,6 +185,10 @@ The data directory holds:
 | `users/<user>/jobs/<job>/inputs/` | The input files uploaded for a job. `<user>` is the GitHub login in lower case. |
 | `staging/` | Uploads in progress. |
 
+There are no database migrations yet. A version that changes the schema
+(the latest change moved resources from jobs to tasks) does not start on an
+older `slaim.db`: start it with a new data directory.
+
 ### Admin console
 
 The Admin page, for admins only:
@@ -209,7 +213,9 @@ machine's work directory, `slaim` by default), with `stdout` and `stderr`
 captured there.
 A small wrapper records the exit code and samples the memory of the task's
 process group (VmHWM from `/proc` on Linux, RSS from `ps` on macOS). Memory
-limits are not enforced; the scheduler learns from the measured peaks.
+limits are not enforced; the scheduler learns from the measured peaks, of the
+same command with the same arguments if it has run before, else of the same
+program (see [Memory learning](docs/requirements.md#memory-learning)).
 Outputs stay on the worker until someone asks for them through the API; the
 head keeps only a text preview of the end of an exited task's `stderr`, to group
 failures by their last line: up to the last 500 bytes, decoded as UTF-8, or

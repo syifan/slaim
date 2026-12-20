@@ -1,10 +1,10 @@
-import { capacity, runDir, userKey, type Job, type Machine, type Store, type Task } from "./db.ts";
+import { capacity, runDir, userKey, type Machine, type ScheduledTask, type Store, type Task } from "./db.ts";
 import type { Executor, Target } from "./executor/types.ts";
 import { schedule, type MachineState, type Resources, type SchedulerInput } from "./scheduler.ts";
 
 export const targetOf = (m: Machine): Target => ({ host: m.host, port: m.port, user: m.sshUser, workDir: m.workDir });
 
-const declared = (job: Job): Resources => ({ cores: job.cores, memoryMb: job.memoryMb, gpus: job.gpus, diskMb: job.diskMb });
+const declared = ({ cores, memoryMb, gpus, diskMb }: Resources): Resources => ({ cores, memoryMb, gpus, diskMb });
 
 /**
  * What the scheduler needs to know about a machine. A machine takes tasks
@@ -27,12 +27,13 @@ function machineState(m: Machine): MachineState {
   };
 }
 
-const base = (t: Task & { job: Job }) => ({
+const base = (t: ScheduledTask) => ({
   id: t.id,
   jobId: t.jobId,
   user: userKey(t.job.user),
   fingerprint: t.fingerprint,
-  declared: declared(t.job),
+  commandKey: t.commandKey,
+  declared: declared(t),
 });
 
 /**
@@ -44,7 +45,7 @@ export function usageInput(store: Store, now: number, history = store.memoryHist
   return {
     now,
     machines: store.listMachines().map(machineState),
-    running: store.runningTasks().map((t) => ({
+    running: store.tasksToSchedule("running").map((t) => ({
       ...base(t),
       machine: t.machine!,
       startedAt: t.startedAt,
@@ -62,7 +63,7 @@ export function usageInput(store: Store, now: number, history = store.memoryHist
 export function schedulerInput(store: Store, now: number): SchedulerInput {
   return {
     ...usageInput(store, now, store.memoryHistory()),
-    pending: store.waitingTasks().map((t) => ({
+    pending: store.tasksToSchedule("waiting").map((t) => ({
       ...base(t),
       priority: t.job.priority,
       constraints: { os: t.job.os, arch: t.job.arch, labels: t.job.labels },

@@ -620,6 +620,37 @@ describe("memory learning end to end", () => {
     expect((await c.api("alice", "GET", "/api/memory")).body.map((g: any) => g.mismatch).sort()).toEqual([null, "under"]);
   });
 
+  it("books by arguments: a command's own peak once it has finished, also in a later job; its environment counts", async () => {
+    const c = testCluster();
+    await c.addMachine("m1", { cores: 16, memoryMb: 64000 });
+    const submit = async (tasks: unknown[]) => {
+      const { body } = await c.api("alice", "POST", "/api/jobs", { resources: { cores: 1 }, tasks });
+      await c.slaim.dispatcher.settled();
+      return body.id as number;
+    };
+    const large = { command: "./sim --size 10000", resources: { memoryMb: 8000 } };
+    const small = { command: "./sim --size 100", resources: { memoryMb: 500 } };
+    await submit([large, small]);
+    c.executor.finish(dir("1-0"), 0, 8000);
+    c.executor.finish(dir("2-0"), 0, 1000);
+    await c.tick();
+
+    const scheduled = async () => (await c.api("alice", "GET", "/api/machines")).body[0].scheduledMemoryMb;
+    const second = await submit([small]);
+    expect(await scheduled()).toBe(1200); // its own 1000 MB, not the large one's 8000
+    await c.api("alice", "POST", `/api/jobs/${second}/cancel`);
+    await c.tick();
+    await submit([{ ...small, env: { MODE: "other" } }]);
+    expect(await scheduled()).toBe(1200); // not measured: 500 × the worst overrun, 2, × 1.2
+    await c.api("alice", "POST", "/api/jobs/3/cancel");
+    await c.tick();
+    await submit([{ ...small, env: { MODE: "other" }, resources: { memoryMb: 2000 } }, { ...small, resources: { memoryMb: 900 } }]);
+    expect(await scheduled()).toBe(4800 + 1200);
+    // One row for each declared memory.
+    const groups = (await c.api("alice", "GET", "/api/memory")).body.filter((g: any) => g.jobId === 1);
+    expect(groups.map((g: any) => [g.declaredMb, g.observedPeakMb]).sort((a: number[], b: number[]) => a[0]! - b[0]!)).toEqual([[500, 1000], [8000, 8000]]);
+  });
+
   it("knows a command from an earlier job", async () => {
     const c = testCluster();
     await c.addMachine("m1");

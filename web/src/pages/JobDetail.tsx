@@ -11,7 +11,7 @@ import { DataTable } from "../components/DataTable.tsx";
 import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
 import { FileList } from "../components/FileList.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
-import { ago, count, duration, plural, resources, sameUser, size } from "../format.ts";
+import { ago, count, duration, plural, resourceRange, sameUser, size } from "../format.ts";
 import { DANGER } from "../theme.ts";
 import { pageOf, useQueryParams } from "../useQueryParams.ts";
 import { TaskModal } from "./TaskModal.tsx";
@@ -272,7 +272,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
           <h1 className="job-title">{j.intent || j.name || `Job #${j.id}`}</h1>
           <div className="muted">
             {j.name && j.intent ? <><b style={{ color: "var(--s-text)" }}>{j.name}</b>. </> : null}
-            Submitted by <UserName user={j.user} /> {ago(j.createdAt)}. {resources(j)} per task
+            Submitted by <UserName user={j.user} /> {ago(j.createdAt)}. {resourceRange(j.taskResources)} per task
             {constraints.length ? `, on ${constraints.join(", ")}` : ""}, priority {j.priority}. <StateChip state={j.state} />
           </div>
         </div>

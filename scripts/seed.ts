@@ -5,7 +5,7 @@
  * the Store's own methods write; a fake clock stands in for the time each
  * step happened. Deterministic: the same `now` gives the same data.
  */
-import { fingerprint } from "../src/scheduler.ts";
+import { fingerprint, type Resources } from "../src/scheduler.ts";
 import { USAGE_SAMPLE_MS, type Store } from "../src/db.ts";
 
 const MINUTE = 60_000;
@@ -61,6 +61,8 @@ interface Project {
   cores: number;
   memoryMb: number;
   gpus?: number;
+  /** Tasks need this many times the cores and memory above, in turn; all once if absent. */
+  sizes?: number[];
   label?: "gpu" | "grace";
   arch?: "arm64";
   /** Each task's run time, in minutes. */
@@ -71,6 +73,14 @@ interface Project {
 
 const BENCHES = ["fir", "aes", "kmeans", "matmul", "spmv", "bfs", "conv2d", "pagerank", "stencil2d", "fft"];
 const TRACES = ["mcf", "lbm", "omnetpp", "xalancbmk", "gcc", "deepsjeng", "nab", "fotonik3d", "roms", "x264"];
+
+const CACHE_SIZES = [1, 2, 4];
+
+/** What task `i` of a project declares. */
+function declares(p: Project, i: number): Resources {
+  const size = p.sizes ? p.sizes[i % p.sizes.length]! : 1;
+  return { cores: p.cores * size, memoryMb: p.memoryMb * size, gpus: p.gpus ?? 0, diskMb: 0 };
+}
 
 const PROJECTS: Project[] = [
   {
@@ -83,8 +93,8 @@ const PROJECTS: Project[] = [
   {
     name: "cache-policy",
     intent: () => "Compare replacement policies (LRU, SRRIP, SHiP) on SPEC-like traces for the cache paper",
-    command: (i, r) => `./akita-cache --policy ${r.pick(["lru", "srrip", "ship"])} --trace traces/${TRACES[i % TRACES.length]}.zst --warmup 1e8`,
-    cores: 2, memoryMb: 6000, minutes: [20, 240],
+    command: (i, r) => `./akita-cache --policy ${r.pick(["lru", "srrip", "ship"])} --trace traces/${TRACES[i % TRACES.length]}.zst --warmup 1e8 --shards ${2 * CACHE_SIZES[i % CACHE_SIZES.length]!}`,
+    cores: 2, memoryMb: 6000, sizes: CACHE_SIZES, minutes: [20, 240],
     failures: [[1, "Error: trace file traces/omnetpp.zst is truncated"], [137, "Killed"]],
   },
   {
@@ -186,11 +196,11 @@ class Ledger {
     this.order = machines.filter((m) => m.state === "ready");
     for (const m of this.order) this.free.set(m.name, { cores: m.cores, memoryMb: m.memoryMb, gpus: m.gpus });
   }
-  place(p: Project): string | null {
+  place(p: Project, need: Resources): string | null {
     const fits = (m: MachineSpec) => {
       if (p.label ? m.label !== p.label : m.label === "grace") return false; // x86 binaries stay off the Grace nodes
       const f = this.free.get(m.name)!;
-      return f.cores >= p.cores && f.memoryMb >= p.memoryMb && f.gpus >= (p.gpus ?? 0);
+      return f.cores >= need.cores && f.memoryMb >= need.memoryMb && f.gpus >= need.gpus;
     };
     // A few random tries, then the first that fits.
     let machine: MachineSpec | undefined;
@@ -201,9 +211,9 @@ class Ledger {
     machine ??= this.order.find(fits);
     if (!machine) return null;
     const f = this.free.get(machine.name)!;
-    f.cores -= p.cores;
-    f.memoryMb -= p.memoryMb;
-    f.gpus -= p.gpus ?? 0;
+    f.cores -= need.cores;
+    f.memoryMb -= need.memoryMb;
+    f.gpus -= need.gpus;
     return machine.name;
   }
 }
@@ -300,9 +310,9 @@ export function seed(store: Store, now = Date.now()): Seeded {
         const jobId = at(plan.createdAt, () =>
           store.createJob({
             user: plan.user, name: `${p.name}-${r.int(100, 999)}`, intent: p.intent(r), priority: plan.priority,
-            cores: p.cores, memoryMb: p.memoryMb, gpus: p.gpus ?? 0, diskMb: 0, os: "linux", arch: p.arch ?? null,
+            os: "linux", arch: p.arch ?? null,
             labels: p.label ? [p.label] : [], token: `slaim_job_demo_${plans.indexOf(plan)}`, held: plan.held,
-            tasks: commands.map((command) => ({ command, env: {}, fingerprint: fingerprint(command) })),
+            tasks: commands.map((command, i) => ({ command, env: {}, fingerprint: fingerprint(command), ...declares(p, i) })),
           }),
         );
         if (p === BIG) bigJobId = jobId;
@@ -327,7 +337,7 @@ export function seed(store: Store, now = Date.now()): Seeded {
             store.confirmTaskStart(t.id);
           });
           at(doneAt, () => {
-            store.recordTaskPeak(t.id, p.memoryMb * r.log(0.3, 0.9));
+            store.recordTaskPeak(t.id, declares(p, t.idx).memoryMb * r.log(0.3, 0.9));
             const fails = r.next() < plan.failRate;
             const [code, tail] = fails ? (r.next() < 0.85 ? failing : r.pick(p.failures)) : [0, ""];
             store.finishTask(t.id, code, tail ? `${tail}\n` : null);
@@ -348,14 +358,14 @@ export function seed(store: Store, now = Date.now()): Seeded {
         let running = 0;
         for (const t of waiting) {
           if (running >= plan.width) break;
-          const machine = ledger.place(p);
+          const machine = ledger.place(p, declares(p, t.idx));
           if (!machine) break;
           const startedAt = now - r.next() * Math.min(p.minutes[1] * MINUTE, now - plan.createdAt);
           at(startedAt, () => {
             store.placeTask(t.id, machine);
             store.confirmTaskStart(t.id);
           });
-          if (r.next() < 0.7) store.recordTaskPeak(t.id, p.memoryMb * r.log(0.3, 0.9));
+          if (r.next() < 0.7) store.recordTaskPeak(t.id, declares(p, t.idx).memoryMb * r.log(0.3, 0.9));
           running++;
         }
       }

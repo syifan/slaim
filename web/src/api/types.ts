@@ -89,16 +89,26 @@ export interface Machine {
   usedGpus: number;
 }
 
+/** What a task declares. */
+export interface Resources {
+  cores: number;
+  memoryMb: number;
+  gpus: number;
+  diskMb: number;
+}
+
+/** The least and the most that any of some tasks declares, of each resource by itself. */
+export interface ResourceRange {
+  min: Resources;
+  max: Resources;
+}
+
 export interface Job {
   id: number;
   user: string;
   name: string;
   intent: string;
   priority: number;
-  cores: number;
-  memoryMb: number;
-  gpus: number;
-  diskMb: number;
   os: string | null;
   arch: string | null;
   labels: string[];
@@ -110,15 +120,22 @@ export interface Job {
   createdAt: number;
   state: JobState;
   taskCounts: Partial<Record<TaskState, number>>;
+  taskResources: ResourceRange;
+  /** Held by the job's running tasks. */
+  coresInUse: number;
 }
 
-export interface Task {
+/** A task, with the resources it declares. */
+export interface Task extends Resources {
   id: number;
   jobId: number;
   idx: number;
   command: string;
   env: Record<string, string>;
+  /** Names the program: tasks that differ only in argument values share it. */
   fingerprint: string;
+  /** Names the exact command and environment. */
+  commandKey: string;
   state: TaskState;
   machine: string | null;
   attempt: number;
@@ -205,9 +222,8 @@ export interface WaitingJob {
   user: string;
   name: string;
   intent: string;
-  cores: number;
-  memoryMb: number;
-  gpus: number;
+  /** Of its waiting tasks. */
+  taskResources: ResourceRange;
   waiting: number;
   /** When a task of it was last placed, or else when it was submitted. */
   since: number;
@@ -256,7 +272,7 @@ export interface MemoryGroup {
   observedPeakMb: number;
   tasks: number;
   liveTasks: number;
-  /** What the scheduler books for a task of the group now; null if none is left to run. */
+  /** What the scheduler books now for such a task whose arguments have not been measured; null if none is left to run. */
   scheduledMb: number | null;
   mismatch: "over" | "under" | null;
 }

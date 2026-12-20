@@ -66,16 +66,18 @@ Items under **Deferred** are agreed to be left out of the first version.
 
 ## Jobs and tasks
 
-- A **job** is one submission, e.g. a sweep of 10,000 simulations. Resource
-  declarations, priority, intent text and input files belong to the job.
+- A **job** is one submission, e.g. a sweep of 10,000 simulations. Priority,
+  constraints, intent text and input files belong to the job.
 - A **task** is one execution of one program inside a job. Tasks are the unit
   of scheduling and execution.
 - A job lists **every task explicitly** in JSON or JSONL: one entry per task
   with its full command line (and optional environment). There is no
   command templating.
 - Tasks can be anything: single-threaded, multi-core, or using GPUs.
-- A job declares per-task resources: cores, memory, GPU count, optional disk,
-  optional constraints (OS, arch, labels). The user's agent estimates these.
+- Each task declares its resources: cores, memory, GPU count, optional disk.
+  The job may give defaults, which a task overrides one by one. The user's
+  agent estimates these.
+- A job may have constraints (OS, arch, labels), which hold for all its tasks.
 - GPUs are only counted. slaim does not pick GPU indices; every task on a
   machine sees all its GPUs and the program decides.
 - A job may carry free-text **intent** ("urgent, paper deadline Friday") for
@@ -138,11 +140,21 @@ Two layers.
 - Limits are **not enforced** (no cgroups on macOS). Instead slaim measures.
 - The head records each task's peak memory: VmHWM from `/proc` on Linux,
   sampled RSS via `ps` on macOS.
-- Tasks are grouped by command fingerprint (the same job, or the same
-  executable and argument structure across jobs).
-- Memory used for scheduling is
-  `max(declared, observed peak × safety margin)`.
-- **Slow start** (deterministic rule): when a fingerprint has no history,
+- Learning takes the arguments into account, on two levels: the **exact
+  command** (text and environment) and the **program** (its fingerprint: the
+  executables and argument structure, without the values). On each level the
+  same job's finished tasks go before those of other jobs.
+- Memory used for scheduling is never below the declaration:
+  - an exact command that has finished before: `its peak × margin`;
+  - otherwise, a program that was seen before:
+    `min(highest peak, declared × worst overrun) × margin`, where a task's
+    overrun is its peak relative to its own declaration, and counts as at
+    least 1. A small configuration is thus not booked like a large one, yet
+    a sweep that declares too little is still caught;
+  - otherwise the declaration.
+- A running task's peak so far is a lower bound: it can raise these figures,
+  but does not stand in for the peak of a finished task.
+- **Slow start** (deterministic rule): when a program has no history,
   only a few tasks run first; once their peak memory is known, the scheduler
   computes how many fit per machine and opens up. The policy agent may tune
   the slow-start parameters and the margin.

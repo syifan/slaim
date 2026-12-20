@@ -288,11 +288,11 @@ export function Machines({ me }: { me: User }) {
       )}
 
       {(!!mismatches?.length || memoryGroups.error) && (
-        <Section title="Memory: declared and observed differ" hint="Jobs whose tasks use much more or much less memory than they declared. The scheduler books what it observed.">
+        <Section title="Memory: declared and observed differ" hint="Jobs whose tasks use much more or much less memory than they declared. The scheduler goes by what it observed: “Scheduled now” is what it books for such a task whose exact arguments have not finished before.">
           <DataTable
             rows={mismatches}
             error={memoryGroups.error} updatedAt={memoryGroups.dataUpdatedAt}
-            rowKey={(g) => `${g.jobId}:${g.fingerprint}`}
+            rowKey={(g) => `${g.jobId}:${g.fingerprint}:${g.declaredMb}`}
             empty=""
             columns={[
               { header: "Job", title: true, nowrap: true, cell: (g) => <Link href={`/jobs/${g.jobId}`}>#{g.jobId}</Link> },
