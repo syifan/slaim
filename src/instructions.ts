@@ -114,8 +114,9 @@ start with none:
     curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" "${url}/api/jobs/$JOB_ID/close"
 
 - A batch is added in full or not at all, and scheduled at once unless the
-  job is held, by you or by the policy agent. The response is \`{"batch": {"batchId", "firstIndex",
-  "count"}, "job": {...}}\`. Indices go on across batches: the batch's tasks
+  job is held, by you or by the policy agent. The response has \`batch\`, with
+  \`batchId\`, \`firstIndex\` and \`count\`, and \`job\`, the job as
+  \`GET /api/jobs/<id>\` gives it. Indices go on across batches: the batch's tasks
   are \`GET /api/jobs/<id>/tasks?offset=<firstIndex>&limit=<count>\`.
   One call returns at most 10,000 tasks: read a larger batch in pages,
   raising \`offset\` by 10,000 each time.
@@ -201,7 +202,7 @@ have only standard tools: sh, curl, tar and the like.
   \`min\` and \`max\` any task declares; null without tasks), \`coresInUse\`
   and \`acceptsTasks\` (see "Adding tasks later").
   \`agentHold\` is null unless the policy agent keeps the job's waiting tasks
-  from starting: \`{"state", "since", "reason"}\`, where \`state\` is
+  from starting: an object with \`state\`, \`since\` and \`reason\`, where \`state\` is
   "waiting" until the agent has first decided about the job, and "held" if it
   decided to hold it. The job's own \`state\` goes on describing its tasks
   (pending, but also running, idle, or held by you), so look at \`agentHold\`. There is
@@ -292,11 +293,14 @@ agent is on. Put no secrets into a message: every user can read it.
 
 The admins' word about the whole cluster is in the global note,
 \`GET /api/note\`; the policy agent keeps to it in every run. An admin's agent
-changes it with \`PUT /api/admin/note\` and
-\`{"note": "...", "expected": "<the note it replaces, \"\" for none>"}\`:
-status 409 if the note is no longer that one (look at it again), 400 without
-\`expected\`. A machine's note, \`PUT /api/admin/machines/<name>/note\`, takes the
-same. Both are stored as written: put no secrets into them.
+changes it with \`PUT /api/admin/note\` and a body such as
+\`{"note": "Use m1 only at night", "expected": ""}\`, where \`expected\` is
+exactly the note that it replaces, as \`GET /api/note\` gave it: an empty string
+if there is none. Status 409 if the note is no longer that one (look at it
+again), 400 without \`expected\`. A machine's note,
+\`PUT /api/admin/machines/<name>/note\`, takes the same, with \`expected\` the
+\`note\` that \`GET /api/machines\` gave. Both are stored as written: put no
+secrets into them.
 
 ## 7. Talk with the policy agent
 

@@ -57,7 +57,11 @@ function Runs() {
 /** Where a session is shown: a job's on the job's page. */
 const sessionHref = (s: Session) => (s.jobId === null ? sessionPath(s.id) : `/jobs/${s.jobId}`);
 
-const SessionText = ({ session: s }: { session: Session }) => <><Link href={sessionHref(s)}>#{s.id}</Link> {s.text}{s.awaitingReply && <> <AwaitsReply /></>}</>;
+const SessionText = ({ session: s }: { session: Session }) => (
+  <><Link href={sessionHref(s)}>{s.jobId === null ? `#${s.id}` : `Job #${s.jobId}`}</Link> {s.text}{s.awaitingReply && <> <AwaitsReply /></>}</>
+);
+/** The agent's runs about a session: of a job's, those about the job. */
+const runsHref = (s: Session) => (s.jobId === null ? `/agent?session=${s.id}` : `/agent?job=${s.jobId}`);
 
 /** The reader's sessions that end with a question of the agent, jobs' ones too; nothing if there are none. */
 function WaitingForYou({ me }: { me: User }) {
@@ -134,7 +138,7 @@ function Wakeups() {
 export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean }) {
   const status = useApiQuery<AgentStatus>("/api/agent/status");
   const { enabled, failing } = status.data ?? { enabled: agentEnabled, failing: null };
-  const sessions = useApiQuery<Session[]>(`${SESSIONS}?kind=standalone&limit=50`);
+  const sessions = useApiQuery<Session[]>(`${SESSIONS}?limit=50`);
   const [text, setText] = useState("");
   const [, goTo] = useLocation();
   const start = useAction({
@@ -184,7 +188,7 @@ export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean })
       <Lasting me={me} />
       <Wakeups />
 
-      <Section title="Sessions" hint="Those users started to ask for something. Each job's is on its page.">
+      <Section title="Sessions" hint="Every conversation with the agent, newest first: each job's, shown on the job's page, and those users started to ask for something.">
         <DataTable
           rows={sessions.data}
           error={sessions.error} updatedAt={sessions.dataUpdatedAt}
@@ -196,7 +200,7 @@ export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean })
             { header: "Status", cell: (s) => s.status && <StateChip state={s.status} /> },
             { header: "Agent's answer", cell: (s) => [s.resolution, s.endReason && `Over: ${s.endReason}`].filter(Boolean).join(" ") },
             { header: "Started", nowrap: true, cell: (s) => when(s.createdAt) },
-            { header: "", nowrap: true, cell: (s) => <Link href={`/agent?session=${s.id}`} aria-label={`Runs about session #${s.id}`}>Runs</Link> },
+            { header: "", nowrap: true, cell: (s) => <Link href={runsHref(s)} aria-label={s.jobId === null ? `Runs about session #${s.id}` : `Runs about job #${s.jobId}`}>Runs</Link> },
             { header: "", nowrap: true, cell: (s) => s.status === "open" && <Withdraw session={s} me={me} /> },
           ]}
         />

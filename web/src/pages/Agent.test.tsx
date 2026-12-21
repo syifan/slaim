@@ -21,7 +21,7 @@ const noQuestions = { "GET /api/sessions?user=alice&awaitingReply=true&limit=100
 test("the page lists the runs, each linked to its own page, and says nothing of failures when there are none", async () => {
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: well },
-    "GET /api/sessions?kind=standalone&limit=50": { body: [] },
+    "GET /api/sessions?limit=50": { body: [] },
     "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
     ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
@@ -39,7 +39,7 @@ test("the page lists the runs, each linked to its own page, and says nothing of 
 test("the runs about one job can be opened by address, and all shown again", async () => {
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: well },
-    "GET /api/sessions?kind=standalone&limit=50": { body: [] },
+    "GET /api/sessions?limit=50": { body: [] },
     "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
     ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
@@ -57,7 +57,7 @@ test("the runs about one job can be opened by address, and all shown again", asy
 test("a failing agent is reported, with since when and the next attempt", async () => {
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: { enabled: true, failing: { since: 1_800_000_000_000, attempts: 4, error: "401 wrong key", nextAttemptAt: 1_800_000_600_000 } } satisfies AgentStatus },
-    "GET /api/sessions?kind=standalone&limit=50": { body: [] },
+    "GET /api/sessions?limit=50": { body: [] },
     "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
     ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
@@ -108,7 +108,7 @@ const failing = { body: { enabled: true, failing: { since: 1, attempts: 2, error
 test("whether the agent is failing is not passed over when it cannot be read; what was known stays", async () => {
   const routes: Parameters<typeof fakeFetch>[0] = {
     "GET /api/agent/status": failed,
-    "GET /api/sessions?kind=standalone&limit=50": { body: [] },
+    "GET /api/sessions?limit=50": { body: [] },
     "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
     ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
@@ -132,7 +132,7 @@ test("the agent's own status decides whether it is on; what the rest of the site
   const asked = new Promise<void>((r) => (answer = r));
   const routes = fakeFetch({
     "GET /api/agent/status": failing,
-    "GET /api/sessions?kind=standalone&limit=50": { body: [] },
+    "GET /api/sessions?limit=50": { body: [] },
     "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
     ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
@@ -211,7 +211,7 @@ test("sessions in force can be withdrawn, after asking: one's own, and by admins
   const withdrawn = vi.fn();
   const routes = fakeFetch({
     "GET /api/agent/status": { body: well },
-    "GET /api/sessions?kind=standalone&limit=50": { body: [session(3, "alice", { status: "open", resolution: null })] },
+    "GET /api/sessions?limit=50": { body: [session(3, "alice", { status: "open", resolution: null })] },
     "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [session(1, "Alice"), session(2, "bob", { endsAt: 1_800_000_000_000 })] },
     ...noQuestions,
     "GET /api/agent/wakeups": { body: [{ id: 1, at: 1_800_000_000_000, note: "m1 is free again", reason: "session 1", status: "pending", runId: 4, createdAt: 1 }] },
@@ -232,12 +232,33 @@ test("sessions in force can be withdrawn, after asking: one's own, and by admins
   expect(await screen.findByRole("button", { name: "Withdraw session 2" })).toBeTruthy();
 });
 
+test("the sessions list has every conversation, jobs' too, each linked to where it is shown and to the runs about it", async () => {
+  const jobs = session(70, "alice", { jobId: 7, status: null, resolution: null, runId: null, resolvedAt: null, text: "paper deadline", messages: 1 });
+  vi.stubGlobal("fetch", fakeFetch({
+    "GET /api/agent/status": { body: well },
+    "GET /api/sessions?limit=50": { body: [jobs, session(3, "bob", { status: "open", resolution: null })] },
+    "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
+    ...noQuestions,
+    "GET /api/agent/wakeups": { body: [] },
+    "GET /api/agent/runs?limit=20": { body: [] },
+  }));
+  renderApp(<Agent me={alice} agentEnabled />, "/agent");
+  const list = within((await screen.findByRole("heading", { name: "Sessions" })).closest("section") as HTMLElement);
+  expect((await list.findByRole("link", { name: "Job #7" })).getAttribute("href")).toBe("/jobs/7");
+  expect(list.getByText("paper deadline")).toBeTruthy();
+  expect(list.getByRole("link", { name: "Runs about job #7" }).getAttribute("href")).toBe("/agent?job=7");
+  expect(list.getByRole("link", { name: "#3" }).getAttribute("href")).toBe("/agent/sessions/3");
+  expect(list.getByRole("link", { name: "Runs about session #3" }).getAttribute("href")).toBe("/agent?session=3");
+  expect(list.queryByText("No sessions yet.")).toBeNull();
+  expect(screen.queryByText("waits for a reply")).toBeNull();
+});
+
 test("what awaits the reader's reply is listed first, jobs' sessions too, marked in the tables, and what is asked starts a session", async () => {
   const asked = session(3, "alice", { status: "open", resolution: null, messages: 2, awaitingReply: true });
   const jobs = session(70, "alice", { jobId: 7, status: null, resolution: null, runId: null, resolvedAt: null, text: "paper deadline", messages: 2, awaitingReply: true });
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: well },
-    "GET /api/sessions?kind=standalone&limit=50": { body: [asked, session(2, "bob")] },
+    "GET /api/sessions?limit=50": { body: [asked, session(2, "bob")] },
     "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
     "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [] },

@@ -872,7 +872,7 @@ describe("a message that the provider refuses", () => {
     const answers = [
       call(["set_machine_note", { machine: "m1", replaces: null, note: "forbidden", because: { sessionId: 1 }, reason: "forbidden" }], ["set_machine_note", { machine: "m1", replaces: "forbidden", note: null, because: { sessionId: 1 }, reason: "forbidden" }]),
       call(resolve(1, "done", "What is forbidden is done.")), new Error("down"),
-      call(["query_session", { sessionId: 1 }]), say("Seen."),
+      call(["query_session", { sessionId: 1 }], tell(1, "Also this."), resolve(1, "lasting", "Kept.")), say("Seen."),
     ];
     const c = testCluster({ model: squeamish(answers, 3), agentRetry: NEVER });
     await c.addMachine("m1");
@@ -882,8 +882,10 @@ describe("a message that the provider refuses", () => {
     expect(run(c, 2)).toMatchObject({ summary: "Seen." });
     expect(run(c, 2).prompt).toMatch(/set_machine_note[^]*resolve_session/); // what was changed is told
     expect(state(c, 2).answeredSessions).toEqual([{ sessionId: 1, user: "admin", status: "done", text: "(left out after a failed attempt)" }]);
-    expect(outputs(c, 2)).toEqual([expect.objectContaining({ sessionId: 1, status: "done", text: "(left out after a failed attempt)" })]);
+    const NOT_SHOWN = { ok: false, error: expect.stringContaining("left out of your prompt") };
+    expect(outputs(c, 2)).toEqual([expect.objectContaining({ sessionId: 1, status: "done", text: "(left out after a failed attempt)" }), NOT_SHOWN, NOT_SHOWN]);
     expect(JSON.stringify(run(c, 2).steps)).not.toContain("forbidden");
+    expect(await get(c, "/api/sessions/1")).toMatchObject({ status: "done", resolution: "What is forbidden is done.", runId: 1, messages: 2 }); // nothing written without the text
   });
 
   it("leaves it once its session, in force until then, has ended", async () => {

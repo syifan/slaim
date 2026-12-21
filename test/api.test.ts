@@ -227,6 +227,29 @@ describe("admin and public pages", () => {
     }
   });
 
+  it("gives only JSON that parses in its instructions for agents", async () => {
+    const text = await (await testCluster().slaim.app.request("/llms.txt")).text();
+    // Each object that opens with a key, as in a body to send or an answer: up to its closing brace, strings skipped.
+    const objects: string[] = [];
+    for (let i = text.indexOf('{"'); i !== -1; i = text.indexOf('{"', i + 1)) {
+      let depth = 0;
+      let j = i;
+      for (let inString = false; j < text.length; j++) {
+        const ch = text[j];
+        if (inString) {
+          if (ch === "\\") j++;
+          else if (ch === '"') inString = false;
+        } else if (ch === '"') inString = true;
+        else if (ch === "{") depth++;
+        else if (ch === "}" && --depth === 0) break;
+      }
+      objects.push(text.slice(i, j + 1));
+      i = j;
+    }
+    expect(objects.length).toBeGreaterThan(10);
+    for (const object of objects) expect(() => JSON.parse(object), object).not.toThrow();
+  });
+
   it("lets admins write the global note, which everybody reads, and scheduler parameters", async () => {
     const c = testCluster();
     expect((await c.api("alice", "GET", "/api/note")).body).toEqual({ note: "" });
