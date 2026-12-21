@@ -4,9 +4,9 @@ import type { MockLanguageModelV4 } from "ai/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TOKEN_MESSAGES } from "../src/api.ts";
 import { job, putGlobalNote, putMachineNote, testCluster, type TestCluster } from "./helpers.ts";
-import { call, release, say, scripted, type Answer } from "./model.ts";
+import { call, enqueue, say, scripted, type Answer } from "./model.ts";
 
-/** What users and the policy agent say to each other in sessions, the global note, the notes on machines, and pausing them. */
+/** What users and the policy agent say to each other in sessions, the global note and the notes on machines. */
 
 const at = (time: string) => vi.setSystemTime(new Date(time));
 // Only the date is faked: it stands still unless a test sets it.
@@ -17,7 +17,7 @@ afterEach(() => void vi.useRealTimers());
 const NEVER = { pausesMs: [1e9, 1e9], roundPauseMs: 1e9 };
 type Call = [tool: string, input: unknown];
 
-const settle = async (c: TestCluster) => (await c.slaim.policy.idle(), await c.slaim.dispatcher.settled());
+const settle = (c: TestCluster) => c.settle();
 /** Posts as a user on the website and waits for what the agent makes of it. */
 const post = async (c: TestCluster, path: string, body: unknown, user = "alice") => {
   const res = await c.api(user, "POST", path, body);
@@ -36,7 +36,10 @@ const globalNote = async (c: TestCluster, note: string) => {
 };
 const get = async (c: TestCluster, path: string) => (await c.api("bob", "GET", path)).body;
 const texts = async (c: TestCluster, query: string) => (await get(c, `/api/messages?${query}`)).map((m: any) => m.text);
-const places = (c: TestCluster, jobId = 1) => c.slaim.store.listTasks({ jobId, limit: 100 }).map((t) => (t.state === "running" ? t.machine : t.state));
+/** Where each task of a job is: its machine while it runs, the queue it waits in, or its state. */
+const places = (c: TestCluster, jobId = 1) =>
+  c.slaim.store.listTasks({ jobId, limit: 100 }).sort((a, b) => a.idx - b.idx)
+    .map((t) => (t.state === "running" ? t.machine : t.state === "pending" ? `pending on ${t.machine}` : t.state));
 const run = (c: TestCluster, n: number) => c.slaim.store.getAgentRun(n)!;
 /** The outputs of the tool calls in the first step of a run. */
 const outputs = (c: TestCluster, n: number) => run(c, n).steps[0]!.toolCalls.map((x) => x.output as any);
@@ -234,7 +237,7 @@ describe("waiting for messages", () => {
 
 describe("the agent and a session", () => {
   it("sees what is said in standalone sessions and, in a run about a job, in the job's; the first and the latest, if it is long", async () => {
-    const c = testCluster({ model: scripted(release(1), say("Ok."), say("Seen."), say("Seen."), call(["query_job", { jobId: 1 }]), say("Seen.")) });
+    const c = testCluster({ model: scripted(enqueue("m1", 1), say("Ok."), say("Seen."), say("Seen."), call(["query_job", { jobId: 1 }]), say("Seen.")) });
     await submit(c, job(1, { intent: "soon" })); // session 1, message 1
     await ask(c, "keep off m1"); // session 2, message 2
     for (let i = 1; i <= 24; i++) c.slaim.store.addMessage(2, { author: "alice", text: `part ${i}` }); // 3 to 26
@@ -259,7 +262,7 @@ describe("the agent and a session", () => {
   it("asks, and waits for the reply: it can neither ask again nor cancel before that", async () => {
     const c = testCluster({
       model: scripted(
-        call(["release_jobs", { jobIds: [1], reason: "x" }], question(1)), say("Asked."),
+        call(["enqueue", { entries: [{ machine: "m1", jobId: 1, count: 1 }], reason: "x" }], question(1)), say("Asked."),
         call(question(1), tell(1, "by the way"), ["cancel_job", { jobId: 1, because: { globalNote: true }, reason: "the global note" }]), say("Waiting."),
         call(["cancel_job", { jobId: 1, because: { messageId: 1 }, reason: "x" }], ["cancel_job", { jobId: 1, because: { messageId: 2 }, reason: "message 2" }], question(1), tell(1, "Cancelled.")), say("Cancelled."),
       ),
@@ -288,7 +291,7 @@ describe("the agent and a session", () => {
     const cancel = (because: object): Call => ["cancel_job", { jobId: 1, because, reason: "x" }];
     const c = testCluster({
       model: scripted(
-        release(1), say("Ok."), release(2), say("Ok."),
+        enqueue("m1", 1), say("Ok."), enqueue("m1", 2), say("Ok."),
         call(question(3), cancel({ sessionId: 3 })), say("Asked."),
         say("Seen."),
         call(cancel({ messageId: 9 }), cancel({ messageId: 3 }), cancel({ messageId: 4 })), say("Cancelled."),
@@ -307,7 +310,7 @@ describe("the agent and a session", () => {
     const cancel = (because: object): Call => ["cancel_job", { jobId: 1, because, reason: "session 2" }];
     const c = testCluster({
       model: scripted(
-        release(1), say("Ok."),
+        enqueue("m1", 1), say("Ok."),
         call(question(2)),
         call(resolve(2, "done", "Cancelled."), resolve(2, "declined", "No."), resolve(2, "lasting", "Kept."), tell(2, "x"), cancel({ sessionId: 2 })), say("Asked."),
         call(resolve(2, "done", "Cancelled."), cancel({ sessionId: 2 })), say("Cancelled."),
@@ -318,7 +321,7 @@ describe("the agent and a session", () => {
     expect(run(c, 2).steps[1]!.toolCalls.map((x) => (x.output as any).error)).toEqual(Array(5).fill(expect.stringContaining("still waits for a reply")));
     expect(run(c, 2).changes).toHaveLength(1);
     expect(await get(c, "/api/sessions/2")).toMatchObject({ status: "open", resolution: null, messages: 2, awaitingReply: true });
-    expect(await get(c, "/api/jobs/1")).toMatchObject({ state: "pending" });
+    expect(await get(c, "/api/jobs/1")).toMatchObject({ state: "queued" });
     await write(c, 2, "yes, cancel it");
     expect(outputs(c, 3).map((o) => o.ok)).toEqual([true, true]);
     expect(await get(c, "/api/sessions/2")).toMatchObject({ status: "done", messages: 4, awaitingReply: false });
@@ -327,7 +330,7 @@ describe("the agent and a session", () => {
 
   it("ends a session in force on no word while a question waits for a reply, but for the global note", async () => {
     const end = (sessionId: number, because: object): Call => ["end_session", { sessionId, because, reason: "x" }];
-    const c = testCluster({ model: scripted(release(1), say("Ok."), call(end(2, { messageId: 2 }), end(2, { sessionId: 4 }), ["cancel_job", { jobId: 1, because: { messageId: 2 }, reason: "x" }], end(3, { globalNote: true })), say("Ended.")) });
+    const c = testCluster({ model: scripted(enqueue("m1", 1), say("Ok."), call(end(2, { messageId: 2 }), end(2, { sessionId: 4 }), ["cancel_job", { jobId: 1, because: { messageId: 2 }, reason: "x" }], end(3, { globalNote: true })), say("Ended.")) });
     await submit(c); // session 1
     const { store } = c.slaim;
     for (const id of [2, 3]) {
@@ -366,8 +369,8 @@ describe("the agent and a session", () => {
       const kept = before.length + 2;
       const c: TestCluster = testCluster({
         model: interrupted(
-          call(["release_jobs", { jobIds: [1], reason: "x" }], ...before),
-          async () => ((await c.api("alice", "POST", "/api/sessions/1/messages", { text: "keep the job" })), call(cancel(because), cancel({ messageId: kept }), ["set_job_priority", { jobId: 1, priority: 3, reason: "x" }])),
+          call(["enqueue", { entries: [{ machine: "m1", jobId: 1, count: 1 }], reason: "x" }], ...before),
+          async () => ((await c.api("alice", "POST", "/api/sessions/1/messages", { text: "keep the job" })), call(cancel(because), cancel({ messageId: kept }), ["schedule_wakeup", { at: "2100-01-01T00:00:00Z", note: "look again", reason: "x" }])),
           say("Left to the next run."),
           call(cancel(because)), say("Cancelled."),
         ),
@@ -383,7 +386,7 @@ describe("the agent and a session", () => {
     it("keeps that run from cancelling on the word of a session or a message there", async () => {
       const c: TestCluster = testCluster({
         model: interrupted(
-          release(1), say("Ok."), say("Seen."), say("Seen."),
+          enqueue("m1", 1), say("Ok."), say("Seen."), say("Seen."),
           async () => ((await c.api("alice", "POST", "/api/sessions/2/messages", { text: "no, keep them" })), call(cancel({ sessionId: 2 }), cancel({ messageId: 2 }))), say("Left."),
           call(cancel({ sessionId: 2 })), say("Cancelled."),
         ),
@@ -417,7 +420,7 @@ describe("the agent and a session", () => {
       const end = (because: object): Call => ["end_session", { sessionId: 2, because, reason: "x" }];
       const c: TestCluster = testCluster({
         model: interrupted(
-          release(1), say("Ok."), call(resolve(2, "lasting", "Kept.")), say("Kept."),
+          enqueue("m1", 1), say("Ok."), call(resolve(2, "lasting", "Kept.")), say("Kept."),
           async () => {
             await c.api("alice", "POST", "/api/sessions/2/messages", { text: "keep it, whatever comes" }); // 4
             await c.api("alice", "POST", "/api/sessions/1/messages", { text: "keep the job" }); // 5
@@ -444,7 +447,7 @@ describe("the agent and a session", () => {
 
     it("keeps a run from cancelling when its event is beyond what the run is given; the run that has it may", async () => {
       const model = scripted(
-        call(["release_jobs", { jobIds: [1], reason: "x" }], question(1, "Cancel it?")), say("Asked."),
+        call(["enqueue", { entries: [{ machine: "m1", jobId: 1, count: 1 }], reason: "x" }], question(1, "Cancel it?")), say("Asked."),
         call(cancel(1, { intent: true }), cancel(1, { messageId: 104 })), say("Left."),
         call(cancel(1, { messageId: 104 })), say("Cancelled."),
       );
@@ -486,7 +489,7 @@ describe("the agent and a session", () => {
     it("is also one that was left out of the prompt after a failed attempt; a session that is shown again counts", async () => {
       const c = testCluster({
         model: thinking(
-          release(1), say("Ok."), release(2), say("Ok."),
+          enqueue("m1", 1), say("Ok."), enqueue("m1", 2), say("Ok."),
           down, // the session is still open: the next attempt is shown it
           call(resolve(3, "done", "Cancelled."), cancel(1, { sessionId: 3 })), down, // answered: left out from here on
           call(cancel(2, { sessionId: 3 })), say("Left."),
@@ -504,20 +507,20 @@ describe("the agent and a session", () => {
     });
 
     it("is also one that only a failed attempt was given, when its job was cancelled since", async () => {
-      const c = testCluster({ model: thinking(release(1), say("Ok."), release(2), say("Ok."), down, call(cancel(2, { messageId: 1 })), say("Left.")), agentRetry: NEVER });
+      const c = testCluster({ model: thinking(enqueue("m1", 1), say("Ok."), enqueue("m1", 2), say("Ok."), down, call(cancel(2, { messageId: 1 })), say("Left.")), agentRetry: NEVER });
       await submit(c);
       await submit(c);
       await write(c, 1, "cancel all my jobs");
       await c.api("alice", "POST", "/api/jobs/1/cancel");
       await globalNote(c, "p");
       await again(c, 4);
-      expect(run(c, 4).events).toEqual([{ type: "global_note_changed" }]);
+      expect(run(c, 4).events).toEqual([{ type: "tasks_finished", jobId: 1, machine: null, succeeded: 0, failed: 0, cancelled: 1 }, { type: "global_note_changed" }]);
       expect(outputs(c, 4)).toEqual([{ ok: false, error: expect.stringContaining("job 1 was cancelled before you had read") }]);
     });
 
     it("is a cancelled job's intent, after a failed attempt was given the job: cancelling takes it back", async () => {
       const c = testCluster({
-        model: thinking(release(1), say("Ok."), down, call(["query_job", { jobId: 2 }]), call(cancel(1, { messageId: 1 })), say("Left.")),
+        model: thinking(enqueue("m1", 1), say("Ok."), down, call(["query_job", { jobId: 2 }]), call(cancel(1, { messageId: 1 })), say("Left.")),
         agentRetry: NEVER,
       });
       await submit(c); // session 1, without messages
@@ -525,19 +528,19 @@ describe("the agent and a session", () => {
       await c.api("alice", "POST", "/api/jobs/2/cancel");
       await globalNote(c, "p");
       await again(c, 3);
-      expect(run(c, 3).events).toEqual([{ type: "global_note_changed" }]);
+      expect(run(c, 3).events).toEqual([{ type: "tasks_finished", jobId: 2, machine: null, succeeded: 0, failed: 0, cancelled: 1 }, { type: "global_note_changed" }]);
       expect(run(c, 3).steps[0]!.toolCalls[0]!.output).toMatchObject({ conversation: [{ id: 1, text: "cancel my other jobs" }] }); // on record, and shown when asked for
       expect(run(c, 3).steps[1]!.toolCalls.map((x) => x.output)).toEqual([{ ok: false, error: "job 2 was cancelled before you had read all that was said about it: that no longer counts" }]);
-      expect(await get(c, "/api/jobs/1")).toMatchObject({ state: "pending" });
+      expect(await get(c, "/api/jobs/1")).toMatchObject({ state: "queued" });
     });
 
     it("is never a session's first words, which it is shown with the job or the session; also of a job that came while it was off", async () => {
       const model = scripted(call(["list_jobs", {}]), call(cancel(1, { intent: true }), tell(1, "Cancelled, as you said.")), say("Cancelled."));
       const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
       await submit(c, job(1, { intent: "cancel it after midnight" })); // no event: the agent is off
-      await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: "sk-test-0123456789" });
-      await globalNote(c, "p");
-      expect(run(c, 1).events).toEqual([{ type: "global_note_changed" }]);
+      await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: "sk-test-0123456789" }); // which hands the job over
+      await settle(c);
+      expect(run(c, 1).events).toMatchObject([{ type: "job_submitted", jobId: 1, messageId: 1, intent: "cancel it after midnight" }]);
       expect(run(c, 1).steps[1]!.toolCalls.map((x) => x.output)).toMatchObject([{ ok: true }, { ok: true }]);
     });
   });
@@ -546,7 +549,7 @@ describe("the agent and a session", () => {
     const queryJob: Call = ["query_job", { jobId: 1 }];
     const c = testCluster({
       model: scripted(
-        release(1), say("Ok."), // 1: the job
+        enqueue("m1", 1), say("Ok."), // 1: the job
         say("Kept in mind."), // 2: the correction
         say("Ok."), // 3: the session; it is shown whole
         // 4: about neither; reads them, then decides
@@ -595,7 +598,7 @@ describe("the agent and a session", () => {
     // Behind the agent's back: no event is about them, and the state lists the newest 200.
     for (let i = 1; i <= 202; i++) {
       c.slaim.store.createJob({
-        user: "alice", name: `j${i}`, intent: i <= 2 ? "cancel it today" : "", priority: 0, os: null, arch: null, labels: [], token: `t${i}`, held: true, acceptsTasks: false,
+        user: "alice", name: `j${i}`, intent: i <= 2 ? "cancel it today" : "", os: null, arch: null, labels: [], token: `t${i}`, held: true, acceptsTasks: false,
         tasks: [{ command: "x", env: {}, fingerprint: "x", cores: 1, memoryMb: 1, gpus: 0, diskMb: 0 }],
       });
     }
@@ -611,7 +614,7 @@ describe("the agent and a session", () => {
   it("counts what a tool shows only from the next step, when the model has seen it", async () => {
     const queryJob: Call = ["query_job", { jobId: 1 }];
     const cancel: Call = ["cancel_job", { jobId: 1, because: { intent: true }, reason: "its intent" }];
-    const c = testCluster({ model: scripted(release(1), say("Ok."), say("Seen."), call(queryJob, cancel), call(cancel), say("Cancelled.")) });
+    const c = testCluster({ model: scripted(enqueue("m1", 1), say("Ok."), say("Seen."), call(queryJob, cancel), call(cancel), say("Cancelled.")) });
     await submit(c, job(1, { intent: "cancel it at once if m1 is busy" }));
     await write(c, 1, "still so");
     await globalNote(c, "p");
@@ -698,7 +701,7 @@ describe("the agent and a session", () => {
   });
 
   it("takes no word from a finished job's session whose question was never answered", async () => {
-    const c = testCluster({ model: scripted(release(1), say("Ok."), release(2), say("Ok."), call(tell(1, "never mind"), ["cancel_job", { jobId: 2, because: { messageId: 1 }, reason: "x" }]), say("Seen."))});
+    const c = testCluster({ model: scripted(enqueue("m1", 1), say("Ok."), enqueue("m1", 2), say("Ok."), call(tell(1, "never mind"), ["cancel_job", { jobId: 2, because: { messageId: 1 }, reason: "x" }]), say("Seen."))});
     await submit(c);
     await submit(c);
     c.slaim.store.addMessage(1, { author: "alice", text: "cancel them all" });
@@ -784,10 +787,10 @@ describe("the agent and a session", () => {
 
   it("ends a session in force on the intent of a later job, not on one that was there at the answer", async () => {
     const end = (messageId: number): Call => ["end_session", { sessionId: 2, because: { messageId }, reason: `message ${messageId}` }];
-    const c = testCluster({ model: scripted(call(resolve(2, "lasting", "Kept off m1.")), say("Kept."), call(["release_jobs", { jobIds: [2], reason: "x" }], end(1), end(4)), say("Ended."), say("Undone.")) });
+    const c = testCluster({ model: scripted(call(resolve(2, "lasting", "Kept off m1.")), say("Kept."), call(["enqueue", { entries: [{ machine: "m1", jobId: 2, count: 1 }], reason: "x" }], end(1), end(4)), say("Ended."), say("Undone.")) });
     at("2027-03-01T06:00:00Z");
     c.slaim.store.createJob({ // behind the agent's back: no event; session 1, its intent message 1
-      user: "alice", name: "old", intent: "use m1 again", priority: 0, os: null, arch: null, labels: [], token: "t1", held: true, acceptsTasks: false,
+      user: "alice", name: "old", intent: "use m1 again", os: null, arch: null, labels: [], token: "t1", held: true, acceptsTasks: false,
       tasks: [{ command: "x", env: {}, fingerprint: "x", cores: 1, memoryMb: 1, gpus: 0, diskMb: 0 }],
     });
     await ask(c, "keep my jobs off m1"); // session 2, message 2; the answer is 3
@@ -805,7 +808,7 @@ describe("the agent and a session", () => {
         return call(resolve(1, "lasting", "Kept off m1.")); // 3
       },
       say("Kept."),
-      call(["release_jobs", { jobIds: [1], reason: "x" }], ["end_session", { sessionId: 1, because: { messageId: 2 }, reason: "message 2" }]), say("Ended."), say("Undone."),
+      call(["enqueue", { entries: [{ machine: "m1", jobId: 1, count: 1 }], reason: "x" }], ["end_session", { sessionId: 1, because: { messageId: 2 }, reason: "message 2" }]), say("Ended."), say("Undone."),
     ];
     const model = scripted();
     model.doGenerate = async () => {
@@ -878,7 +881,7 @@ describe("a message that the provider refuses", () => {
   };
 
   it("leaves the prompt once its session is withdrawn or its job cancelled", async () => {
-    const c = testCluster({ model: squeamish([release(1), say("Ok."), say("Seen."), say("Seen."), say("Seen.")]), agentRetry: NEVER });
+    const c = testCluster({ model: squeamish([enqueue("m1", 1), say("Ok."), say("Seen."), say("Seen."), say("Seen.")]), agentRetry: NEVER });
     await submit(c);
     await ask(c, "x"); // session 2
     await write(c, 2, "forbidden");
@@ -894,11 +897,11 @@ describe("a message that the provider refuses", () => {
     await c.api("alice", "POST", "/api/jobs/1/cancel");
     await globalNote(c, "q");
     await again(c);
-    expect(run(c, 8)).toMatchObject({ summary: "Seen.", events: [{ type: "global_note_changed" }] });
+    expect(run(c, 8)).toMatchObject({ summary: "Seen.", events: [{ type: "tasks_finished", jobId: 1, cancelled: 1 }, { type: "global_note_changed" }] });
   });
 
   it("leaves it after a failed attempt if the job is finished by then, with its name and intent", async () => {
-    const c = testCluster({ model: squeamish([release(1), say("Ok."), say("Seen.")], 2), agentRetry: NEVER });
+    const c = testCluster({ model: squeamish([enqueue("m1", 1), say("Ok."), say("Seen.")], 2), agentRetry: NEVER });
     await c.addMachine("m1");
     await submit(c, job(1, { name: "forbidden name", intent: "forbidden intent" }));
     await write(c, 1, "forbidden"); // 2
@@ -1038,7 +1041,7 @@ describe("the global note", () => {
 
   it("is written on the word of an admin's standalone session only while it counts, or of a message an admin wrote, also in a job's session", async () => {
     const set = (because: object): Call => ["set_global_note", { replaces: null, note: "m2 is free for all", because, reason: "x" }];
-    const c = testCluster({ model: scripted(release(1), say("Ok."), call(set({ sessionId: 1 }), set({ sessionId: 2 }), set({ messageId: 1 }), set({ messageId: 2 })), say("Noted.")) });
+    const c = testCluster({ model: scripted(enqueue("m1", 1), say("Ok."), call(set({ sessionId: 1 }), set({ sessionId: 2 }), set({ messageId: 1 }), set({ messageId: 2 })), say("Noted.")) });
     await submit(c, job(1), "admin"); // session 1, without messages
     c.slaim.store.startSession("admin", { text: "m2 is free for all", token: null }); // session 2, message 1
     c.slaim.store.endSession(2, "withdrawn", "withdrawn by admin");
@@ -1055,7 +1058,7 @@ describe("the global note", () => {
   it("counts as a ground only as the run was shown it", async () => {
     const cancel: Call = ["cancel_job", { jobId: 1, because: { globalNote: true }, reason: "the global note" }];
     const answers: (Answer | (() => Promise<Answer>))[] = [
-      release(1), say("Ok."),
+      enqueue("m1", 1), say("Ok."),
       async () => (await putGlobalNote(c, "keep every job"), call(cancel)), say("Left."),
       say("Seen."),
     ];
@@ -1068,7 +1071,7 @@ describe("the global note", () => {
     await submit(c);
     await globalNote(c, "cancel every job");
     expect(outputs(c, 2)).toEqual([{ ok: false, error: expect.stringContaining("the global note was changed during this run") }]);
-    expect(await get(c, "/api/jobs/1")).toMatchObject({ state: "pending" });
+    expect(await get(c, "/api/jobs/1")).toMatchObject({ state: "queued" });
   });
 
   it("is on record without a key that it held", async () => {
@@ -1099,7 +1102,7 @@ describe("a machine's note", () => {
     expect((await put("only from 8 pm")).body).toMatchObject({ name: "m1", note: "only from 8 pm" });
     await put("only from 8 pm"); // no change
     await settle(c);
-    expect((await get(c, "/api/machines"))[0]).toMatchObject({ note: "only from 8 pm", paused: null });
+    expect((await get(c, "/api/machines"))[0]).toMatchObject({ note: "only from 8 pm" });
     // An editor that opened the note before this change cannot overwrite it.
     const stale = await c.api("admin", "PUT", "/api/admin/machines/m1/note", { note: "free", expected: "" });
     expect([stale.status, stale.body.error]).toEqual([409, expect.stringContaining("was changed meanwhile")]);
@@ -1143,7 +1146,7 @@ describe("a machine's note", () => {
 
   it("is written on the word of a message an admin wrote in a job's session, not of the session itself", async () => {
     const set = (because: object): Call => ["set_machine_note", { machine: "m1", replaces: null, note: "only from 8 pm", because, reason: "x" }];
-    const c = testCluster({ model: scripted(release(1), say("Ok."), call(set({ sessionId: 1 }), set({ messageId: 1 })), say("Noted.")) });
+    const c = testCluster({ model: scripted(enqueue("m1", 1), say("Ok."), call(set({ sessionId: 1 }), set({ messageId: 1 })), say("Noted.")) });
     await c.addMachine("m1");
     await submit(c, job(1), "admin"); // session 1, without messages
     await write(c, 1, "m1 only from 8 pm", "admin"); // 1
@@ -1250,74 +1253,61 @@ describe("a note that the agent writes on an admin's word", () => {
   });
 });
 
-describe("a paused machine", () => {
-  const pause: Call = ["pause_machine", { machine: "m1", reason: "note of m1" }];
-  const resume: Call = ["resume_machine", { machine: "m1", reason: "note of m1" }];
-
-  it("starts no new tasks for anybody until it is resumed; running ones finish", async () => {
-    const c = testCluster({ model: scripted(release(1), say("Ok."), call(pause), say("Paused."), release(2), say("Ok."), call(resume, resume, ["pause_machine", { machine: "m9", reason: "x" }]), say("Resumed.")) });
-    await c.addMachine("m1");
-    await submit(c);
-    expect(places(c)).toEqual(["m1"]);
+describe("a rule in a machine's note", () => {
+  it("is carried out by what the agent puts in the machine's queue: tasks there wait elsewhere, running ones finish", async () => {
+    const back: Call = ["dequeue", { machine: "m1", reason: "note of m1" }];
+    const c = testCluster({
+      model: scripted(
+        call(["enqueue", { entries: [{ machine: "m1", jobId: 1, count: 2 }], reason: "nothing against it" }]), say("Queued."),
+        call(back), say("Took them back."),
+        say("Nothing for m1 now."), // job 2
+        enqueue("m1", 1, 2), say("m1 is free again."),
+      ),
+    });
+    await c.addMachine("m1", { cores: 1 });
+    c.slaim.store.setParams({ slowStartTasks: 10 });
+    await submit(c, job(2));
+    expect(places(c)).toEqual(["m1", "pending on m1"]);
     const note = async (text: string) => (await putMachineNote(c, "m1", text), await settle(c));
-    at("2027-03-01T08:00:00Z");
     await note("only from 8 pm");
     await submit(c, job(1), "admin");
     await c.tick();
-    expect([places(c), places(c, 2)]).toEqual([["m1"], ["pending"]]);
-    const [m1] = await get(c, "/api/machines");
-    expect(m1).toMatchObject({ draining: false, status: "ready", paused: { since: Date.parse("2027-03-01T08:00:00Z"), reason: "note of m1" } });
-    expect(m1).not.toHaveProperty("pauseReason");
-    expect(state(c, 3).machines[0]).toMatchObject({ paused: { since: "2027-03-01T08:00:00.000Z", reason: "note of m1" } });
-    expect((await get(c, "/api/cluster/summary")).machines).toMatchObject({ total: 1, ready: 0, draining: 0 });
+    expect([places(c), places(c, 2)]).toEqual([["m1", "queued"], ["queued"]]);
+    expect(state(c, 2).machines[0]).toMatchObject({ note: "only from 8 pm", status: "ready", queue: { tasks: 1 } });
+    expect(state(c, 3).machines[0]).toMatchObject({ queue: { tasks: 0 } });
     await note("");
-    expect(outputs(c, 4).map((o) => o.error ?? "ok")).toEqual(["ok", "you have not paused a machine m1", "no machine m9"]);
-    expect(places(c, 2)).toEqual(["m1"]);
-  });
-
-  it("takes tasks while the agent is off, and is paused again when it is on", async () => {
-    const model = scripted(call(pause), say("Paused."));
-    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
-    const key = (apiKey: string | null) => c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey });
-    await c.addMachine("m1");
-    await key("sk-test-0123456789");
-    await globalNote(c, "p");
-    expect((await get(c, "/api/machines"))[0].paused).not.toBeNull();
-    await key(null);
-    expect((await get(c, "/api/machines"))[0].paused).toBeNull();
-    await submit(c);
-    expect(places(c)).toEqual(["m1"]);
-    await key("sk-test-0123456789");
-    expect((await get(c, "/api/machines"))[0].paused).not.toBeNull();
+    expect(outputs(c, 4)).toMatchObject([{ ok: true, results: [{ jobId: 1, tasks: 1 }, { jobId: 2, tasks: 1 }] }]);
+    expect([places(c), places(c, 2)]).toEqual([["m1", "pending on m1"], ["pending on m1"]]);
   });
 });
 
 describe("a job with an unclear intent", () => {
   it("is asked about and limited meanwhile; the owner's own agent waits for the question, answers, and it is carried out", async () => {
-    const limit = (machines: string[] | null, reason: string): Call => ["set_job_machines", { jobId: 1, machines, reason }];
+    const on = (machine: string, reason: string): Call => ["enqueue", { entries: [{ machine, jobId: 1, count: 2 }], reason }];
     const c = testCluster({
       model: scripted(
-        call(limit(["m2"], "intent of job 1"), question(1, "Which is the slow machine? Until you reply I use only m2.")),
-        release(1), say("Asked which machine is meant."),
-        call(limit(["m1"], "message 3")), call(tell(1, "It now runs on m1 only.")), say("Moved to m1."),
+        call(on("m2", "intent of job 1"), question(1, "Which is the slow machine? Until you reply I use only m2.")),
+        say("Asked which machine is meant."),
+        call(["dequeue", { machine: "m2", reason: "message 3" }], on("m1", "message 3")), call(tell(1, "It now runs on m1 only.")), say("Moved to m1."),
       ),
     });
-    await c.addMachine("m1", { cores: 1 }, { preference: 5 });
+    await c.addMachine("m1", { cores: 1 });
     await c.addMachine("m2", { cores: 1 });
+    c.slaim.store.setParams({ slowStartTasks: 10 });
     const agent = await withToken(c);
     const submitted = (await agent("POST", "/api/jobs", job(2, { intent: "not on the slow machine" }))).body; // its intent is message 1
     const asked = (await agent("GET", `/api/messages?session=${submitted.sessionId}&after=1&wait=60`)).body;
     expect(asked).toMatchObject([{ id: 2, author: null, question: true, text: expect.stringContaining("Which is the slow machine?") }]);
     await settle(c);
-    expect(await get(c, "/api/jobs/1")).toMatchObject({ awaitingReply: true, agentHold: null, machines: ["m2"] });
-    expect(places(c)).toEqual(["m2", "pending"]);
+    expect(await get(c, "/api/jobs/1")).toMatchObject({ awaitingReply: true, pendingOn: [{ machine: "m2", tasks: 1 }] });
+    expect(places(c)).toEqual(["m2", "pending on m2"]);
 
     const reply = (await agent("POST", `/api/sessions/${submitted.sessionId}/messages`, { text: "m2 is the slow one" })).body;
     expect(reply).toMatchObject({ id: 3, token: "my agent" });
     expect((await agent("GET", "/api/messages?user=alice&after=3&wait=60")).body).toMatchObject([{ id: 4, author: null, question: false, text: "It now runs on m1 only." }]);
     await settle(c);
     expect(state(c, 2).activeJobs[0].conversation.map((m: any) => [m.from, m.question ?? false])).toEqual([["alice", false], ["you", true], ["alice", false]]);
-    expect(await get(c, "/api/jobs/1")).toMatchObject({ awaitingReply: false, machines: ["m1"], messages: 4 });
+    expect(await get(c, "/api/jobs/1")).toMatchObject({ awaitingReply: false, pendingOn: [], messages: 4 });
     expect(places(c)).toEqual(["m2", "m1"]);
   });
 });

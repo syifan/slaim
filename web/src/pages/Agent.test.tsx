@@ -14,7 +14,7 @@ const run = (id: number, change: Partial<AgentRun> = {}): AgentRun => ({
   summary: `Summary of ${id}`, error: null, inputTokens: 41_200, outputTokens: 310, changes: [], ...change,
 });
 const detail = (change: Partial<AgentRunDetail> = {}): AgentRunDetail => ({ ...run(3), instructions: "You are the policy agent", prompt: `## Events ${"x".repeat(5000)}`, steps: [], ...change });
-const alice = { login: "alice", isAdmin: false, quotaCores: null, createdAt: 0 };
+const alice = { login: "alice", isAdmin: false, createdAt: 0 };
 const well: AgentStatus = { enabled: true, failing: null };
 const noQuestions = { "GET /api/sessions?user=alice&awaitingReply=true&limit=1000": { body: [] as Session[] }, "GET /api/note": { body: { note: "" } } };
 
@@ -72,13 +72,13 @@ test("a run's page has everything: what it was given, its steps and changes; lon
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/runs/3": {
       body: detail({
-        changes: [{ id: 1, runId: 3, at: 1, action: "set_job_priority", detail: { jobId: 7, priority: 5 }, reason: "a deadline" }],
+        changes: [{ id: 1, runId: 3, at: 1, action: "reorder", detail: { machine: "m1", jobId: 7, tasks: 5, to: "front" }, reason: "a deadline" }],
         steps: [
           { step: 1, at: 1_800_000_001_000, reasoning: "The deadline is near.", text: "", inputTokens: 100, outputTokens: 10, toolCalls: [
             { tool: "query_state", input: {}, output: { machines: "m".repeat(900) } },
-            { tool: "set_job_priority", input: { jobId: 999 }, error: "invalid input" },
+            { tool: "reorder", input: { jobId: 999 }, error: "invalid input" },
           ] },
-          { step: 2, at: 1_800_000_002_000, reasoning: null, text: "Raised it.", inputTokens: null, outputTokens: null, toolCalls: [] },
+          { step: 2, at: 1_800_000_002_000, reasoning: null, text: "Put it first.", inputTokens: null, outputTokens: null, toolCalls: [] },
         ],
       }),
     },
@@ -91,7 +91,7 @@ test("a run's page has everything: what it was given, its steps and changes; lon
   expect(screen.getByText("some-model (openai)")).toBeTruthy();
   expect(screen.getByText("paper deadline")).toBeTruthy();
   expect(screen.getByText("a deadline")).toBeTruthy();
-  expect(screen.getByText("Raised it.")).toBeTruthy();
+  expect(screen.getByText("Put it first.")).toBeTruthy();
   expect(screen.getByText("invalid input")).toBeTruthy();
 
   expect(screen.queryByText(/## Events/)).toBeNull();
@@ -144,15 +144,17 @@ test("the agent's own status decides whether it is on; what the rest of the site
   });
   renderApp(<Agent me={alice} agentEnabled={false} />, "/agent");
   expect(await screen.findByText("The policy agent is off")).toBeTruthy();
+  expect(screen.getByText(/new tasks stay in the global queue, tasks already in machines' queues still start, and sessions wait for an answer/)).toBeTruthy();
   answer();
   expect(await screen.findByText(/latest with: provider down/)).toBeTruthy();
   expect(screen.getByText("enabled")).toBeTruthy();
   expect(screen.queryByText("The policy agent is off")).toBeNull();
+  expect(screen.getByText(/puts tasks from the global queue in machines' queues.*the dispatcher then starts the tasks of its queue as they fit/)).toBeTruthy();
 });
 
 const one = { cores: 1, memoryMb: 512, gpus: 0, diskMb: 0 };
-const jobRoute = { body: { id: 7, user: "me", name: "sweep", sessionId: 70, state: "pending", intent: "", priority: 0, taskResources: { min: one, max: one }, coresInUse: 0, os: null, arch: null, labels: [], held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, createdAt: 1, taskCounts: { pending: 1 } } };
-const openJob = () => renderApp(<JobDetail id="7" me={{ login: "me", isAdmin: false, quotaCores: null, createdAt: 0 }} />, "/jobs/7");
+const jobRoute = { body: { id: 7, user: "me", name: "sweep", sessionId: 70, state: "queued", intent: "", taskResources: { min: one, max: one }, coresInUse: 0, os: null, arch: null, labels: [], held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, pendingOn: [], createdAt: 1, taskCounts: { queued: 1 } } };
+const openJob = () => renderApp(<JobDetail id="7" me={{ login: "me", isAdmin: false, createdAt: 0 }} />, "/jobs/7");
 const agentSection = async () => within((await screen.findByRole("heading", { name: "Policy agent" })).closest("section") as HTMLElement);
 
 test("a job's page links to the runs about it", async () => {
@@ -181,26 +183,30 @@ test("a job's page says when its runs cannot be read, and leaves the section out
   await waitFor(() => expect(screen.queryByRole("heading", { name: "Policy agent" })).toBeNull());
 });
 
-test("a job that waits for the agent says so, since when, and that the agent is failing", async () => {
-  const waiting = { body: { ...jobRoute.body, agentHold: { state: "waiting", since: 1_800_000_000_000, reason: null }, machines: ["m2", "m3"], machinesReason: "policy 1" } };
-  vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs/7": waiting, "GET /api/agent/runs?job=7&limit=5": { body: [] }, "GET /api/agent/status": failing }));
+test("a job with queued tasks says that they wait for the agent, and that it is failing", async () => {
+  vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs/7": jobRoute, "GET /api/agent/runs?job=7&limit=5": { body: [] }, "GET /api/agent/status": failing }));
   openJob();
-  expect(await screen.findByText(/^Waits for the policy agent since/)).toBeTruthy();
+  expect(await screen.findByText(/1 task in the global queue, until the policy agent puts them in a machine's queue/)).toBeTruthy();
   expect(await screen.findByText(/latest with: provider down/)).toBeTruthy();
-  expect(screen.getByText("May start only on m2, m3")).toBeTruthy();
-  expect(screen.getByText("policy 1")).toBeTruthy();
 });
 
-test("a job the agent holds shows the reason, and the decisions behind it", async () => {
-  const held = { body: { ...jobRoute.body, agentHold: { state: "held", since: 1_800_000_000_000, reason: "session 3 of alice" } } };
-  const change = { id: 1, runId: 3, at: 1, action: "hold_job", detail: { jobId: 7 }, reason: "because of session 3" };
-  const other = { ...change, id: 2, detail: { jobId: 8 }, reason: "another job" };
-  vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs/7": held, "GET /api/agent/runs?job=7&limit=5": { body: [run(3, { changes: [change, other] })] }, "GET /api/agent/status": { body: well } }));
+test("a job with queued tasks says that nothing starts them while no policy agent is set up", async () => {
+  vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs/7": jobRoute, "GET /api/agent/runs?job=7&limit=5": { body: [] }, "GET /api/agent/status": { body: { enabled: false, failing: null } } }));
   openJob();
-  expect(await screen.findByText(/^Held by the policy agent since/)).toBeTruthy();
-  expect(screen.getByText("session 3 of alice")).toBeTruthy();
-  expect(screen.getByText("Tasks that run already go on.")).toBeTruthy();
-  expect(await screen.findByText("hold job: because of session 3")).toBeTruthy();
+  expect(await screen.findByText("No policy agent is set up")).toBeTruthy();
+});
+
+test("a job shows in which machines' queues its tasks are, and the agent's changes about it", async () => {
+  const pending = { body: { ...jobRoute.body, state: "pending", taskCounts: { pending: 5, queued: 2 }, pendingOn: [{ machine: "m2", tasks: 3 }, { machine: "m3", tasks: 2 }] } };
+  const change = { id: 1, runId: 3, at: 1, action: "enqueue", detail: { machine: "m2", jobId: 7, tasks: 3 }, reason: "because of session 3" };
+  const other = { ...change, id: 2, detail: { machine: "m2", jobId: 8, tasks: 1 }, reason: "another job" };
+  vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs/7": pending, "GET /api/agent/runs?job=7&limit=5": { body: [run(3, { changes: [change, other] })] }, "GET /api/agent/status": { body: well } }));
+  openJob();
+  expect(await screen.findByRole("button", { name: "m2" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "m3" })).toBeTruthy();
+  expect(screen.getByText(/started there as they fit/)).toBeTruthy();
+  expect(screen.getByText(/2 tasks in the global queue/)).toBeTruthy();
+  expect(await screen.findByText("enqueue: because of session 3")).toBeTruthy();
   expect(screen.queryByText(/another job/)).toBeNull();
 });
 

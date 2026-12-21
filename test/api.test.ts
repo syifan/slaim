@@ -9,17 +9,16 @@ describe("job submission", () => {
     const res = await c.api("alice", "POST", "/api/jobs", {
       name: "sweep",
       intent: "urgent",
-      priority: 5,
       resources: { cores: 2, memoryMb: 4000, gpus: 1, diskMb: 100 },
       constraints: { os: "linux", arch: "arm64", labels: ["gpu"] },
       tasks: [{ command: "./a --x 1", env: { K: "v" } }, { command: "./a --x 2" }],
     });
     expect(res.status).toBe(201);
     expect(res.body).toMatchObject({
-      id: 1, user: "alice", name: "sweep", intent: "urgent", priority: 5,
+      id: 1, user: "alice", name: "sweep", intent: "urgent",
       taskResources: { min: { cores: 2, memoryMb: 4000, gpus: 1, diskMb: 100 }, max: { cores: 2, memoryMb: 4000, gpus: 1, diskMb: 100 } },
       os: "linux", arch: "arm64", labels: ["gpu"],
-      state: "pending", taskCounts: { pending: 2 },
+      state: "queued", taskCounts: { queued: 2 }, pendingOn: [],
     });
     const tasks = (await c.api("alice", "GET", "/api/jobs/1/tasks")).body;
     expect(tasks.map((t: any) => [t.idx, t.command, t.env, t.fingerprint])).toEqual([
@@ -38,7 +37,7 @@ describe("job submission", () => {
     ].join("\n");
     const res = await c.api("alice", "POST", "/api/jobs", lines, { "content-type": "application/x-ndjson" });
     expect(res.status).toBe(201);
-    expect(res.body).toMatchObject({ name: "jsonl", taskCounts: { pending: 2 } });
+    expect(res.body).toMatchObject({ name: "jsonl", taskCounts: { queued: 2 } });
   });
 
   it("takes resources from the task, and what it leaves out from the job", async () => {
@@ -82,6 +81,9 @@ describe("job submission", () => {
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/jobs", job(1));
     await c.api("bob", "POST", "/api/jobs", job(3));
+    c.slaim.store.setParams({ slowStartTasks: 10 });
+    c.enqueue(1, "m1");
+    c.enqueue(2, "m1", 2);
     await c.slaim.dispatcher.settled();
     c.executor.finish(dir("1-0"), 0);
     await c.tick();
@@ -89,9 +91,13 @@ describe("job submission", () => {
     expect(await ids("")).toEqual([2, 1]);
     expect(await ids("?user=alice")).toEqual([1]);
     expect(await ids("?active=true")).toEqual([2]);
-    expect((await c.api("alice", "GET", "/api/jobs/2/tasks?state=running")).body).toHaveLength(3);
+    expect((await c.api("alice", "GET", "/api/jobs/2/tasks?state=running")).body).toHaveLength(2);
+    expect((await c.api("alice", "GET", "/api/jobs/2/tasks?state=queued")).body.map((t: any) => t.idx)).toEqual([2]);
+    expect((await c.api("alice", "GET", "/api/jobs/2/tasks?state=waiting")).body.map((t: any) => t.idx)).toEqual([2]);
     expect((await c.api("alice", "GET", "/api/jobs/2/tasks?limit=1&offset=2")).body.map((t: any) => t.idx)).toEqual([2]);
-    expect((await c.api("alice", "GET", "/api/tasks?state=running")).body).toHaveLength(3);
+    expect((await c.api("alice", "GET", "/api/tasks?state=running")).body).toHaveLength(2);
+    expect((await c.api("alice", "GET", "/api/tasks?state=lost")).status).toBe(400);
+    expect((await c.api("alice", "GET", "/api/jobs/2")).body).toMatchObject({ state: "running", taskCounts: { running: 2, queued: 1 }, pendingOn: [] });
     // Logins are case-insensitive in filters too.
     expect(await ids("?user=ALICE")).toEqual([1]);
     await c.api("bob", "POST", "/api/sessions", { text: "anything" });
@@ -126,6 +132,7 @@ describe("files", () => {
 
     // A task pulls with the job token from its environment.
     await c.api("alice", "POST", `/api/jobs/${j.id}/start`);
+    c.enqueue(j.id, "m1");
     await c.slaim.dispatcher.settled();
     const jobToken = c.executor.task(dir("1-0"))!.spec.env.SLAIM_JOB_TOKEN!;
     const pull = (path: string, token: string | null, jobId = j.id) =>
@@ -176,6 +183,7 @@ describe("files", () => {
     const c = testCluster();
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/jobs", job(1));
+    c.enqueue(1, "m1");
     await c.slaim.dispatcher.settled();
     c.executor.finish(dir("1-0"), 0, 10, { stdout: "hello\n", "out/result.csv": "a,b\n1,2\n" });
     await c.tick();

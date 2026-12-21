@@ -7,14 +7,14 @@ import { renderApp } from "../test/render.tsx";
 import { useSearch } from "wouter";
 import { JobDetail } from "./JobDetail.tsx";
 
-const me: User = { login: "me", isAdmin: false, quotaCores: null, createdAt: 0 };
+const me: User = { login: "me", isAdmin: false, createdAt: 0 };
 const one = { cores: 1, memoryMb: 512, gpus: 0, diskMb: 0 };
 const job = (counts: Job["taskCounts"], name = "sweep"): Job => ({
-  id: 1, user: "me", name, sessionId: 10, state: "running", intent: "", priority: 0, taskResources: { min: one, max: one }, coresInUse: counts.running ?? 0, os: null, arch: null, labels: [],
-  held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, agentHold: null, machines: null, machinesReason: null, messages: 0, awaitingReply: false, createdAt: 1, taskCounts: counts,
+  id: 1, user: "me", name, sessionId: 10, state: "running", intent: "", taskResources: { min: one, max: one }, coresInUse: counts.running ?? 0, os: null, arch: null, labels: [],
+  held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, pendingOn: [], messages: 0, awaitingReply: false, createdAt: 1, taskCounts: counts,
 });
 const task = (id: number, change: Partial<Task>): Task => ({
-  id, jobId: 1, idx: id, command: `./sim ${id}`, env: {}, fingerprint: "./sim", commandKey: `key${id}`, ...one, state: "pending", machine: null, attempt: 0,
+  id, jobId: 1, idx: id, command: `./sim ${id}`, env: {}, fingerprint: "./sim", commandKey: `key${id}`, ...one, state: "queued", machine: null, queuePos: null, enqueuedAt: null, attempt: 0,
   exitCode: null, peakMemoryMb: null, placedAt: null, startedAt: null, finishedAt: null, stderrTail: null, errorLine: null, failureKey: null, ...change,
 });
 const progress = (change: Partial<JobProgress> = {}): JobProgress => ({
@@ -67,12 +67,13 @@ test("with failures, the task list shows the failed ones first; a failure group 
 });
 
 test("without failures, all tasks show in order; the counts and the time left come from the job and its summary", async () => {
-  const { asked } = serve(() => job({ succeeded: 4, running: 2, pending: 5, lost: 1 }), () => ({ body: [task(1, { state: "running", machine: "m1", startedAt: 1 })] }), progress({ etaMs: 2 * 3_600_000 }));
+  const { asked } = serve(() => job({ succeeded: 4, running: 2, pending: 5, queued: 1 }), () => ({ body: [task(1, { state: "running", machine: "m1", startedAt: 1 })] }), progress({ etaMs: 2 * 3_600_000 }));
   renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
   expect(await screen.findByText("./sim 1")).toBeTruthy();
   expect(asked()[0]).toBe("/api/jobs/1/tasks?limit=25");
   expect(screen.getByRole("button", { name: "All 12" }).getAttribute("aria-pressed")).toBe("true");
-  expect(screen.getByRole("button", { name: "Waiting 6" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Pending 5" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Queued 1" })).toBeTruthy();
   expect(await screen.findByText("≈ 2 h")).toBeTruthy();
   expect(screen.getByText("left at the current rate")).toBeTruthy();
 });
@@ -111,9 +112,9 @@ const groups = progress({
   failureGroups: [{ key: "k139", exitCode: 139, errorLine: "Segmentation fault", tasks: 1, lastAt: 5 }],
   machines: [{ machine: "epyc-7", running: 2, failed: 1 }],
 });
-const failing = () => job({ succeeded: 1, failed: 1, running: 2, lost: 1 });
+const failing = () => job({ succeeded: 1, failed: 1, running: 2 });
 
-test("a machine's link drops the failure group, and a failure group's or the lost tasks' link drops the search", async () => {
+test("a machine's link drops the failure group, and a failure group's link drops the search", async () => {
   const { asked } = serve(failing, () => ({ body: [] }), groups);
   const { queryClient } = renderApp(<JobDetail id="1" me={me} />, "/jobs/1?tasks=failed&failure=k139");
   // Each list asked again, so that the last request is the one shown.
@@ -137,11 +138,15 @@ test("a machine's link drops the failure group, and a failure group's or the los
   await userEvent.click(within(list).getAllByRole("button", { name: "Show" })[0]!);
   await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=failed&failure=k139&sort=recent&limit=25"));
   expect(box.value).toBe("");
+});
 
-  await userEvent.type(box, "fft");
-  await waitFor(() => expect(asked().at(-1)).toContain("q=fft"));
-  await userEvent.click(within(list).getAllByRole("button", { name: "Show" })[1]!);
-  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=lost&limit=25"));
+test("the link to a machine whose queue holds tasks of the job drops the search, as other drill-downs do", async () => {
+  const { asked } = serve(() => ({ ...job({ pending: 2, queued: 1 }), pendingOn: [{ machine: "epyc-3", tasks: 2 }] }), () => ({ body: [] }));
+  renderApp(<JobDetail id="1" me={me} />, "/jobs/1?q=fft");
+  const box = (await screen.findByRole("textbox", { name: "Filter tasks" })) as HTMLInputElement;
+  await waitFor(() => expect(asked()).toContain("/api/jobs/1/tasks?q=fft&limit=25"));
+  await userEvent.click(await screen.findByRole("button", { name: "epyc-3" }));
+  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=pending&machine=epyc-3&limit=25"));
   expect(box.value).toBe("");
 });
 
@@ -261,7 +266,7 @@ test("an idle open job can be closed or cancelled by its owner; closing asks fir
 
 /** Serves the job's page with these tasks, each task's own page, and cancelling them, which leaves a task in the state `answer()`. */
 function serveCancel(tasks: Task[], answer: () => Task["state"] = () => "cancelled") {
-  const { fetch } = serve(() => job({ running: 1, pending: 1, lost: 1, succeeded: 1, cancelled: 1 }), () => ({ body: tasks.filter((t) => t.jobId === 1) }));
+  const { fetch } = serve(() => job({ running: 1, pending: 1, queued: 1, succeeded: 1, cancelled: 1 }), () => ({ body: tasks.filter((t) => t.jobId === 1) }));
   const listed = fetch.getMockImplementation()!;
   const posts: string[] = [];
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -277,7 +282,7 @@ function serveCancel(tasks: Task[], answer: () => Task["state"] = () => "cancell
 }
 
 test("a task that is not finished can be cancelled from the list and from its page, after asking", async () => {
-  const tasks = [task(1, { state: "running", machine: "m1" }), task(2, {}), task(3, { state: "lost" }), task(4, { state: "succeeded", machine: "m1" }), task(5, { state: "cancelled" })];
+  const tasks = [task(1, { state: "running", machine: "m1" }), task(2, {}), task(3, { state: "pending", machine: "m1" }), task(4, { state: "succeeded", machine: "m1" }), task(5, { state: "cancelled" })];
   let answer: Task["state"] = "cancelled";
   const posts = serveCancel(tasks, () => answer);
   const { unmount } = renderApp(<JobDetail id="1" me={me} />, "/jobs/1");

@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import type { PolicyEvent } from "./policy/events.ts";
+import { addCounts, COUNT_EVENTS, isCount, type PolicyEvent } from "./policy/events.ts";
+import { nextDue, type Repeat } from "./recurrence.ts";
 import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, type Resources, type SchedulerParams } from "./scheduler.ts";
 
 /**
@@ -9,7 +10,7 @@ import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, ty
  * database of another version is refused. It is kept in the file as SQLite's
  * `user_version`, which is 0 in those from before versions were counted.
  */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 /**
  * SQLite schema and data access. Column names are camelCase so rows map
@@ -19,7 +20,6 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
   login TEXT PRIMARY KEY COLLATE NOCASE,   -- GitHub logins are case-insensitive
   isAdmin INTEGER NOT NULL DEFAULT 0,
-  quotaCores REAL,
   createdAt INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tokens (
@@ -40,11 +40,10 @@ CREATE TABLE IF NOT EXISTS machines (
   workDir TEXT NOT NULL,                    -- relative to the SSH user's home
   labels TEXT NOT NULL DEFAULT '[]',
   capCores REAL, capMemoryMb REAL, capGpus INTEGER,
-  preference INTEGER NOT NULL DEFAULT 0,    -- higher is used first
   status TEXT NOT NULL DEFAULT 'unprobed',  -- 'unprobed' | 'ready' | 'unreachable' | 'error'
   draining INTEGER NOT NULL DEFAULT 0,
+  reportedStatus TEXT,                      -- as the policy agent was last told of it (Store.machineChanges)
   note TEXT NOT NULL DEFAULT '',            -- what the admins say about it, in their words
-  pausedAt INTEGER, pauseReason TEXT,       -- the policy agent lets no task start there; without effect while it is off
   error TEXT,
   os TEXT, arch TEXT, cores INTEGER, memoryMb REAL, gpus INTEGER,
   load1 REAL, freeMemoryMb REAL, freeDiskMb REAL, measuredAt INTEGER,
@@ -55,22 +54,14 @@ CREATE TABLE IF NOT EXISTS jobs (
   user TEXT NOT NULL,
   name TEXT NOT NULL DEFAULT '',
   sessionId INTEGER NOT NULL UNIQUE REFERENCES sessions(id), -- its conversation, which its intent opens
-  priority INTEGER NOT NULL DEFAULT 0,
   os TEXT, arch TEXT, labels TEXT NOT NULL DEFAULT '[]',
   token TEXT NOT NULL,             -- handed to the job's tasks; grants read access to its inputs only
-  held INTEGER NOT NULL DEFAULT 0,
+  held INTEGER NOT NULL DEFAULT 0, -- by its owner, until they start it
   cancelled INTEGER NOT NULL DEFAULT 0,
   acceptsTasks INTEGER NOT NULL DEFAULT 0, -- submitted as open, and neither closed nor cancelled since
   defaultResources TEXT NOT NULL,  -- JSON; what its tasks declare unless they say otherwise
-  waitingSince INTEGER NOT NULL,   -- when it last began to have waiting tasks, or last had one placed if that is later
+  waitingSince INTEGER NOT NULL,   -- when it last began to have pending tasks, or last had one started if that is later
   longWaitNotifiedAt INTEGER,
-  -- What the policy agent decided; without effect while it is off.
-  agentState TEXT NOT NULL,        -- 'waiting' (for its first decision) | 'held' | 'released'
-  agentStateAt INTEGER NOT NULL,   -- since when
-  agentStateReason TEXT,
-  agentRunId INTEGER,              -- the run that made the first decision
-  machines TEXT,                   -- JSON: names of those it may use; null for any
-  machinesReason TEXT,
   createdAt INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_user ON jobs(user COLLATE NOCASE);
@@ -92,12 +83,14 @@ CREATE TABLE IF NOT EXISTS tasks (
   cores REAL NOT NULL, memoryMb REAL NOT NULL, gpus INTEGER NOT NULL, diskMb REAL NOT NULL,
   fingerprint TEXT NOT NULL,       -- names the program, whatever its argument values
   commandKey TEXT NOT NULL,        -- names the exact command and environment
-  state TEXT NOT NULL DEFAULT 'pending',
-  machine TEXT,
+  state TEXT NOT NULL DEFAULT 'queued', -- see TaskState
+  machine TEXT,                    -- pending: in whose queue; running and finished: where it ran last
+  queuePos INTEGER,                -- pending: its place in the machine's queue, the lowest first, its own (queue_ends); running: the place it had, until the start is sent
+  enqueuedAt INTEGER,              -- pending: since when
   attempt INTEGER NOT NULL DEFAULT 0,
   exitCode INTEGER,
   peakMemoryMb REAL,
-  placedAt INTEGER,                -- the scheduler chose a machine
+  placedAt INTEGER,                -- the dispatcher began to start it
   startedAt INTEGER,               -- the worker confirmed the start
   finishedAt INTEGER,
   stderrTail TEXT,                 -- text decoded from the end of stderr, read when the task exited
@@ -110,10 +103,18 @@ CREATE INDEX IF NOT EXISTS tasks_job_state ON tasks(jobId, state, fingerprint, m
 CREATE INDEX IF NOT EXISTS tasks_job_finished ON tasks(jobId, finishedAt);
 CREATE INDEX IF NOT EXISTS tasks_state_finished ON tasks(state, finishedAt);
 CREATE INDEX IF NOT EXISTS tasks_machine_state ON tasks(machine, state);
+-- The global queue of each job, in submission order (Store.enqueue), and each machine's queue in its order.
+CREATE INDEX IF NOT EXISTS tasks_queued ON tasks(jobId, idx) WHERE state = 'queued';
+CREATE INDEX IF NOT EXISTS tasks_pending ON tasks(machine, queuePos, jobId, cores, enqueuedAt) WHERE state = 'pending';
 CREATE INDEX IF NOT EXISTS tasks_fingerprint ON tasks(fingerprint, finishedAt);
 -- The peaks of exact commands that ran to the end (Store.commandPeaks).
 CREATE INDEX IF NOT EXISTS tasks_completed_command ON tasks(commandKey, finishedAt, jobId, state, peakMemoryMb)
   WHERE state = 'succeeded' AND peakMemoryMb > 0;
+CREATE TABLE IF NOT EXISTS queue_ends (  -- the lowest and highest positions handed out so far in each machine's queue: new ones go beyond, so none is handed out twice
+  machine TEXT PRIMARY KEY,
+  first INTEGER NOT NULL DEFAULT 1,
+  last INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS pending_kills (
   machine TEXT NOT NULL,
   runDir TEXT NOT NULL,
@@ -147,21 +148,12 @@ CREATE TABLE IF NOT EXISTS messages (    -- all that is said in a session, from 
 CREATE INDEX IF NOT EXISTS messages_session ON messages(sessionId, id);
 CREATE TABLE IF NOT EXISTS wakeups (     -- what the policy agent wants to be woken for
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  at INTEGER NOT NULL,
+  at INTEGER NOT NULL,                   -- of a repeating one, the next time it is due
+  repeat TEXT,                           -- JSON (recurrence.ts Repeat); null: once
   note TEXT NOT NULL,                    -- to itself
   reason TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending', -- 'pending' | 'fired' | 'cancelled'
+  status TEXT NOT NULL DEFAULT 'pending', -- 'pending' | 'fired' (once) | 'cancelled'
   runId INTEGER NOT NULL REFERENCES agent_runs(id),
-  createdAt INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS reservations (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  machine TEXT NOT NULL,
-  user TEXT NOT NULL,
-  startsAt INTEGER NOT NULL,
-  endsAt INTEGER NOT NULL,
-  reason TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'active', -- 'active' | 'cancelled' | 'expired'
   createdAt INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS params (
@@ -240,13 +232,20 @@ CREATE TABLE IF NOT EXISTS usage_by_user (
 );
 `;
 
-export type TaskState = "pending" | "running" | "succeeded" | "failed" | "lost" | "cancelled";
-export type JobState = "idle" | "held" | "pending" | "running" | "succeeded" | "failed" | "cancelled";
+/**
+ * `queued`: in the global queue, on no machine: it waits for the policy agent
+ * to put it in a machine's queue. `pending`: in a machine's queue, until the
+ * dispatcher starts it there. A task that was lost with its machine is queued
+ * again, for a new attempt.
+ */
+export const TASK_STATES = ["queued", "pending", "running", "succeeded", "failed", "cancelled"] as const;
+export type TaskState = (typeof TASK_STATES)[number];
+/** `held`: by its owner, until they start it. `queued` and `pending`: its first live tasks are, none running. */
+export type JobState = "idle" | "held" | "queued" | "pending" | "running" | "succeeded" | "failed" | "cancelled";
 
 export interface User {
   login: string;
   isAdmin: boolean;
-  quotaCores: number | null;
   createdAt: number;
 }
 
@@ -272,15 +271,12 @@ export interface Machine {
   capCores: number | null;
   capMemoryMb: number | null;
   capGpus: number | null;
-  /** Higher is used first. */
-  preference: number;
   /** `error`: a task could not be started there; a successful probe makes it ready again. */
   status: "unprobed" | "ready" | "unreachable" | "error";
+  /** By an admin: it starts nothing from its queue. */
   draining: boolean;
   /** What the admins say about it, in their words; may be empty. */
   note: string;
-  /** The policy agent lets no task start there, for anybody. Null if it does, and while the agent is off. */
-  paused: { since: number; reason: string } | null;
   error: string | null;
   os: string | null;
   arch: string | null;
@@ -300,11 +296,11 @@ export interface Job {
   name: string;
   /** Its conversation with the policy agent, which its intent opens. */
   sessionId: number;
-  priority: number;
   os: string | null;
   arch: string | null;
   labels: string[];
   token: string;
+  /** By its owner, until they start it: its tasks are queued, and may not be put in a machine's queue. */
   held: boolean;
   /** The job as a whole was cancelled. Its state is also `cancelled` if each of its tasks was. */
   cancelled: boolean;
@@ -312,14 +308,9 @@ export interface Job {
   acceptsTasks: boolean;
   /** For its tasks that do not say otherwise, also those added later. */
   defaultResources: Partial<Resources>;
-  /** When the job last began to have waiting tasks, or last had one placed if that is later. */
+  /** When the job last began to have pending tasks, or last had one started if that is later. */
   waitingSince: number;
   longWaitNotifiedAt: number | null;
-  /** The policy agent keeps its waiting tasks from starting: until its first decision about the job, or because it decided so. Null if it does not, and while the agent is off. */
-  agentHold: { state: "waiting" | "held"; since: number; reason: string | null } | null;
-  /** The machines its tasks may start on, as the policy agent decided; null for any, and while the agent is off. */
-  machines: string[] | null;
-  machinesReason: string | null;
   createdAt: number;
 }
 
@@ -336,6 +327,8 @@ export interface JobSummary extends Omit<Job, "token"> {
   taskResources: ResourceRange | null;
   /** Held by the job's running tasks. */
   coresInUse: number;
+  /** Where its pending tasks are: how many in each machine's queue, the most first. */
+  pendingOn: { machine: string; tasks: number }[];
   /** What its owner said about it first, usually when submitting it: its session's `text`. */
   intent: string;
   /** In its session, the intent among them. */
@@ -370,7 +363,16 @@ export interface Task extends Resources {
   /** Names the exact command and environment (see `commandKey`). */
   commandKey: string;
   state: TaskState;
+  /** Of a pending task the machine in whose queue it is; of a running or finished one, where it ran last. */
   machine: string | null;
+  /**
+   * Of a pending task: its place in the machine's queue, the lowest first; no
+   * other task is given it. A running task keeps it until its start is sent,
+   * so that a start that is not sent puts it back there.
+   */
+  queuePos: number | null;
+  /** Of a pending task: when it was put in the machine's queue. */
+  enqueuedAt: number | null;
   attempt: number;
   exitCode: number | null;
   peakMemoryMb: number | null;
@@ -386,8 +388,8 @@ export interface Task extends Resources {
 }
 
 const SCHEDULED_COLUMNS = ["id", "jobId", "fingerprint", "commandKey", "cores", "memoryMb", "gpus", "diskMb", "machine", "startedAt", "peakMemoryMb"] as const;
-/** What the scheduler reads of a task, with its job. */
-export type ScheduledTask = Pick<Task, (typeof SCHEDULED_COLUMNS)[number]> & { job: Job };
+/** What the scheduler reads of a task, with its job's owner. */
+export type ScheduledTask = Pick<Task, (typeof SCHEDULED_COLUMNS)[number]> & { user: string };
 
 export const SESSION_STATES = ["open", "done", "declined", "lasting", "ended", "withdrawn"] as const;
 export type SessionStatus = (typeof SESSION_STATES)[number];
@@ -453,24 +455,52 @@ export interface MessageFilter {
 /** A time at which the policy agent wants to be woken. */
 export interface Wakeup {
   id: number;
+  /** Of a repeating one, the next time it is due. */
   at: number;
+  /** Null: once. */
+  repeat: Repeat | null;
   /** What for, in the agent's words to itself. */
   note: string;
   reason: string;
+  /** `fired`: one that is due once, when it was. A repeating one stays pending until it is cancelled. */
   status: "pending" | "fired" | "cancelled";
   runId: number;
   createdAt: number;
 }
 
-export interface ReservationRow {
-  id: number;
+/** How many pending tasks of a job a change of the queues moved in one machine's queue. */
+export interface QueueChange {
   machine: string;
-  user: string;
-  startsAt: number;
-  endsAt: number;
-  reason: string;
-  status: "active" | "cancelled" | "expired";
-  createdAt: number;
+  jobId: number;
+  tasks: number;
+}
+
+/** A job's tasks in a machine's queue. */
+export interface QueuedJob {
+  jobId: number;
+  tasks: number;
+  /** When the first of them that is still there was put there. */
+  since: number;
+}
+
+/** What waits in a machine's queue. */
+export interface MachineQueue {
+  tasks: number;
+  /** That its tasks declare together. */
+  cores: number;
+  /** When the task that has waited longest was put there. */
+  since: number;
+  /** The job first that has waited longest. */
+  jobs: QueuedJob[];
+}
+
+/** Tasks of one job that follow each other in a machine's queue; what they declare is the most of any of them. */
+export interface QueueRun extends QueuedJob {
+  firstIndex: number;
+  lastIndex: number;
+  cores: number;
+  memoryMb: number;
+  gpus: number;
 }
 
 /** One attempt of the policy agent at the events that waited for it, as listed. */
@@ -559,7 +589,6 @@ export interface NewJob {
   intent: string;
   /** Of the API token it was submitted with; null (the default) for the website's. */
   tokenName?: string | null;
-  priority: number;
   os: string | null;
   arch: string | null;
   labels: string[];
@@ -587,13 +616,13 @@ export interface MemoryGroup {
   observedPeakMb: number;
   /** Tasks with a measured peak. */
   tasks: number;
-  /** Tasks of the group that are waiting or running. */
+  /** Tasks of the group that are queued, pending or running. */
   liveTasks: number;
 }
 
 /**
  * What a job list can be narrowed to. `state` is a job's state, or a group of
- * them: `unfinished` (held, pending or running), `finished` (the others) and
+ * them: `unfinished` (idle, held, queued, pending or running), `finished` (the others) and
  * `failures` (any state, with at least one failed task). `days` keeps jobs
  * active within that many days: submitted, or with a task finished, since.
  * `q` is a job id ("#12" or "12"), or text in the name or intent.
@@ -607,28 +636,28 @@ export interface JobFilter {
   awaitingReply?: boolean;
 }
 
-export const JOB_FILTER_STATES = ["idle", "held", "pending", "running", "succeeded", "failed", "cancelled", "unfinished", "finished", "failures"] as const;
+export const JOB_FILTER_STATES = ["idle", "held", "queued", "pending", "running", "succeeded", "failed", "cancelled", "unfinished", "finished", "failures"] as const;
 export type JobFilterState = (typeof JOB_FILTER_STATES)[number];
 
 /** The groups the job list offers as filters, with how many jobs each holds. */
-export type JobCounts = Record<"unfinished" | "running" | "pending" | "idle" | "held" | "failures" | "finished", number>;
+export type JobCounts = Record<"unfinished" | "running" | "pending" | "queued" | "idle" | "held" | "failures" | "finished", number>;
 
 /**
- * What a task list can be narrowed to. `waiting` is pending or lost.
- * `failure` is a failure group's key. `q` is text in the command, or in a
- * machine's name.
+ * What a task list can be narrowed to. `waiting` is queued or pending: not
+ * started yet. `failure` is a failure group's key. `q` is text in the
+ * command, or in a machine's name.
  */
 export interface TaskFilter {
   jobId?: number;
   state?: TaskState | "waiting";
   exitCode?: number;
   failure?: string;
-  /** Tasks placed on this machine, now or last. */
+  /** Tasks in this machine's queue, running there, or that ran there last. */
   machine?: string;
   q?: string;
 }
 
-/** `index`: in submission order; `newest`: most recently submitted first; `recent`: most recently finished, or placed, first. */
+/** `index`: in submission order; `newest`: most recently submitted first; `recent`: most recently finished, or started, or put in a queue, first. */
 export type TaskOrder = "index" | "newest" | "recent";
 
 /** Failed tasks of a job that exited the same way. */
@@ -659,7 +688,7 @@ export interface JobProgress {
   otherMachines: { machines: number; running: number; failed: number };
 }
 
-/** What a user has in the cluster now. Waiting tasks of held jobs are not counted. */
+/** What a user has in the cluster now. `waiting` are queued and pending tasks, not those of held jobs. */
 export interface UserUsage {
   user: string;
   cores: number;
@@ -688,16 +717,16 @@ export interface FailingJob {
   lastAt: number;
 }
 
-/** A job that was reported for waiting long, and still waits with nothing running. */
+/** A job that was reported for waiting long in machines' queues, and still waits there with nothing running. */
 export interface WaitingJob {
   jobId: number;
   user: string;
   name: string;
   intent: string;
-  /** Of its waiting tasks. */
+  /** Of its pending tasks. */
   taskResources: ResourceRange;
   waiting: number;
-  /** When it began to have waiting tasks, or when one was last placed if that is later. */
+  /** When it began to have pending tasks, or when one was last started if that is later. */
   since: number;
 }
 
@@ -745,6 +774,16 @@ export function capacity(m: Machine): { cores: number; memoryMb: number; gpus: n
   };
 }
 
+/** The most a task may declare to run on a machine ever: its capacity, and its free disk. */
+export const limits = (m: Machine): Resources => ({ ...capacity(m), diskMb: m.freeDiskMb ?? 0 });
+
+/**
+ * What a task may declare at most to be put in a machine's queue: the
+ * machine's size, its caps included. Its free disk changes all the time, so
+ * it counts only when the task is about to start (`limits`).
+ */
+export const admits = (m: Machine): Resources => ({ ...capacity(m), diskMb: Number.MAX_SAFE_INTEGER });
+
 /**
  * Where a job's files are, on the head (under the data directory) and on
  * workers (under the work directory): one directory per user, in it one per
@@ -756,8 +795,15 @@ export const jobDir = (job: Pick<Job, "id" | "user">) => `users/${userKey(job.us
 /** Where a task attempt lives on its worker, under the work directory. It also identifies the attempt. */
 export const runDir = (job: Pick<Job, "id" | "user">, t: { id: number; attempt: number }) => `${jobDir(job)}/${t.id}-${t.attempt}`;
 
-const WAITING = "('pending', 'lost')";
-const LIVE = "('pending', 'lost', 'running')";
+/** The events that count tasks, in SQL. */
+const COUNTS = `(${COUNT_EVENTS.map((t) => `'${t}'`).join(", ")})`;
+
+/** Not started yet. */
+const WAITING = "('queued', 'pending')";
+const LIVE_STATES = ["queued", "pending", "running"] as const;
+const LIVE = "('queued', 'pending', 'running')";
+/** A live task's machine once it is cancelled: where it ran, none if it never started. */
+const RAN_ON = "CASE WHEN state = 'running' THEN machine END";
 /** Finished tasks that tell something about their program's memory use. */
 const MEASURED = "state IN ('succeeded', 'failed') AND peakMemoryMb IS NOT NULL";
 /**
@@ -773,13 +819,15 @@ const has = (states: string) => `EXISTS (SELECT 1 FROM tasks WHERE jobId = jobs.
 /** It has tasks to run, or may still get some. */
 const UNFINISHED = `cancelled = 0 AND (acceptsTasks = 1 OR ${has(LIVE)})`;
 
-export const UNFINISHED_STATES: readonly JobState[] = ["idle", "held", "pending", "running"];
+export const UNFINISHED_STATES: readonly JobState[] = ["idle", "held", "queued", "pending", "running"];
 /** Each job state, and group of them, in SQL; the same rules as `Store.summarize`. */
 const JOB_STATE_SQL: Record<JobFilterState, string> = {
-  cancelled: `(cancelled = 1 OR (acceptsTasks = 0 AND ${has("('cancelled')")} AND NOT ${has("('pending', 'lost', 'running', 'succeeded', 'failed')")}))`,
+  cancelled: `(cancelled = 1 OR (acceptsTasks = 0 AND ${has("('cancelled')")} AND NOT ${has("('queued', 'pending', 'running', 'succeeded', 'failed')")}))`,
   running: `cancelled = 0 AND ${has("('running')")}`,
-  held: `cancelled = 0 AND held = 1 AND NOT ${has("('running')")} AND ${has(WAITING)}`,
-  pending: `cancelled = 0 AND held = 0 AND NOT ${has("('running')")} AND ${has(WAITING)}`,
+  pending: `cancelled = 0 AND NOT ${has("('running')")} AND ${has("('pending')")}`,
+  // A held job has no pending tasks: they may only be put in a machine's queue once its owner has started it.
+  held: `cancelled = 0 AND held = 1 AND NOT ${has("('running', 'pending')")} AND ${has("('queued')")}`,
+  queued: `cancelled = 0 AND held = 0 AND NOT ${has("('running', 'pending')")} AND ${has("('queued')")}`,
   idle: `cancelled = 0 AND acceptsTasks = 1 AND NOT ${has(LIVE)}`,
   failed: `cancelled = 0 AND acceptsTasks = 0 AND NOT ${has(LIVE)} AND ${has("('failed')")}`,
   succeeded: `cancelled = 0 AND acceptsTasks = 0 AND NOT ${has(LIVE)} AND NOT ${has("('failed')")} AND (${has("('succeeded')")} OR NOT ${has("('cancelled')")})`,
@@ -817,7 +865,7 @@ export const USAGE_KEEP_MS = 7 * DAY;
 
 /**
  * Logins are case-insensitive, and the spelling stored with a job or a
- * reservation can differ from the user's current one: compare users by this.
+ * session can differ from the user's current one: compare users by this.
  */
 export const userKey = (login: string) => login.toLowerCase();
 
@@ -911,12 +959,6 @@ export class Store {
     return { changes: Number(r.changes), id: Number(r.lastInsertRowid) };
   }
 
-  /** Whether the policy agent is on; kept by the PolicyEngine. Only then do its holds and machine lists apply, and do new jobs wait for it. */
-  agentOn = false;
-
-  /** In SQL, on a job's columns (`of` names the table): the policy agent does not keep it from starting. */
-  private agentAllows = (of: string) => (this.agentOn ? `${of}.agentState = 'released'` : "1");
-
   private inTransaction = false;
 
   /** Runs `fn` atomically. Inside another transaction it simply joins it. */
@@ -963,10 +1005,6 @@ export class Store {
     this.run("DELETE FROM users WHERE login = ?", login);
   }
 
-  setUserQuota(login: string, quotaCores: number | null): void {
-    this.run("UPDATE users SET quotaCores = ? WHERE login = ?", quotaCores, login);
-  }
-
   countAdmins(): number {
     return this.get<{ n: number }>("SELECT count(*) AS n FROM users WHERE isAdmin = 1")!.n;
   }
@@ -999,9 +1037,8 @@ export class Store {
 
   // ---- machines
 
-  private toMachine = ({ pausedAt, pauseReason, ...r }: Row): Machine => ({
+  private toMachine = ({ reportedStatus: _, ...r }: Row): Machine => ({
     ...(r as unknown as Machine),
-    paused: this.agentOn && pausedAt !== null ? { since: pausedAt as number, reason: pauseReason as string } : null,
     labels: JSON.parse(r.labels as string),
     draining: !!r.draining,
   });
@@ -1015,10 +1052,10 @@ export class Store {
     return r && this.toMachine(r);
   }
 
-  addMachine(m: Pick<Machine, "name" | "host" | "port" | "sshUser" | "workDir" | "labels" | "preference" | "capCores" | "capMemoryMb" | "capGpus">): void {
+  addMachine(m: Pick<Machine, "name" | "host" | "port" | "sshUser" | "workDir" | "labels" | "capCores" | "capMemoryMb" | "capGpus">): void {
     this.run(
-      "INSERT INTO machines (name, host, port, sshUser, workDir, labels, preference, capCores, capMemoryMb, capGpus, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      m.name, m.host, m.port, m.sshUser, m.workDir, JSON.stringify(m.labels), m.preference, m.capCores, m.capMemoryMb, m.capGpus, Date.now(),
+      "INSERT INTO machines (name, host, port, sshUser, workDir, labels, capCores, capMemoryMb, capGpus, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      m.name, m.host, m.port, m.sshUser, m.workDir, JSON.stringify(m.labels), m.capCores, m.capMemoryMb, m.capGpus, Date.now(),
     );
   }
 
@@ -1029,45 +1066,62 @@ export class Store {
 
   /**
    * The machine stopped answering: it is unreachable and all tasks running
-   * there are lost, in one step. Safe to repeat.
+   * there are lost, in one step; returns them. Its pending tasks stay in its
+   * queue. Safe to repeat.
    */
-  loseMachine(name: string, error: string): void {
-    this.transaction(() => {
+  loseMachine(name: string, error: string): Task[] {
+    return this.transaction(() => {
       this.updateMachine(name, { status: "unreachable", error });
       // The tasks may still be running there; their attempts are killed when the machine comes back.
-      for (const t of this.runningTasks(name)) this.loseTask(t, { kill: true });
+      return this.runningTasks(name).filter((t) => this.loseTask(t, { kill: true }));
     });
   }
 
   /** Updates the given columns of a machine. */
-  updateMachine(name: string, fields: Partial<Omit<Machine, "id" | "name" | "labels" | "draining" | "paused">> & { draining?: boolean }): void {
+  updateMachine(name: string, fields: Partial<Omit<Machine, "id" | "name" | "labels" | "draining">> & { draining?: boolean }): void {
     const entries = Object.entries(fields).filter(([, v]) => v !== undefined);
     if (entries.length === 0) return;
     const values = entries.map(([, v]) => (typeof v === "boolean" ? Number(v) : v)) as SQLInputValue[];
-    this.run(`UPDATE machines SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE name = ?`, ...values, name);
+    // A machine to be probed again is announced to the agent again once it has a status, also the one it had.
+    const unannounced = fields.status === "unprobed" ? ", reportedStatus = NULL" : "";
+    this.run(`UPDATE machines SET ${entries.map(([k]) => `${k} = ?`).join(", ")}${unannounced} WHERE name = ?`, ...values, name);
   }
 
-  /** The policy agent lets no task start on the machine, or with null lets them start again. Running tasks finish. */
-  pauseMachine(name: string, reason: string | null): void {
-    this.run(
-      "UPDATE machines SET pausedAt = CASE WHEN ?1 IS NULL THEN NULL ELSE coalesce(pausedAt, ?2) END, pauseReason = ?1 WHERE name = ?3",
-      reason, Date.now(), name,
-    );
+  /**
+   * Removes a machine, and with it the kills still pending there. The tasks
+   * in its queue go back to the global queue; returns how many of each job.
+   */
+  deleteMachine(name: string): QueueChange[] {
+    return this.transaction(() => {
+      const back = this.dequeue({ machine: name });
+      this.run("DELETE FROM machines WHERE name = ?", name);
+      this.run("DELETE FROM pending_kills WHERE machine = ?", name);
+      this.run("DELETE FROM queue_ends WHERE machine = ?", name);
+      return back;
+    });
   }
 
-  /** Removes a machine, and with it the kills still pending there. */
-  deleteMachine(name: string): void {
-    this.run("DELETE FROM machines WHERE name = ?", name);
-    this.run("DELETE FROM pending_kills WHERE machine = ?", name);
+  /**
+   * Machines whose status, as the policy agent sees it, has changed since it
+   * was last told: with `draining` in place of the status of a draining one.
+   * Not those that are yet to be probed, for the first time or again after a
+   * change of their SSH settings. Marks them as told.
+   */
+  machineChanges(): { machine: string; status: string }[] {
+    return this.transaction(() => {
+      const changed = this.all<{ machine: string; status: string }>(
+        `SELECT name AS machine, CASE WHEN draining = 1 THEN 'draining' ELSE status END AS status FROM machines
+         WHERE status <> 'unprobed' AND reportedStatus IS NOT (CASE WHEN draining = 1 THEN 'draining' ELSE status END) ORDER BY name`,
+      );
+      for (const c of changed) this.run("UPDATE machines SET reportedStatus = ? WHERE name = ?", c.status, c.machine);
+      return changed;
+    });
   }
 
   // ---- jobs and tasks
 
-  private toJob = ({ agentState, agentStateAt, agentStateReason, agentRunId: _, machines, machinesReason, ...r }: Row): Job => ({
+  private toJob = (r: Row): Job => ({
     ...(r as unknown as Job),
-    agentHold: this.agentOn && agentState !== "released" ? ({ state: agentState, since: agentStateAt, reason: agentStateReason } as Job["agentHold"]) : null,
-    machines: this.agentOn && machines !== null ? JSON.parse(machines as string) : null,
-    machinesReason: this.agentOn ? (machinesReason as string | null) : null,
     labels: JSON.parse(r.labels as string),
     held: !!r.held,
     cancelled: !!r.cancelled,
@@ -1085,11 +1139,10 @@ export class Store {
       const sessionId = this.run("INSERT INTO sessions (user, createdAt) VALUES (?, ?)", j.user, now).id;
       if (j.intent) this.opens(sessionId, { author: j.user, token: j.tokenName ?? null, text: j.intent });
       const jobId = this.run(
-        `INSERT INTO jobs (user, name, sessionId, priority, os, arch, labels, token, held, acceptsTasks, defaultResources, waitingSince, agentState, agentStateAt, createdAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        j.user, j.name, sessionId, j.priority, j.os, j.arch,
-        JSON.stringify(j.labels), j.token, j.held ? 1 : 0, j.acceptsTasks ? 1 : 0, JSON.stringify(j.defaultResources ?? {}), now,
-        this.agentOn ? "waiting" : "released", now, now,
+        `INSERT INTO jobs (user, name, sessionId, os, arch, labels, token, held, acceptsTasks, defaultResources, waitingSince, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        j.user, j.name, sessionId, j.os, j.arch,
+        JSON.stringify(j.labels), j.token, j.held ? 1 : 0, j.acceptsTasks ? 1 : 0, JSON.stringify(j.defaultResources ?? {}), now, now,
       ).id;
       this.insertTasks(jobId, 0, j.tasks);
       return jobId;
@@ -1128,8 +1181,6 @@ export class Store {
       const now = Date.now();
       // Tasks are never removed, so their number is the next index.
       const batch: Batch = { batchId, firstIndex: this.countTasks({ jobId }), count: tasks.length };
-      // Only the first waiting tasks begin a wait: those already waiting have done so for longer.
-      this.run(`UPDATE jobs SET waitingSince = ? WHERE id = ? AND NOT ${has(WAITING)}`, now, jobId);
       this.run(
         "INSERT INTO batches (jobId, batchId, firstIndex, count, contentHash, createdAt) VALUES (?, ?, ?, ?, ?, ?)",
         jobId, batchId, batch.firstIndex, batch.count, hash, now,
@@ -1163,11 +1214,11 @@ export class Store {
   private summarize(job: Job): JobSummary {
     const byState = this.tasksByState(job.id);
     const taskCounts: JobSummary["taskCounts"] = Object.fromEntries(byState.map((r) => [r.state, r.n]));
-    const waiting = (taskCounts.pending ?? 0) + (taskCounts.lost ?? 0);
     let state: JobState;
     if (job.cancelled) state = "cancelled";
     else if (taskCounts.running) state = "running";
-    else if (waiting) state = job.held ? "held" : "pending";
+    else if (taskCounts.pending) state = "pending";
+    else if (taskCounts.queued) state = job.held ? "held" : "queued";
     else if (job.acceptsTasks) state = "idle";
     else if (taskCounts.failed) state = "failed";
     // Every task was cancelled on its own. Without any task, the job succeeded.
@@ -1175,14 +1226,19 @@ export class Store {
     const { token: _token, ...rest } = job;
     const coresInUse = byState.find((r) => r.state === "running")?.cores ?? 0;
     const unfinished = UNFINISHED_STATES.includes(state);
-    if (!unfinished) rest.agentHold = null; // nothing is left to hold
+    const pendingOn = taskCounts.pending
+      ? this.all<{ machine: string; tasks: number }>(
+          "SELECT machine, count(*) AS tasks FROM tasks WHERE jobId = ? AND state = 'pending' GROUP BY machine ORDER BY tasks DESC, machine",
+          job.id,
+        )
+      : [];
     // `question` is that of the row with the highest id.
     const { messages, question, intent } = this.get<{ messages: number; question: number | null; intent: string }>(
       `SELECT count(*) AS messages, max(id), question, (SELECT ${JOB_INTENT} FROM jobs WHERE id = ?1) AS intent FROM messages WHERE sessionId = ?2`,
       job.id, job.sessionId,
     )!;
     const awaitingReply = unfinished && question === 1;
-    return { ...rest, intent, state, taskCounts, taskResources: resourceRange(byState), coresInUse, messages, awaitingReply };
+    return { ...rest, intent, state, taskCounts, taskResources: resourceRange(byState), coresInUse, pendingOn, messages, awaitingReply };
   }
 
   getJobSummary(id: number): JobSummary | undefined {
@@ -1249,6 +1305,7 @@ export class Store {
       unfinished: count("unfinished"),
       running: count("running"),
       pending: count("pending"),
+      queued: count("queued"),
       idle: count("idle"),
       held: count("held"),
       failures: count("failures", days),
@@ -1256,72 +1313,61 @@ export class Store {
     };
   }
 
-  setJobPriority(id: number, priority: number): boolean {
-    return this.run("UPDATE jobs SET priority = ? WHERE id = ?", priority, id).changes > 0;
+  /** Unfinished jobs that no run of the policy agent has been told about, oldest first: submitted while it was off. */
+  unannouncedJobs(): Job[] {
+    return this.all<Row>(
+      `SELECT * FROM jobs WHERE ${UNFINISHED} AND NOT EXISTS (SELECT 1 FROM agent_events
+         WHERE json_extract(event, '$.jobId') = jobs.id AND json_extract(event, '$.type') = 'job_submitted' AND runId IS NOT NULL)
+       ORDER BY id`,
+    ).map(this.toJob);
+  }
+
+  /** Its owner starts a job they submitted with `hold`; returns its queued tasks, or null if it was not held. */
+  startJob(id: number): number | null {
+    return this.transaction(() => {
+      if (this.run("UPDATE jobs SET held = 0 WHERE id = ? AND held = 1 AND cancelled = 0", id).changes === 0) return null;
+      return this.countTasks({ jobId: id, state: "queued" });
+    });
   }
 
   /**
-   * The policy agent holds the job or lets it start. Its wait begins anew when
-   * it is let go: the time before says nothing about the cluster. Returns
-   * false, changing nothing, if the job is finished or unknown.
+   * Cancels a job: its queued, pending and running tasks become cancelled,
+   * and each running one gets a pending kill for the monitor to carry out on
+   * its worker. An open job takes no more tasks. Returns how many tasks were
+   * cancelled where: on a machine, or (null) in the global queue.
    */
-  setAgentState(id: number, state: "held" | "released", reason: string, runId: number): boolean {
-    return (
-      this.run(
-        `UPDATE jobs SET agentStateAt = CASE WHEN agentState = ?1 THEN agentStateAt ELSE ?2 END,
-           waitingSince = CASE WHEN ?1 = 'released' AND agentState <> 'released' THEN ?2 ELSE waitingSince END,
-           agentRunId = coalesce(agentRunId, ?4), agentState = ?1, agentStateReason = ?3
-         WHERE id = ?5 AND ${UNFINISHED}`,
-        state, Date.now(), reason, runId, id,
-      ).changes > 0
-    );
-  }
-
-  /** The machines the job's tasks may start on, null for any. Running tasks stay where they are. */
-  setJobMachines(id: number, machines: string[] | null, reason: string): void {
-    this.run("UPDATE jobs SET machines = ?, machinesReason = ? WHERE id = ?", machines && JSON.stringify(machines), machines && reason, id);
-  }
-
-  /** Unfinished jobs that still wait for the agent's first decision, oldest first. */
-  undecidedJobs(): Job[] {
-    return this.all<Row>(`SELECT * FROM jobs WHERE agentState = 'waiting' AND ${UNFINISHED} ORDER BY id`).map(this.toJob);
-  }
-
-  /** Releases a job its owner submitted with `hold`. */
-  releaseJob(id: number): void {
-    this.run("UPDATE jobs SET held = 0 WHERE id = ?", id);
-  }
-
-  /**
-   * Cancels a job: waiting tasks become cancelled; running ones too, and each
-   * gets a pending kill for the monitor to carry out on its worker. An open
-   * job takes no more tasks.
-   */
-  cancelJob(id: number): void {
-    this.transaction(() => {
+  cancelJob(id: number): { machine: string | null; tasks: number }[] {
+    return this.transaction(() => {
       const job = this.getJob(id);
-      if (!job) return;
+      if (!job) return [];
       const now = Date.now();
       this.run("UPDATE jobs SET cancelled = 1, acceptsTasks = 0 WHERE id = ?", id);
       for (const t of this.listTasks({ jobId: id, state: "running", limit: -1 })) this.addKill(t.machine!, runDir(job, t));
-      this.run(
-        `UPDATE tasks SET state = 'cancelled', finishedAt = ? WHERE jobId = ? AND state IN ('pending', 'lost', 'running')`,
-        now, id,
+      const where = `jobId = ? AND state IN ${LIVE}`;
+      const cancelled = this.all<{ machine: string | null; tasks: number }>(
+        `SELECT CASE WHEN state = 'queued' THEN NULL ELSE machine END AS machine, count(*) AS tasks FROM tasks WHERE ${where}
+         GROUP BY 1 ORDER BY 1 NULLS FIRST`,
+        id,
       );
+      // A task cancelled in a machine's queue never ran there.
+      this.run(`UPDATE tasks SET state = 'cancelled', finishedAt = ?, queuePos = NULL, machine = ${RAN_ON} WHERE ${where}`, now, id);
+      return cancelled;
     });
   }
 
   /**
    * Cancels one task, if it is not finished: it will not run, or not again,
    * and a running attempt gets a pending kill. The rest of the job goes on.
-   * Returns false, changing nothing, if the task is finished or unknown.
+   * Returns the task as it was, or undefined, changing nothing, if it is
+   * finished or unknown.
    */
-  cancelTask(id: number): boolean {
+  cancelTask(id: number): Task | undefined {
     return this.transaction(() => {
       const t = this.getTask(id);
-      if (!t) return false;
+      if (!t || !(LIVE_STATES as readonly string[]).includes(t.state)) return undefined;
       if (t.state === "running") this.addKill(t.machine!, runDir(this.getJob(t.jobId)!, t));
-      return this.run(`UPDATE tasks SET state = 'cancelled', finishedAt = ? WHERE id = ? AND state IN ${LIVE}`, Date.now(), id).changes > 0;
+      this.run(`UPDATE tasks SET state = 'cancelled', finishedAt = ?, queuePos = NULL, machine = ${RAN_ON} WHERE id = ?`, Date.now(), id);
+      return t;
     });
   }
 
@@ -1367,7 +1413,7 @@ export class Store {
     const { where, args } = this.taskWhere(filter);
     const order = filter.order ?? (filter.jobId !== undefined ? "index" : "newest");
     // Submission order is the job's, then the task's: across jobs, idx alone repeats.
-    const by = { index: "jobId, idx, id", newest: "id DESC", recent: "coalesce(finishedAt, placedAt) DESC NULLS LAST, id DESC" }[order];
+    const by = { index: "jobId, idx, id", newest: "id DESC", recent: "coalesce(finishedAt, placedAt, enqueuedAt) DESC NULLS LAST, id DESC" }[order];
     return this.all<Row>(
       `SELECT * FROM tasks WHERE ${where} ORDER BY ${by} LIMIT ? OFFSET ?`,
       ...args, filter.limit, filter.offset ?? 0,
@@ -1381,47 +1427,223 @@ export class Store {
 
   /** Running tasks, optionally of one machine, each with its job. */
   runningTasks(machine?: string): (Task & { job: Job })[] {
-    const rows = this.withJobs<Row>("t.*", "t.state = 'running'" + (machine === undefined ? "" : " AND t.machine = ?"), machine);
-    return rows.map((r) => this.toTask(r) as Task & { job: Job });
-  }
-
-  /**
-   * The tasks the scheduler works with: the running ones, or those waiting
-   * for a machine, of jobs that nobody holds and that are not cancelled. Read for
-   * every pass, and there may be 100,000, so only what it needs of each.
-   */
-  tasksToSchedule(state: "running" | "waiting"): ScheduledTask[] {
-    const where = state === "running" ? "t.state = 'running'" : `t.state IN ${WAITING} AND j.held = 0 AND j.cancelled = 0 AND ${this.agentAllows("j")}`;
-    return this.withJobs<ScheduledTask>(SCHEDULED_COLUMNS.map((c) => `t.${c}`).join(", "), where);
-  }
-
-  private withJobs<T extends object>(columns: string, where: string, ...args: (SQLInputValue | undefined)[]): (T & { job: Job })[] {
     const jobs = new Map<number, Job>();
-    return this.all<T & { jobId: number }>(
-      `SELECT ${columns} FROM tasks t JOIN jobs j ON j.id = t.jobId WHERE ${where} ORDER BY t.id`,
-      ...args.filter((a) => a !== undefined),
-    ).map((task) => {
+    return this.all<Row>(
+      `SELECT * FROM tasks WHERE state = 'running'${machine === undefined ? "" : " AND machine = ?"} ORDER BY id`,
+      ...(machine === undefined ? [] : [machine]),
+    ).map((r) => {
+      const task = this.toTask(r);
       if (!jobs.has(task.jobId)) jobs.set(task.jobId, this.getJob(task.jobId)!);
       return Object.assign(task, { job: jobs.get(task.jobId)! });
     });
   }
 
-  /** The scheduler chose `machine` for a waiting task. False if the task is no longer waiting. */
-  placeTask(id: number, machine: string): boolean {
+  /**
+   * What the dispatcher works with: the running tasks, or those in machines'
+   * queues, by machine in queue order. Read for every pass, so only what it
+   * needs of each.
+   */
+  tasksToSchedule(state: "running" | "pending"): ScheduledTask[] {
+    return this.all<ScheduledTask>(
+      `SELECT ${SCHEDULED_COLUMNS.map((c) => `t.${c}`).join(", ")}, j.user FROM tasks t JOIN jobs j ON j.id = t.jobId
+       WHERE t.state = ? ORDER BY ${state === "running" ? "t.id" : "t.machine, t.queuePos"}`,
+      state,
+    );
+  }
+
+  // ---- the machines' queues
+
+  /**
+   * Puts up to `count` queued tasks of a job, in submission order and within
+   * the given range of indices, at the end of a machine's queue: those that
+   * declare no more than `fit` allows, the others stay queued. Returns how
+   * many were put there.
+   */
+  enqueue(e: { machine: string; jobId: number; count: number; firstIndex?: number; lastIndex?: number; fit: Resources }): number {
     return this.transaction(() => {
       const now = Date.now();
-      const placed = this.run(
-        `UPDATE tasks SET state = 'running', machine = ?, placedAt = ?, startedAt = NULL, peakMemoryMb = NULL WHERE id = ? AND state IN ${WAITING}`,
-        machine, now, id,
+      const waited = this.get("SELECT 1 FROM tasks WHERE jobId = ? AND state = 'pending'", e.jobId) !== undefined;
+      const { last } = this.queueEnds(e.machine);
+      const tasks = this.run(
+        `UPDATE tasks SET state = 'pending', machine = ?1, queuePos = ?2 + s.n, enqueuedAt = ?3
+         FROM (SELECT id, row_number() OVER (ORDER BY idx) AS n FROM tasks
+               WHERE jobId = ?4 AND state = 'queued' AND idx BETWEEN ?5 AND ?6
+                 AND cores <= ?7 AND memoryMb <= ?8 AND gpus <= ?9 AND diskMb <= ?10
+               ORDER BY idx LIMIT ?11) AS s
+         WHERE tasks.id = s.id`,
+        e.machine, last, now, e.jobId, e.firstIndex ?? 0, e.lastIndex ?? Number.MAX_SAFE_INTEGER,
+        e.fit.cores, e.fit.memoryMb, e.fit.gpus, e.fit.diskMb, e.count,
+      ).changes;
+      if (tasks > 0) this.advanceQueueEnd(e.machine, "last", tasks);
+      // A job's wait in the machines' queues begins with its first pending task.
+      if (tasks > 0 && !waited) this.run("UPDATE jobs SET waitingSince = ? WHERE id = ?", now, e.jobId);
+      return tasks;
+    });
+  }
+
+  /**
+   * How long a job's tasks that succeeded ran, by program (fingerprint), the
+   * programs with the most such tasks first: how many, on average and at most.
+   */
+  taskDurations(jobId: number, limit: number): { program: string; succeeded: number; meanMs: number; maxMs: number }[] {
+    return this.all<{ program: string; succeeded: number; meanMs: number; maxMs: number }>(
+      `SELECT fingerprint AS program, count(*) AS succeeded, round(avg(finishedAt - startedAt)) AS meanMs, max(finishedAt - startedAt) AS maxMs
+       FROM tasks WHERE jobId = ? AND state = 'succeeded' AND startedAt IS NOT NULL
+       GROUP BY fingerprint ORDER BY succeeded DESC, fingerprint LIMIT ?`,
+      jobId, limit,
+    );
+  }
+
+  /** How many queued tasks of a job, within the range of indices, declare more than `fit` allows. */
+  countTooLarge(e: { jobId: number; firstIndex?: number; lastIndex?: number; fit: Resources }): number {
+    return this.get<{ n: number }>(
+      `SELECT count(*) AS n FROM tasks WHERE jobId = ? AND state = 'queued' AND idx BETWEEN ? AND ?
+         AND NOT (cores <= ? AND memoryMb <= ? AND gpus <= ? AND diskMb <= ?)`,
+      e.jobId, e.firstIndex ?? 0, e.lastIndex ?? Number.MAX_SAFE_INTEGER, e.fit.cores, e.fit.memoryMb, e.fit.gpus, e.fit.diskMb,
+    )!.n;
+  }
+
+  /**
+   * Takes pending tasks out of machines' queues, back to the global queue: of
+   * one machine or all, of one job or all; with `count` (and a machine) only
+   * that many, from the end of its queue. Returns how many of each job left
+   * each machine's queue.
+   */
+  dequeue(d: { machine?: string; jobId?: number; count?: number }): QueueChange[] {
+    return this.transaction(() => {
+      const where = ["state = 'pending'"];
+      const args: SQLInputValue[] = [];
+      if (d.machine !== undefined) (where.push("machine = ?"), args.push(d.machine));
+      if (d.jobId !== undefined) (where.push("jobId = ?"), args.push(d.jobId));
+      let chosen = where.join(" AND ");
+      if (d.count !== undefined) {
+        chosen = `id IN (SELECT id FROM tasks WHERE ${chosen} ORDER BY queuePos DESC LIMIT ?)`;
+        args.push(d.count);
+      }
+      const changes = this.all<QueueChange>(
+        `SELECT machine, jobId, count(*) AS tasks FROM tasks WHERE ${chosen} GROUP BY machine, jobId ORDER BY machine, jobId`,
+        ...args,
+      );
+      this.run(`UPDATE tasks SET state = 'queued', machine = NULL, queuePos = NULL, enqueuedAt = NULL WHERE ${chosen}`, ...args);
+      return changes;
+    });
+  }
+
+  /**
+   * Moves a job's pending tasks to the front or the end of a machine's queue,
+   * or of each queue they are in, keeping their order. Returns how many moved
+   * in each.
+   */
+  reorder(r: { jobId: number; machine?: string; to: "front" | "back" }): QueueChange[] {
+    return this.transaction(() => {
+      const changes = this.all<QueueChange>(
+        `SELECT machine, jobId, count(*) AS tasks FROM tasks WHERE state = 'pending' AND jobId = ?1 AND (?2 IS NULL OR machine = ?2)
+         GROUP BY machine ORDER BY machine`,
+        r.jobId, r.machine ?? null,
+      );
+      for (const { machine, tasks } of changes) {
+        // New positions, before the first or after the last ever handed out in this queue.
+        const ends = this.queueEnds(machine);
+        this.run(
+          `UPDATE tasks SET queuePos = ?1 + s.n
+           FROM (SELECT id, row_number() OVER (ORDER BY queuePos) AS n FROM tasks WHERE machine = ?2 AND state = 'pending' AND jobId = ?3) AS s
+           WHERE tasks.id = s.id`,
+          r.to === "front" ? ends.first - tasks - 1 : ends.last, machine, r.jobId,
+        );
+        this.advanceQueueEnd(machine, r.to === "front" ? "first" : "last", tasks);
+      }
+      return changes;
+    });
+  }
+
+  /** The lowest and highest positions handed out so far in a machine's queue; before any, 1 and 0. */
+  private queueEnds(machine: string): { first: number; last: number } {
+    return this.get<{ first: number; last: number }>("SELECT first, last FROM queue_ends WHERE machine = ?", machine) ?? { first: 1, last: 0 };
+  }
+
+  /** Records that `n` (at least one) more positions were handed out at an end of a machine's queue. */
+  private advanceQueueEnd(machine: string, end: "first" | "last", n: number): void {
+    if (end === "first") {
+      this.run("INSERT INTO queue_ends (machine, first) VALUES (?1, 1 - ?2) ON CONFLICT (machine) DO UPDATE SET first = first - ?2", machine, n);
+    } else {
+      this.run("INSERT INTO queue_ends (machine, last) VALUES (?1, ?2) ON CONFLICT (machine) DO UPDATE SET last = last + ?2", machine, n);
+    }
+  }
+
+  /** What waits in each machine's queue, by job, the job first that has waited longest. */
+  queues(): Map<string, MachineQueue> {
+    const queues = new Map<string, MachineQueue>();
+    for (const r of this.all<QueuedJob & { machine: string; cores: number }>(
+      `SELECT machine, jobId, count(*) AS tasks, total(cores) AS cores, min(enqueuedAt) AS since FROM tasks
+       WHERE state = 'pending' GROUP BY machine, jobId ORDER BY machine, since, jobId`,
+    )) {
+      const { machine, cores, ...job } = r;
+      const q = queues.get(machine) ?? { tasks: 0, cores: 0, since: job.since, jobs: [] };
+      q.tasks += job.tasks;
+      q.cores += cores;
+      q.since = Math.min(q.since, job.since);
+      q.jobs.push(job);
+      queues.set(machine, q);
+    }
+    return queues;
+  }
+
+  /**
+   * A machine's queue in its order, as runs of tasks of one job whose indices
+   * follow each other without a gap: at most `limit` runs, from the first task after queue
+   * position `after` (from the start if not given). `tasks` counts the whole
+   * queue, `tasksNotShown` the tasks after the runs; `next`, if there are any,
+   * is the position to go on from. Positions stay with their tasks and are
+   * never handed out twice: a later call shows tasks added or moved to the end
+   * meanwhile, but not those moved to the front, and no longer those that
+   * left the queue.
+   */
+  queueOrder(machine: string, limit: number, after?: number): { tasks: number; runs: QueueRun[]; tasksNotShown: number; next: number | null } {
+    const runs: QueueRun[] = [];
+    let tasksNotShown = 0;
+    let next: number | null = null;
+    for (const t of this.all<{ jobId: number; idx: number; cores: number; memoryMb: number; gpus: number; enqueuedAt: number; queuePos: number }>(
+      "SELECT jobId, idx, cores, memoryMb, gpus, enqueuedAt, queuePos FROM tasks WHERE machine = ? AND state = 'pending' AND queuePos > ? ORDER BY queuePos",
+      machine, after ?? Number.MIN_SAFE_INTEGER,
+    )) {
+      const run = runs.at(-1);
+      if (tasksNotShown) {
+        tasksNotShown++;
+      } else if (run?.jobId === t.jobId && t.idx === run.lastIndex + 1) {
+        run.tasks++;
+        run.lastIndex = t.idx;
+        run.cores = Math.max(run.cores, t.cores);
+        run.memoryMb = Math.max(run.memoryMb, t.memoryMb);
+        run.gpus = Math.max(run.gpus, t.gpus);
+        run.since = Math.min(run.since, t.enqueuedAt);
+        next = t.queuePos;
+      } else if (runs.length < limit) {
+        runs.push({ jobId: t.jobId, tasks: 1, firstIndex: t.idx, lastIndex: t.idx, cores: t.cores, memoryMb: t.memoryMb, gpus: t.gpus, since: t.enqueuedAt });
+        next = t.queuePos;
+      } else {
+        tasksNotShown++;
+      }
+    }
+    const tasks = this.get<{ n: number }>("SELECT count(*) AS n FROM tasks WHERE machine = ? AND state = 'pending'", machine)!.n;
+    return { tasks, runs, tasksNotShown, next: tasksNotShown ? next : null };
+  }
+
+  /** The dispatcher begins to start a pending task. False if it is no longer pending. */
+  startTask(id: number): boolean {
+    return this.transaction(() => {
+      const now = Date.now();
+      const started = this.run(
+        "UPDATE tasks SET state = 'running', placedAt = ?, startedAt = NULL, peakMemoryMb = NULL WHERE id = ? AND state = 'pending'",
+        now, id,
       ).changes > 0;
-      if (placed) this.run("UPDATE jobs SET waitingSince = ? WHERE id = (SELECT jobId FROM tasks WHERE id = ?)", now, id);
-      return placed;
+      if (started) this.run("UPDATE jobs SET waitingSince = ? WHERE id = (SELECT jobId FROM tasks WHERE id = ?)", now, id);
+      return started;
     });
   }
 
   /** The worker confirmed that the task's process exists. */
   confirmTaskStart(id: number): void {
-    this.run("UPDATE tasks SET startedAt = ? WHERE id = ? AND state = 'running' AND startedAt IS NULL", Date.now(), id);
+    this.run("UPDATE tasks SET startedAt = ?, queuePos = NULL WHERE id = ? AND state = 'running' AND startedAt IS NULL", Date.now(), id);
   }
 
   recordTaskPeak(id: number, peakMemoryMb: number): void {
@@ -1431,7 +1653,7 @@ export class Store {
   /** The task exited; `stderrTail` is a text preview of the end of its stderr. */
   finishTask(id: number, exitCode: number, stderrTail: string | null = null): void {
     this.run(
-      "UPDATE tasks SET state = ?, exitCode = ?, finishedAt = ?, stderrTail = ?, errorLine = ?, failureKey = ? WHERE id = ? AND state = 'running'",
+      "UPDATE tasks SET state = ?, exitCode = ?, finishedAt = ?, stderrTail = ?, errorLine = ?, failureKey = ?, queuePos = NULL WHERE id = ? AND state = 'running'",
       exitCode === 0 ? "succeeded" : "failed", exitCode, Date.now(), stderrTail, lastLine(stderrTail),
       exitCode === 0 ? null : failureKey(exitCode, lastLine(stderrTail)), id,
     );
@@ -1439,21 +1661,37 @@ export class Store {
 
   /**
    * The process or worker of a running task attempt is gone: the task is
-   * lost and waits for a new attempt. With `kill`, whatever is left of this
-   * attempt is killed once its worker is reachable again. An attempt that was
-   * never sent to a worker is not lost: give the state `pending`. Returns false,
-   * changing nothing, if the task is no longer running this attempt, e.g.
-   * because it was cancelled or already requeued.
+   * lost and goes back to the global queue, for a new attempt that the
+   * policy agent places again. With `kill`, whatever is left of this attempt
+   * is killed once its worker is reachable again. Returns false, changing
+   * nothing, if the task is no longer running this attempt, e.g. because it
+   * was cancelled or already lost.
    */
-  loseTask(attempt: { id: number; attempt: number }, opts: { kill: boolean; state?: "lost" | "pending" }): boolean {
+  loseTask(attempt: { id: number; attempt: number }, opts: { kill: boolean }): boolean {
     return this.transaction(() => {
       const t = this.getTask(attempt.id);
       if (!t || t.state !== "running" || t.attempt !== attempt.attempt) return false;
       if (opts.kill) this.addKill(t.machine!, runDir(this.getJob(t.jobId)!, t));
       this.run(
-        "UPDATE tasks SET state = ?, machine = NULL, attempt = attempt + 1, placedAt = NULL, startedAt = NULL WHERE id = ?",
-        opts.state ?? "lost", t.id,
+        "UPDATE tasks SET state = 'queued', machine = NULL, queuePos = NULL, enqueuedAt = NULL, attempt = attempt + 1, placedAt = NULL, startedAt = NULL WHERE id = ?",
+        t.id,
       );
+      return true;
+    });
+  }
+
+  /**
+   * A start that was never sent to the worker: the task goes back to its
+   * place in its machine's queue, which it kept while it was booked (nothing
+   * moves a running task, and nothing else is given its place), so the
+   * queue's order is as the agent left it.
+   * False, changing nothing, if the task is no longer running this attempt.
+   */
+  putBack(attempt: { id: number; attempt: number }): boolean {
+    return this.transaction(() => {
+      const t = this.getTask(attempt.id);
+      if (!t || t.state !== "running" || t.attempt !== attempt.attempt) return false;
+      this.run("UPDATE tasks SET state = 'pending', attempt = attempt + 1, placedAt = NULL, startedAt = NULL WHERE id = ?", t.id);
       return true;
     });
   }
@@ -1470,7 +1708,7 @@ export class Store {
     return this.all<{ runDir: string }>("SELECT runDir FROM pending_kills WHERE machine = ?", machine).map((r) => r.runDir);
   }
 
-  /** Machines on which a cancelled or requeued attempt may still be running. */
+  /** Machines on which a cancelled or lost attempt may still be running. */
   machinesWithKills(): string[] {
     return this.all<{ machine: string }>("SELECT DISTINCT machine FROM pending_kills").map((r) => r.machine);
   }
@@ -1479,21 +1717,16 @@ export class Store {
     for (const d of runDirs) this.run("DELETE FROM pending_kills WHERE machine = ? AND runDir = ?", machine, d);
   }
 
-  countFailedTasks(jobId: number): number {
-    return this.get<{ n: number }>("SELECT count(*) AS n FROM tasks WHERE jobId = ? AND state = 'failed'", jobId)!.n;
-  }
-
   /**
-   * Jobs that have had waiting tasks for `waitMs` with none placed, and
+   * Jobs that have had pending tasks for `waitMs` with none started, and
    * which were not reported within that time. Marks them as reported.
    */
   takeLongWaitingJobs(waitMs: number): number[] {
     const cutoff = Date.now() - waitMs;
     const ids = this.all<{ id: number }>(
       `SELECT j.id FROM jobs j
-       WHERE j.held = 0 AND j.cancelled = 0 AND ${this.agentAllows("j")} AND j.waitingSince < ?1
-         AND coalesce(j.longWaitNotifiedAt, 0) < ?1
-         AND EXISTS (SELECT 1 FROM tasks WHERE jobId = j.id AND state IN ${WAITING})`,
+       WHERE j.cancelled = 0 AND j.waitingSince < ?1 AND coalesce(j.longWaitNotifiedAt, 0) < ?1
+         AND EXISTS (SELECT 1 FROM tasks WHERE jobId = j.id AND state = 'pending')`,
       cutoff,
     ).map((r) => r.id);
     for (const id of ids) this.run("UPDATE jobs SET longWaitNotifiedAt = ? WHERE id = ?", Date.now(), id);
@@ -1528,7 +1761,7 @@ export class Store {
       "SELECT count(*) AS n FROM tasks WHERE jobId = ? AND finishedAt >= ? AND state IN ('succeeded', 'failed')",
       jobId, now - window,
     )!.n;
-    const left = (counts.pending ?? 0) + (counts.lost ?? 0) + (counts.running ?? 0);
+    const left = (counts.queued ?? 0) + (counts.pending ?? 0) + (counts.running ?? 0);
     const etaMs = job.cancelled || left === 0 ? 0 : recent > 0 ? Math.round((left / recent) * window) : null;
 
     const failureGroups = this.all<FailureGroup>(
@@ -1581,7 +1814,7 @@ export class Store {
          sum(t.state IN ${WAITING}) AS waiting,
          count(DISTINCT t.jobId) AS jobs
        FROM tasks t JOIN jobs j ON j.id = t.jobId
-       WHERE t.state IN ${LIVE} AND NOT (j.held = 1 AND t.state IN ${WAITING})
+       WHERE t.state IN ${LIVE} AND NOT (j.held = 1 AND t.state = 'queued')
        GROUP BY lower(j.user) ORDER BY cores DESC, waiting DESC, user`,
     );
   }
@@ -1634,31 +1867,39 @@ export class Store {
   }
 
   /**
-   * Jobs that wait with nothing running, and were reported for waiting long
-   * (see `takeLongWaitingJobs`) during this wait: a report from before it
-   * began was about an earlier one.
+   * Jobs whose tasks wait in machines' queues with nothing running, and that
+   * were reported for waiting long (see `takeLongWaitingJobs`) during this
+   * wait: a report from before it began was about an earlier one.
    */
   waitingJobs(limit: number): WaitingJob[] {
     return this.all<Omit<WaitingJob, "waiting" | "taskResources">>(
       `SELECT jobs.id AS jobId, user, name, ${JOB_INTENT} AS intent, waitingSince AS since
-       FROM jobs WHERE longWaitNotifiedAt > waitingSince AND ${this.agentAllows("jobs")} AND ${JOB_STATE_SQL.pending} ORDER BY since LIMIT ?`,
+       FROM jobs WHERE longWaitNotifiedAt > waitingSince AND ${JOB_STATE_SQL.pending} ORDER BY since LIMIT ?`,
       limit,
     ).map((job) => {
-      const waiting = this.tasksByState(job.jobId).filter((r) => r.state === "pending" || r.state === "lost");
-      return { ...job, waiting: waiting.reduce((n, r) => n + r.n, 0), taskResources: resourceRange(waiting)! };
+      const pending = this.tasksByState(job.jobId).filter((r) => r.state === "pending");
+      return { ...job, waiting: pending.reduce((n, r) => n + r.n, 0), taskResources: resourceRange(pending)! };
     });
   }
 
-  /** What the policy agent changed since `since`, newest first, but for letting jobs start, which it does with every one, and for what it only said. */
+  /**
+   * What the policy agent changed since `since`, newest first: not how it
+   * fills the machines' queues, which it does all the time, nor what it only
+   * said.
+   */
   agentActions(since: number, limit: number): AgentLogEntry[] {
-    return this.all<Row>("SELECT * FROM agent_log WHERE at >= ? AND action NOT IN ('release_jobs', 'send_message') ORDER BY id DESC LIMIT ?", since, limit).map(this.toAgentLogEntry);
+    return this.all<Row>(
+      "SELECT * FROM agent_log WHERE at >= ? AND action NOT IN ('enqueue', 'dequeue', 'reorder', 'send_message') ORDER BY id DESC LIMIT ?",
+      since, limit,
+    ).map(this.toAgentLogEntry);
   }
 
   // ---- memory history
 
   /**
-   * What finished tasks tell about the memory use of those still waiting or
-   * running: in the same job, and over the most recent `recent` of any job.
+   * What finished tasks tell about the memory use of those in machines'
+   * queues or running: in the same job, and over the most recent `recent` of
+   * any job.
    */
   memoryHistory({ runningOnly = false, groups, recent = 20 }: {
     /** Only for running tasks: what running tasks book. */
@@ -1667,8 +1908,8 @@ export class Store {
     groups?: { jobId: number; fingerprint: string }[];
     recent?: number;
   } = {}): MemoryHistory {
-    // By default for every live task: placing waiting tasks needs them all.
-    const live = runningOnly ? "('running')" : LIVE;
+    // By default for every pending and running task: starting pending tasks needs them all.
+    const live = runningOnly ? "('running')" : "('pending', 'running')";
     return {
       programs: this.programMemory(live, groups, recent),
       commands: groups ? { sameJob: new Map(), anyJob: new Map() } : this.commandPeaks(live, recent),
@@ -1735,7 +1976,7 @@ export class Store {
     return this.all<MemoryGroup>(
       `SELECT t.jobId, j.user, t.fingerprint, t.memoryMb AS declaredMb, max(t.peakMemoryMb) AS observedPeakMb, count(*) AS tasks,
          (SELECT count(*) FROM tasks l WHERE l.jobId = t.jobId AND l.fingerprint = t.fingerprint AND l.memoryMb = t.memoryMb
-            AND l.state IN ('pending', 'lost', 'running')) AS liveTasks
+            AND l.state IN ${LIVE}) AS liveTasks
        FROM tasks t JOIN jobs j ON j.id = t.jobId
        WHERE t.peakMemoryMb IS NOT NULL AND t.state IN ('succeeded', 'failed', 'running')
        GROUP BY t.jobId, t.fingerprint, t.memoryMb ORDER BY t.jobId DESC LIMIT ?`,
@@ -1914,26 +2155,41 @@ export class Store {
     return this.get(`SELECT 1 FROM messages WHERE sessionId = ?1 AND author IS NOT NULL AND id NOT IN (${Store.READ})`, sessionId, runId) !== undefined;
   }
 
-  // ---- wake-ups, the global note, reservations, params
+  // ---- wake-ups, the global note, params
 
-  addWakeup(w: Pick<Wakeup, "at" | "note" | "reason" | "runId">): number {
-    return this.run("INSERT INTO wakeups (at, note, reason, runId, createdAt) VALUES (?, ?, ?, ?, ?)", w.at, w.note, w.reason, w.runId, Date.now()).id;
+  addWakeup(w: Pick<Wakeup, "at" | "repeat" | "note" | "reason" | "runId">): number {
+    return this.run(
+      "INSERT INTO wakeups (at, repeat, note, reason, runId, createdAt) VALUES (?, ?, ?, ?, ?, ?)",
+      w.at, w.repeat && JSON.stringify(w.repeat), w.note, w.reason, w.runId, Date.now(),
+    ).id;
   }
 
+  /** Cancels a pending wake-up; one that repeats is not due again. */
   cancelWakeup(id: number): boolean {
     return this.run("UPDATE wakeups SET status = 'cancelled' WHERE id = ? AND status = 'pending'", id).changes > 0;
   }
 
+  private toWakeup = (r: Row): Wakeup => ({ ...(r as unknown as Wakeup), repeat: r.repeat === null ? null : JSON.parse(r.repeat as string) });
+
   /** The next one first. */
   pendingWakeups(): Wakeup[] {
-    return this.all<Wakeup>("SELECT * FROM wakeups WHERE status = 'pending' ORDER BY at, id");
+    return this.all<Row>("SELECT * FROM wakeups WHERE status = 'pending' ORDER BY at, id").map(this.toWakeup);
   }
 
-  /** Marks the wake-ups whose time has come as fired and returns them. */
-  fireWakeups(now: number): Wakeup[] {
-    const due = this.pendingWakeups().filter((w) => w.at <= now);
-    for (const w of due) this.run("UPDATE wakeups SET status = 'fired' WHERE id = ?", w.id);
-    return due;
+  /**
+   * The wake-ups whose time has come, as they were due. One that is due once
+   * is marked as fired; one that repeats is due next at its first time after
+   * `now`, in `timeZone`: after an outage it is due only once for the times it missed.
+   */
+  fireWakeups(now: number, timeZone: string): Wakeup[] {
+    return this.transaction(() => {
+      const due = this.pendingWakeups().filter((w) => w.at <= now);
+      for (const w of due) {
+        if (w.repeat) this.run("UPDATE wakeups SET at = ? WHERE id = ?", nextDue(w.repeat, now, timeZone), w.id);
+        else this.run("UPDATE wakeups SET status = 'fired' WHERE id = ?", w.id);
+      }
+      return due;
+    });
   }
 
   /** What the admins say about the whole cluster, in their words; may be empty. */
@@ -1943,29 +2199,6 @@ export class Store {
 
   setGlobalNote(note: string): void {
     this.setParam("globalNote", note);
-  }
-
-  addReservation(r: Pick<ReservationRow, "machine" | "user" | "startsAt" | "endsAt" | "reason">): number {
-    return this.run(
-      "INSERT INTO reservations (machine, user, startsAt, endsAt, reason, createdAt) VALUES (?, ?, ?, ?, ?, ?)",
-      r.machine, r.user, r.startsAt, r.endsAt, r.reason, Date.now(),
-    ).id;
-  }
-
-  /** Reservations that are still in force or yet to start. */
-  activeReservations(): ReservationRow[] {
-    return this.all<ReservationRow>("SELECT * FROM reservations WHERE status = 'active' ORDER BY startsAt");
-  }
-
-  cancelReservation(id: number): boolean {
-    return this.run("UPDATE reservations SET status = 'cancelled' WHERE id = ? AND status = 'active'", id).changes > 0;
-  }
-
-  /** Marks reservations whose window has closed as expired and returns them. */
-  expireReservations(now: number): ReservationRow[] {
-    const expired = this.all<ReservationRow>("SELECT * FROM reservations WHERE status = 'active' AND endsAt <= ?", now);
-    for (const r of expired) this.run("UPDATE reservations SET status = 'expired' WHERE id = ?", r.id);
-    return expired;
   }
 
   /** A stored JSON value: the scheduler's parameters, or a section of the admins' settings (settings.ts). */
@@ -2003,38 +2236,57 @@ export class Store {
 
   // ---- the policy agent: the events that wake it, its runs, and what it changed
 
-  /** Records an event for the agent. A new session or job that still waits for it is not recorded again. */
+  /**
+   * Records an event for the agent. A new session or job that still waits for
+   * it is not recorded again. Counts of tasks are added to those of the same
+   * kind, job and machine that wait and that no run has been given yet: the
+   * agent hears of thousands of tasks in a few lines.
+   */
   addAgentEvent(event: PolicyEvent): void {
     const [key, id] = event.type === "session_started" ? ["sessionId", event.sessionId] : event.type === "job_submitted" ? ["jobId", event.jobId] : [];
     if (
       key &&
       this.get(`SELECT 1 FROM agent_events WHERE runId IS NULL AND json_extract(event, '$.${key}') = ? AND json_extract(event, '$.type') = ?`, id!, event.type)
     ) return;
+    if (isCount(event)) {
+      const waiting = this.get<{ id: number; event: string }>(
+        `SELECT id, event FROM agent_events e WHERE runId IS NULL AND json_extract(event, '$.jobId') = ? AND json_extract(event, '$.type') = ?
+           AND json_extract(event, '$.machine') IS ? AND NOT EXISTS (SELECT 1 FROM agent_run_events WHERE eventId = e.id)`,
+        event.jobId, event.type, "machine" in event ? event.machine : null,
+      );
+      if (waiting) {
+        this.run("UPDATE agent_events SET event = ? WHERE id = ?", JSON.stringify(addCounts(JSON.parse(waiting.event), event)), waiting.id);
+        return;
+      }
+    }
     this.run("INSERT INTO agent_events (at, event) VALUES (?, ?)", Date.now(), JSON.stringify(event));
   }
 
   /**
    * The events the next run is given, oldest first. Call it between runs
    * only: of events that say the same it keeps the first, as the next run
-   * sees the state after all of them. A standalone session that a successful
-   * run has answered meanwhile, or a job it has decided, needs no other run.
-   * Left out are new standalone sessions and messages in them that are over
-   * by now, and all about jobs that were cancelled: so a text that a provider
-   * refuses can be taken out of the way.
+   * sees the state after all of them; counts of tasks all add up. A
+   * standalone session that a successful run has answered meanwhile needs no
+   * other run. Left out are new standalone sessions and messages in them
+   * that are over by now, and all about jobs that were cancelled but their
+   * finished tasks: so a text that a provider refuses can be taken out of the
+   * way, while the agent still hears of the room the tasks made.
    */
   takeAgentEvents(limit: number): AgentEvent[] {
     return this.transaction(() => {
-      this.run("DELETE FROM agent_events WHERE runId IS NULL AND id NOT IN (SELECT min(id) FROM agent_events WHERE runId IS NULL GROUP BY event)");
-      for (const [type, table, key, column] of [["session_started", "sessions", "sessionId", "runId"], ["job_submitted", "jobs", "jobId", "agentRunId"]]) {
-        this.run(
-          `UPDATE agent_events SET runId = (SELECT a.id FROM ${table} x JOIN agent_runs a ON a.id = x.${column}
-             WHERE x.id = json_extract(event, '$.${key}') AND a.finishedAt IS NOT NULL AND a.error IS NULL)
-           WHERE runId IS NULL AND json_extract(event, '$.type') = '${type}'`,
-        );
-      }
+      this.run(
+        `DELETE FROM agent_events WHERE runId IS NULL AND json_extract(event, '$.type') NOT IN ${COUNTS}
+           AND id NOT IN (SELECT min(id) FROM agent_events WHERE runId IS NULL GROUP BY event)`,
+      );
+      this.run(
+        `UPDATE agent_events SET runId = (SELECT a.id FROM sessions x JOIN agent_runs a ON a.id = x.runId
+           WHERE x.id = json_extract(event, '$.sessionId') AND a.finishedAt IS NOT NULL AND a.error IS NULL)
+         WHERE runId IS NULL AND json_extract(event, '$.type') = 'session_started'`,
+      );
       return this.all<Row>(
         `SELECT id, at, event FROM agent_events WHERE runId IS NULL
-           AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id = json_extract(event, '$.jobId') AND cancelled = 1)
+           AND NOT (json_extract(event, '$.type') <> 'tasks_finished'
+             AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id = json_extract(event, '$.jobId') AND cancelled = 1))
            AND NOT (json_extract(event, '$.type') IN ('session_started', 'message_posted')
              AND EXISTS (SELECT 1 FROM sessions WHERE sessions.id = json_extract(event, '$.sessionId') AND status IN ('withdrawn', 'ended')))
          ORDER BY id LIMIT ?`,

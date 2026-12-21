@@ -5,8 +5,10 @@
  * test/web-types.test.ts fails the type check if the two drift apart.
  */
 
-export type TaskState = "pending" | "running" | "succeeded" | "failed" | "lost" | "cancelled";
-export type JobState = "idle" | "held" | "pending" | "running" | "succeeded" | "failed" | "cancelled";
+/** `queued`: in the global queue, until the policy agent puts it in a machine's queue; `pending`: in a machine's queue, until the dispatcher starts it there. */
+export type TaskState = "queued" | "pending" | "running" | "succeeded" | "failed" | "cancelled";
+/** `held`: by its owner, until they start it. `queued` and `pending`: its first live tasks are, none running. */
+export type JobState = "idle" | "held" | "queued" | "pending" | "running" | "succeeded" | "failed" | "cancelled";
 export type MachineStatus = "unprobed" | "ready" | "unreachable" | "error";
 
 export interface Info {
@@ -17,7 +19,6 @@ export interface Info {
 export interface User {
   login: string;
   isAdmin: boolean;
-  quotaCores: number | null;
   createdAt: number;
 }
 
@@ -63,14 +64,11 @@ export interface Machine {
   capCores: number | null;
   capMemoryMb: number | null;
   capGpus: number | null;
-  /** Higher is used first. */
-  preference: number;
   status: MachineStatus;
+  /** By an admin: it starts nothing from its queue. */
   draining: boolean;
   /** What the admins say about it, in their words; may be empty. */
   note: string;
-  /** The policy agent lets no task start there, for anybody. Null if it does, and while the agent is off. */
-  paused: { since: number; reason: string } | null;
   error: string | null;
   os: string | null;
   arch: string | null;
@@ -91,6 +89,8 @@ export interface Machine {
   /** Memory as the scheduler books it, after learning the tasks' real use. */
   scheduledMemoryMb: number;
   usedGpus: number;
+  /** Its pending tasks, which the policy agent put there: how many, the cores they declare together, and since when the one that has waited longest waits. Null if there are none. */
+  queue: { tasks: number; cores: number; since: number } | null;
 }
 
 /** What a task declares. */
@@ -113,10 +113,10 @@ export interface Job {
   name: string;
   /** Its conversation with the policy agent, which its intent opens. */
   sessionId: number;
-  priority: number;
   os: string | null;
   arch: string | null;
   labels: string[];
+  /** By its owner, until they start it: its tasks are queued, and may not be put in a machine's queue. */
   held: boolean;
   /** The job as a whole was cancelled. Its state is also `cancelled` if each of its tasks was. */
   cancelled: boolean;
@@ -124,14 +124,9 @@ export interface Job {
   acceptsTasks: boolean;
   /** For its tasks that do not say otherwise, also those added later. */
   defaultResources: Partial<Resources>;
-  /** When the job last began to have waiting tasks, or last had one placed if that is later. */
+  /** When the job last began to have pending tasks, or last had one started if that is later. */
   waitingSince: number;
   longWaitNotifiedAt: number | null;
-  /** The policy agent keeps its waiting tasks from starting: until its first decision about the job, or because it decided so. Null if it does not, and while the agent is off. */
-  agentHold: { state: "waiting" | "held"; since: number; reason: string | null } | null;
-  /** The machines its tasks may start on, as the policy agent decided; null for any, and while the agent is off. */
-  machines: string[] | null;
-  machinesReason: string | null;
   createdAt: number;
   state: JobState;
   taskCounts: Partial<Record<TaskState, number>>;
@@ -139,6 +134,8 @@ export interface Job {
   taskResources: ResourceRange | null;
   /** Held by the job's running tasks. */
   coresInUse: number;
+  /** Where its pending tasks are: how many in each machine's queue, the most first. */
+  pendingOn: { machine: string; tasks: number }[];
   /** What its owner said about it first, usually when submitting it: its session's `text`. */
   intent: string;
   /** In its session, the intent among them. */
@@ -159,7 +156,12 @@ export interface Task extends Resources {
   /** Names the exact command and environment. */
   commandKey: string;
   state: TaskState;
+  /** Of a pending task the machine in whose queue it is; of a running or finished one, where it ran last. */
   machine: string | null;
+  /** Of a pending task: its place in the machine's queue, the lowest first; a running one keeps the place it had. */
+  queuePos: number | null;
+  /** Of a pending task: when it was put in the machine's queue. */
+  enqueuedAt: number | null;
   attempt: number;
   exitCode: number | null;
   peakMemoryMb: number | null;
@@ -175,7 +177,7 @@ export interface Task extends Resources {
 }
 
 /** The groups the job list offers as filters, with how many jobs each holds. */
-export type JobCounts = Record<"unfinished" | "running" | "pending" | "idle" | "held" | "failures" | "finished", number>;
+export type JobCounts = Record<"unfinished" | "running" | "pending" | "queued" | "idle" | "held" | "failures" | "finished", number>;
 
 /** Failed tasks of a job that exited the same way. */
 export interface FailureGroup {
@@ -201,7 +203,7 @@ export interface JobProgress {
   otherMachines: { machines: number; running: number; failed: number };
 }
 
-/** What a user has in the cluster now. */
+/** What a user has in the cluster now. `waiting` are queued and pending tasks, not those of held jobs. */
 export interface UserUsage {
   user: string;
   cores: number;
@@ -238,16 +240,16 @@ export interface FailingJob {
   lastAt: number;
 }
 
-/** A job that was reported for waiting long, and still waits with nothing running. */
+/** A job that was reported for waiting long in machines' queues, and still waits there with nothing running. */
 export interface WaitingJob {
   jobId: number;
   user: string;
   name: string;
   intent: string;
-  /** Of its waiting tasks. */
+  /** Of its pending tasks. */
   taskResources: ResourceRange;
   waiting: number;
-  /** When it began to have waiting tasks, or when one was last placed if that is later. */
+  /** When it began to have pending tasks, or when one was last started if that is later. */
   since: number;
 }
 
@@ -264,7 +266,8 @@ export interface ClusterSummary {
   memoryMb: { capacity: number; scheduled: number };
   gpus: { capacity: number; used: number };
   machines: { total: number; ready: number; draining: number; down: number };
-  tasks: { running: number; waiting: number };
+  /** `pending`: in machines' queues; `queued`: in the global queue, of jobs their owners do not hold. */
+  tasks: { running: number; pending: number; queued: number };
   users: UserUsage[];
   attention: Attention[];
 }
@@ -275,24 +278,15 @@ export interface FileEntry {
   size: number;
 }
 
-export interface Reservation {
-  id: number;
-  machine: string;
-  user: string;
-  startsAt: number;
-  endsAt: number;
-  reason: string;
-  status: "active" | "cancelled" | "expired";
-  createdAt: number;
-}
-
 export interface MemoryGroup {
   jobId: number;
   user: string;
   fingerprint: string;
   declaredMb: number;
   observedPeakMb: number;
+  /** Tasks with a measured peak. */
   tasks: number;
+  /** Tasks of the group that are queued, pending or running. */
   liveTasks: number;
   /** What the scheduler books now for such a task whose arguments have not been measured; null if none is left to run. */
   scheduledMb: number | null;
@@ -352,13 +346,27 @@ export interface Message {
   at: number;
 }
 
+export type Weekday = "sun" | "mon" | "tue" | "wed" | "thu" | "fri" | "sat";
+
+/** When a wake-up repeats: at a time of day on the head's clocks, on some weekdays. */
+export interface Repeat {
+  /** "HH:MM" on a 24-hour clock. */
+  at: string;
+  /** Null for every day. */
+  days: Weekday[] | null;
+}
+
 /** A time at which the agent wants to be woken. */
 export interface Wakeup {
   id: number;
+  /** Of a repeating one, the next time it is due. */
   at: number;
+  /** Null: once. */
+  repeat: Repeat | null;
   /** What for, in the agent's words to itself. */
   note: string;
   reason: string;
+  /** `fired`: one that is due once, when it was. A repeating one stays pending until it is cancelled. */
   status: "pending" | "fired" | "cancelled";
   runId: number;
   createdAt: number;
@@ -378,8 +386,11 @@ export type PolicyEvent =
   | { type: "session_started"; sessionId: number; messageId: number; user: string; text: string }
   | { type: "job_submitted"; jobId: number; sessionId: number; messageId?: number; user: string; intent: string }
   | { type: "global_note_changed" }
-  | { type: "task_finished"; taskId: number; jobId: number; exitCode: number; firstFailureOfJob: boolean }
-  | { type: "reservation_expired"; reservationId: number; machine: string; user: string }
+  | { type: "tasks_queued"; jobId: number; tasks: number }
+  | { type: "tasks_finished"; jobId: number; machine: string | null; succeeded: number; failed: number; cancelled: number }
+  | { type: "tasks_lost"; jobId: number; machine: string; tasks: number }
+  | { type: "tasks_returned"; jobId: number; machine: string; tasks: number }
+  | { type: "machine_changed"; machine: string; status: string }
   | { type: "job_waiting_long"; jobId: number }
   | { type: "session_ended"; sessionId: number; user: string }
   | { type: "message_posted"; messageId: number; user: string; sessionId: number; jobId?: number }

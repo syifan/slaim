@@ -19,7 +19,7 @@ export function Failing({ failing }: { failing: NonNullable<AgentStatus["failing
     <Notice tone="bad" title={`The policy agent has been failing since ${when(failing.since)}`}>
       {failing.attempts === 1 ? "An attempt has" : `${count(failing.attempts)} attempts have`} failed, the latest with: {failing.error}
       <br />
-      {failing.nextAttemptAt ? `It tries again at ${clock(failing.nextAttemptAt)}.` : "It is trying again now."} Nothing is lost: what it was asked, and new jobs, wait until an attempt succeeds.
+      {failing.nextAttemptAt ? `It tries again at ${clock(failing.nextAttemptAt)}.` : "It is trying again now."} Nothing is lost: what it was asked waits until an attempt succeeds. Machines go on starting the tasks in their queues, but new tasks may be placed late. What an attempt put in or took out of the queues holds at once, also if it failed afterwards.
     </Notice>
   );
 }
@@ -38,10 +38,16 @@ export function EventName({ event: e }: { event: PolicyEvent }) {
       return <>new <JobLink id={e.jobId} /> of {e.user}</>;
     case "global_note_changed":
       return <>a change of the global note</>;
-    case "task_finished":
-      return <>first failure in <JobLink id={e.jobId} /></>;
-    case "reservation_expired":
-      return <>end of {e.user}'s reservation of {e.machine}</>;
+    case "tasks_queued":
+      return <>{count(e.tasks)} more queued {e.tasks === 1 ? "task" : "tasks"} of <JobLink id={e.jobId} /></>;
+    case "tasks_finished":
+      return <>{finishedTasks(e)} of <JobLink id={e.jobId} />{e.machine === null ? " in the global queue" : <> on {e.machine}</>}</>;
+    case "tasks_lost":
+      return <>{count(e.tasks)} {e.tasks === 1 ? "task" : "tasks"} of <JobLink id={e.jobId} /> lost on {e.machine}</>;
+    case "tasks_returned":
+      return <>{count(e.tasks)} {e.tasks === 1 ? "task" : "tasks"} of <JobLink id={e.jobId} /> back in the queue of {e.machine}, which takes none now</>;
+    case "machine_changed":
+      return <>{e.machine} {e.status === "removed" ? "removed" : `now ${e.status}`}</>;
     case "job_waiting_long":
       return <>long wait of <JobLink id={e.jobId} /></>;
     case "session_ended":
@@ -53,6 +59,14 @@ export function EventName({ event: e }: { event: PolicyEvent }) {
     case "wakeup_due":
       return <>wake-up of {when(e.at)}</>;
   }
+}
+
+/** What finished, e.g. "3 tasks succeeded" or "4 tasks finished (3 succeeded, 1 failed)". */
+function finishedTasks(e: Extract<PolicyEvent, { type: "tasks_finished" }>): string {
+  const parts = ([["succeeded", e.succeeded], ["failed", e.failed], ["cancelled", e.cancelled]] as const).filter(([, n]) => n > 0);
+  const all = e.succeeded + e.failed + e.cancelled;
+  const tasks = `${count(all)} ${all === 1 ? "task" : "tasks"}`;
+  return parts.length === 1 ? `${tasks} ${parts[0]![0]}` : `${tasks} finished (${parts.map(([what, n]) => `${count(n)} ${what}`).join(", ")})`;
 }
 
 const SHOWN = 3;

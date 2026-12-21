@@ -2,6 +2,7 @@ import { runDir, type Job, type Machine, type Store, type Task } from "./db.ts";
 import { targetOf, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import type { PolicyEvent } from "./policy/events.ts";
+import { headTimeZone } from "./recurrence.ts";
 
 const dirOf = (t: Task & { job: Job }) => runDir(t.job, t);
 
@@ -15,7 +16,7 @@ export interface MonitorOptions {
 /** A scheduling pass follows the answer of a poll after this long, so that one pass serves the answers that come together. */
 const PASS_DELAY_MS = 1000;
 /**
- * A pass over many waiting tasks is slow and nothing else runs meanwhile, so
+ * A pass over long queues is slow and nothing else runs meanwhile, so
  * the monitor leaves this many times as long as a pass took before its next one.
  */
 const PASS_REST = 9;
@@ -30,7 +31,8 @@ function newPass() {
 /**
  * Watches the workers. Each tick asks for a poll of every machine (one SSH
  * round trip per machine), which records finished and lost tasks, memory
- * peaks and the machine's load, and then lets the scheduler run. Machines do
+ * peaks and the machine's load, and then lets the dispatcher start what is
+ * pending. Machines do
  * not wait for each other: one that hangs delays only its own next poll.
  *
  * It keeps no task state of its own: what is running is read from the
@@ -41,6 +43,7 @@ function newPass() {
  * make it `unreachable`. A failed task start makes it `error`. From both,
  * only a successful probe leads back to `ready`: the monitor probes a
  * machine when it answers polls again, and an `error` machine now and then.
+ * The policy agent is told of each change, and of what became of tasks.
  */
 export class Monitor {
   /** Failed polls in a row, and when a machine in the `error` state was last probed by a tick; both by machine id. */
@@ -153,6 +156,22 @@ export class Monitor {
   }
 
   /**
+   * Asks for a scheduling pass as soon as the last one allows, e.g. after the
+   * policy agent changed a machine's queue. Requests until then share it, so a
+   * run that changes many queues costs one pass. Resolves when it has run.
+   */
+  requestSchedule(): Promise<void> {
+    return this.requestPass(0);
+  }
+
+  /** Resolves when no poll is under way and no scheduling pass is due: for tests and measurements. */
+  async settled(): Promise<void> {
+    while (this.due || this.polls.size > 0) {
+      await Promise.all([this.due?.done, ...[...this.polls.values()].map((p) => (p.next ?? p.current).catch(() => {}))]);
+    }
+  }
+
+  /**
    * The one way to make the monitor run a scheduling pass: after `delayMs`,
    * or later if the last pass was too recent. Requests until then share it.
    * Resolves when it has run.
@@ -187,22 +206,25 @@ export class Monitor {
 
   private runDue(): void {
     this.store.transaction(() => {
-      for (const r of this.store.expireReservations(Date.now())) {
-        this.emit({ type: "reservation_expired", reservationId: r.id, machine: r.machine, user: r.user });
-      }
-    });
-    this.store.transaction(() => {
       for (const s of this.store.expireSessions(Date.now())) this.emit({ type: "session_ended", sessionId: s.id, user: s.user });
     });
     this.store.transaction(() => {
-      for (const w of this.store.fireWakeups(Date.now())) this.emit({ type: "wakeup_due", wakeupId: w.id, at: w.at, note: w.note });
+      for (const w of this.store.fireWakeups(Date.now(), headTimeZone())) this.emit({ type: "wakeup_due", wakeupId: w.id, at: w.at, note: w.note });
     });
+    this.announceMachines();
     this.dispatcher.schedule();
     // After scheduling, so that a job is only reported if it still could not start.
     this.store.transaction(() => {
       for (const jobId of this.store.takeLongWaitingJobs(this.options().longWaitMinutes * 60_000)) {
         this.emit({ type: "job_waiting_long", jobId });
       }
+    });
+  }
+
+  /** Tells the policy agent of each machine whose status, as it sees it, has changed since it was last told. */
+  announceMachines(): void {
+    this.store.transaction(() => {
+      for (const change of this.store.machineChanges()) this.emit({ type: "machine_changed", ...change });
     });
   }
 
@@ -289,7 +311,10 @@ export class Monitor {
       // Repeated while the machine stays away, so that no running task is
       // ever left on an unreachable machine, e.g. after a crash of the head.
       if (failures >= this.options().unreachableAfterPolls || machine.status === "unreachable") {
-        this.store.loseMachine(machine.name, (e as Error).message);
+        this.store.transaction(() => {
+          const lost = Map.groupBy(this.store.loseMachine(machine.name, (e as Error).message), (t) => t.jobId);
+          for (const [jobId, tasks] of lost) this.emit({ type: "tasks_lost", jobId, machine: machine.name, tasks: tasks.length });
+        });
       }
       return;
     }
@@ -311,7 +336,10 @@ export class Monitor {
       const task = this.store.getTask(before.id)!;
       if (!status || task.state !== "running" || task.attempt !== before.attempt) continue;
       if (status.state === "gone") {
-        this.store.loseTask(task, { kill: false });
+        this.store.transaction(() => {
+          this.store.loseTask(task, { kill: false });
+          this.emit({ type: "tasks_lost", jobId: task.jobId, machine: machine.name, tasks: 1 });
+        });
         continue;
       }
       this.store.confirmTaskStart(task.id);
@@ -321,13 +349,8 @@ export class Monitor {
         const { exitCode, stderrTail } = status;
         this.store.transaction(() => {
           this.store.finishTask(task.id, exitCode, stderrTail);
-          this.emit({
-            type: "task_finished",
-            taskId: task.id,
-            jobId: task.jobId,
-            exitCode,
-            firstFailureOfJob: exitCode !== 0 && this.store.countFailedTasks(task.jobId) === 1,
-          });
+          const succeeded = exitCode === 0 ? 1 : 0;
+          this.emit({ type: "tasks_finished", jobId: task.jobId, machine: machine.name, succeeded, failed: 1 - succeeded, cancelled: 0 });
         });
       }
     }

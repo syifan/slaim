@@ -7,8 +7,9 @@ import { INTERRUPTED } from "../src/policy/agent.ts";
 import { agentModel } from "../src/policy/model.ts";
 import { redactor } from "../src/policy/redact.ts";
 import type { ProviderSettings } from "../src/settings.ts";
-import { dir, job, putGlobalNote, testCluster, type TestCluster } from "./helpers.ts";
-import { call, release, say, scripted, type Answer } from "./model.ts";
+import { limits } from "../src/db.ts";
+import { dir, job, newJob, putGlobalNote, testCluster, type TestCluster } from "./helpers.ts";
+import { call, enqueue, say, scripted, type Answer } from "./model.ts";
 
 const shown = (model: MockLanguageModelV4, n = 0) => JSON.stringify(model.doGenerateCalls[n]!.prompt);
 const resolve = (sessionId: number) => call(["resolve_session", { sessionId, status: "done", reason: "ok" }]);
@@ -44,7 +45,7 @@ describe("events that wait for the agent", () => {
     // A crash, while the second attempt is at work: nothing is closed or finished.
     first.slaim.store.startAgentRun({ eventIds: [1, 2, 3], provider: "openai", model: "m", instructions: "", prompt: "" });
 
-    const model = scripted(resolve(1), release(1), say("All done."));
+    const model = scripted(resolve(1), call(["query_job", { jobId: 1 }]), say("All done."));
     const second = testCluster({ dataDir: first.dataDir, model });
     second.slaim.start();
     await second.slaim.policy.idle();
@@ -117,15 +118,18 @@ describe("events that wait for the agent", () => {
       expect(store.countJobs({})).toBe(0);
       expect(store.countTasks({})).toBe(0);
       await c.addMachine("m1");
-      store.addReservation({ machine: "m1", user: "alice", startsAt: 1, endsAt: 2, reason: "x" });
-      await c.tick();
-      expect(store.activeReservations()).toHaveLength(1);
+      store.createJob(newJob(1));
+      c.enqueue(1, "m1");
+      await c.slaim.dispatcher.settled();
+      c.executor.finish(dir("1-0"), 0);
+      await expect(c.tick()).rejects.toThrow("database is full"); // logged, and polled again later
+      expect(store.getTask(1)!.state).toBe("running");
 
-      // It expires, with its event, once that can be recorded.
+      // It finishes, with its event, once that can be recorded.
       store.addAgentEvent = add;
-      await vi.waitFor(async () => (await c.tick(), expect(store.activeReservations()).toEqual([])));
+      await vi.waitFor(async () => (await c.tick(), expect(store.getTask(1)!.state).toBe("succeeded")));
       await policy.idle();
-      expect((await runs(c)).map((r) => r.events)).toMatchObject([[{ type: "reservation_expired" }]]);
+      expect((await runs(c)).map((r) => r.events)).toEqual([[{ type: "tasks_finished", jobId: 1, machine: "m1", succeeded: 1, failed: 0, cancelled: 0 }]]);
 
       // The agent is woken after the transaction, not within it.
       expect(() => store.transaction(() => (policy.emit({ type: "global_note_changed" }), full()))).toThrow("database is full");
@@ -137,7 +141,7 @@ describe("events that wait for the agent", () => {
   });
 
   it("are not recorded while the agent is off; those that waited when it was turned off wait on", async () => {
-    const model = scripted(new Error("down"), release(1), say("Done."));
+    const model = scripted(new Error("down"), call(["query_job", { jobId: 1 }]), say("Done."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
     const key = (apiKey: string | null) => c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey });
     await key(MAIN_KEY);
@@ -146,22 +150,26 @@ describe("events that wait for the agent", () => {
     await key(null);
     await c.api("alice", "POST", "/api/jobs", job(1, { intent: "second" }));
     expect(await status(c)).toEqual({ enabled: false, failing: null });
+    expect(c.slaim.store.takeAgentEvents(10).map((e) => e.event)).toMatchObject([{ type: "job_submitted", jobId: 1 }]);
     await key(MAIN_KEY);
     await c.slaim.policy.idle();
     const [last] = await runs(c);
-    expect(last).toMatchObject({ summary: "Done.", events: [{ type: "job_submitted", jobId: 1 }] });
+    // A job the agent was never told of is handed over when it is turned on.
+    expect(last).toMatchObject({ summary: "Done.", events: [{ type: "job_submitted", jobId: 1 }, { type: "job_submitted", jobId: 2, intent: "second" }] });
   });
 });
 
 describe("a failed attempt", () => {
   it("is followed by one that knows what was changed already, also when the session was answered before the failure", async () => {
     const model = scripted(
-      call(["set_user_quota", { user: "bob", maxCores: 4, reason: "alice asked for it" }], ["resolve_session", { sessionId: 1, status: "done", reason: "limited" }]),
+      call(["enqueue", { entries: [{ machine: "m1", jobId: 1, count: 2 }], reason: "alice asked for it" }], ["resolve_session", { sessionId: 2, status: "done", reason: "started" }]),
       new Error("connection lost"),
       say("Nothing was missing."),
     );
     const c = testCluster({ model, agentRetry: AT_ONCE });
-    await ask(c, "limit bob to 4 cores");
+    await c.addMachine("m1");
+    c.slaim.store.createJob(newJob(2)); // its session is 1
+    await ask(c, "start my job 1 on m1");
     await vi.waitFor(async () => expect(await runs(c)).toMatchObject([{ summary: expect.any(String) }, {}]));
 
     expect(shown(model, 0)).not.toContain("Changes made earlier");
@@ -169,15 +177,15 @@ describe("a failed attempt", () => {
     expect(retry).toContain("Changes made earlier for these events");
     expect(retry).toContain("Check the current state");
     expect(retry).not.toContain("alice asked for it"); // free text may be what made it fail
-    expect(retry).toMatch(/set_user_quota.*maxCores[^}]*4/);
+    expect(retry).toMatch(/enqueue.*m1[^}]*tasks[^}]*2/);
     expect(await runs(c)).toMatchObject([
       { attempt: 2, error: null, summary: "Nothing was missing.", changes: [] },
-      { attempt: 1, error: "connection lost", changes: [{ action: "set_user_quota" }, { action: "resolve_session" }] },
+      { attempt: 1, error: "connection lost", changes: [{ action: "enqueue" }, { action: "resolve_session" }] },
     ]);
     // The session shows what all attempts changed.
-    const session = (await c.api("alice", "GET", "/api/sessions/1")).body;
+    const session = (await c.api("alice", "GET", "/api/sessions/2")).body;
     expect(session).toMatchObject({ status: "done", agentSummary: "Nothing was missing." });
-    expect(session.agentChanges.map((x: any) => x.action)).toEqual(["set_user_quota", "resolve_session"]);
+    expect(session.agentChanges.map((x: any) => x.action)).toEqual(["enqueue", "resolve_session"]);
 
     // Later events know nothing of it.
     const before = model.doGenerateCalls.length;
@@ -187,15 +195,17 @@ describe("a failed attempt", () => {
   });
 
   it("does not hide the run that answered a session it was not given", async () => {
-    const c = testCluster({ model: scripted(say("Later."), call(["query_state", {}], ["set_user_quota", { user: "bob", maxCores: 4, reason: "asked" }], ["resolve_session", { sessionId: 1, status: "done", reason: "limited" }]), say("Found a session.")) });
-    await ask(c, "limit bob"); // run 1 reads it, and leaves it open
+    const c = testCluster({ model: scripted(say("Later."), call(["query_state", {}], ["enqueue", { entries: [{ machine: "m1", jobId: 1, count: 1 }], reason: "asked" }], ["resolve_session", { sessionId: 2, status: "done", reason: "started" }]), say("Found a session.")) });
+    await c.addMachine("m1");
+    c.slaim.store.createJob(newJob(1)); // its session is 1
+    await ask(c, "start my job"); // run 1 reads it, and leaves it open
     await c.slaim.policy.idle();
     await note(c, "p"); // run 2 is not given it
     await c.slaim.policy.idle();
-    const session = (await c.api("alice", "GET", "/api/sessions/1")).body;
+    const session = (await c.api("alice", "GET", "/api/sessions/2")).body;
     expect(session).toMatchObject({ status: "done", agentSummary: "Found a session." });
-    expect(session.agentChanges.map((x: any) => x.action)).toEqual(["set_user_quota", "resolve_session"]);
-    expect((await runs(c, "?session=1")).map((r) => r.id)).toEqual([2, 1]);
+    expect(session.agentChanges.map((x: any) => x.action)).toEqual(["enqueue", "resolve_session"]);
+    expect((await runs(c, "?session=2")).map((r) => r.id)).toEqual([2, 1]);
     expect((await runs(c, "?user=Alice")).map((r) => r.id)).toEqual([2, 1]); // of run 2, only the change names the session, and nothing its user
   });
 
@@ -310,10 +320,11 @@ describe("a failed attempt", () => {
 describe("the record of a run", () => {
   it("holds what the agent was given and each step, for every user to read", async () => {
     const model = scripted(
-      call(["query_job", { jobId: 1 }], ["set_job_priority", { jobId: 1, priority: 5, reason: "urgent" }], ["set_job_priority", { jobId: 1, priority: 500, reason: "too much" }]),
-      say("Raised job 1."),
+      call(["query_job", { jobId: 1 }], ["enqueue", { entries: [{ machine: "m1", jobId: 1, count: 1 }], reason: "urgent" }], ["reorder", { jobId: 1, to: "sideways", reason: "too much" }]),
+      say("Queued job 1."),
     );
     const c = testCluster({ model });
+    await c.addMachine("m1");
     await c.api("admin", "PUT", `${SETTINGS}/agent`, { model: "some-model" });
     await c.api("alice", "POST", "/api/jobs", job(1, { intent: "urgent" }));
     await c.slaim.policy.idle();
@@ -332,11 +343,11 @@ describe("the record of a run", () => {
         step: 1, text: "", inputTokens: 100, outputTokens: 10, at: expect.any(Number),
         toolCalls: [
           { tool: "query_job", input: { jobId: 1 }, output: { job: { id: 1, sessionId: 1 }, conversation: [{ id: 1, from: "alice", text: "urgent" }], tasks: [{ command: "./sim --seed 0" }] } },
-          { tool: "set_job_priority", input: { priority: 5 }, output: { ok: true, before: 0 } },
-          { tool: "set_job_priority", input: { priority: 500 }, error: expect.stringContaining("500") },
+          { tool: "enqueue", input: { entries: [{ machine: "m1", jobId: 1, count: 1 }] }, output: { ok: true, results: [{ machine: "m1", jobId: 1, ok: true, tasks: 1 }] } },
+          { tool: "reorder", input: { to: "sideways" }, error: expect.stringContaining("sideways") },
         ],
       },
-      { step: 2, text: "Raised job 1.", toolCalls: [] },
+      { step: 2, text: "Queued job 1.", toolCalls: [] },
     ]);
     expect((await c.api("bob", "GET", "/api/agent/runs/9")).status).toBe(404);
     expect((await c.api(null, "GET", "/api/agent/runs/1")).status).toBe(401);
@@ -356,7 +367,9 @@ describe("the record of a run", () => {
   });
 
   it("can be found by job, user and session, and is listed in pages", async () => {
-    const c = testCluster({ model: scripted(release(1), say("a"), call(["set_job_priority", { jobId: 1, priority: 1, reason: "x" }]), say("b"), resolve(2), say("c"), say("d")) });
+    const c = testCluster({ model: scripted(enqueue("m1", 1), say("a"), call(["reorder", { jobId: 1, to: "back", reason: "x" }]), say("b"), resolve(2), say("c"), say("d")) });
+    await c.addMachine("m1");
+    c.slaim.store.updateMachine("m1", { draining: true }); // the job's task stays in the queue
     const submit = async (body: Promise<unknown>) => (await body, await c.slaim.policy.idle());
     await submit(c.api("alice", "POST", "/api/jobs", job(1, { intent: "mine" }))); // 1: its session is 1
     await submit(note(c, "p")); // 2: changes job 1
@@ -378,9 +391,9 @@ describe("the record of a run", () => {
   it("contains neither provider's key nor a job's token, whoever repeats them", async () => {
     const leak = `${MAIN_KEY} and ${BACKUP_KEY}`;
     const main = scripted(
-      release(1),
-      say("Released."),
-      { ...call(["set_user_quota", { user: "bob", maxCores: 4, reason: `because ${leak}` }], ["set_job_priority", { [leak]: 1 }], ["query_job", { jobId: 1 }], ["query_state", {}], ["resolve_session", { sessionId: 2, status: "done", reason: leak }]) },
+      call(["query_job", { jobId: 1 }]),
+      say("Looked."),
+      { ...call(["schedule_wakeup", { at: new Date(Date.now() + 60_000).toISOString(), note: "look", reason: `because ${leak}` }], ["reorder", { [leak]: 1 }], ["query_job", { jobId: 1 }], ["query_state", {}], ["resolve_session", { sessionId: 2, status: "done", reason: leak }]) },
       new Error(`cut off: ${leak}`),
       say(`Summary with ${leak}`),
     );
@@ -407,7 +420,7 @@ describe("the record of a run", () => {
 
   it("is what the model was given: neither key in a session, the global note or a job reaches a provider", async () => {
     const leak = `${MAIN_KEY} and ${BACKUP_KEY}`;
-    const main = scripted(release(1), say("Released."), call(["query_state", {}], ["query_job", { jobId: 1 }], ["set_user_quota", { user: "bob", maxCores: 4, reason: "x" }]), new Error("down"), new Error("down"), new Error("down"));
+    const main = scripted(call(["query_job", { jobId: 1 }]), say("Looked."), call(["query_state", {}], ["query_job", { jobId: 1 }], ["schedule_wakeup", { at: new Date(Date.now() + 60_000).toISOString(), note: "look", reason: "x" }]), new Error("down"), new Error("down"), new Error("down"));
     const backup = scripted(say("Done."));
     const c = await twoProviders(main, backup);
     const { store } = c.slaim;
@@ -462,30 +475,33 @@ describe("the record of a run", () => {
     expect((await c.api("bob", "GET", "/api/agent/runs/1")).body.steps).toMatchObject([{ reasoning: "The quota is low. [API key]", text: "" }, { reasoning: null, text: "Done." }]);
   });
 
-  it.each(["toolCalls", "sessionId", "session_started", "set_user_quota", "maxCores"])("keeps its shape when a key is the word %s", async (key) => {
-    const model = scripted(call(["set_user_quota", { user: "bob", maxCores: 4, reason: `for ${key}` }], ["resolve_session", { sessionId: 1, status: "done", reason: "ok" }]), say("Done."));
+  it.each(["toolCalls", "sessionId", "session_started", "resolve_session", "messageId"])("keeps its shape when a key is the word %s", async (key) => {
+    const model = scripted(call(["enqueue", { entries: [{ machine: "m1", jobId: 1, count: 1 }], reason: `for ${key}` }], ["resolve_session", { sessionId: 2, status: "done", reason: "ok" }]), say("Done."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
+    await c.addMachine("m1");
     await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: key });
+    c.slaim.store.createJob(newJob(1)); // its session is 1; the agent is not told of it
     await ask(c, `about ${key}`);
     await c.slaim.policy.idle();
     const run = (await c.api("bob", "GET", "/api/agent/runs/1")).body;
     expect(run).toMatchObject({
       summary: "Done.",
       error: null,
-      events: [{ type: "session_started", sessionId: 1, messageId: 1, user: "alice", text: "about [API key]" }],
-      changes: [{ action: "set_user_quota", detail: { user: "bob", maxCores: 4 }, reason: "for [API key]" }, { action: "resolve_session" }],
-      steps: [{ step: 1, inputTokens: 100, toolCalls: [{ tool: "set_user_quota" }, { tool: "resolve_session" }] }, { step: 2, text: "Done.", toolCalls: [] }],
+      events: [{ type: "session_started", sessionId: 2, messageId: 1, user: "alice", text: "about [API key]" }],
+      changes: [{ action: "enqueue", detail: { machine: "m1", jobId: 1, tasks: 1 }, reason: "for [API key]" }, { action: "resolve_session" }],
+      steps: [{ step: 1, inputTokens: 100, toolCalls: [{ tool: "enqueue" }, { tool: "resolve_session" }] }, { step: 2, text: "Done.", toolCalls: [] }],
     });
     expect(run.steps[0].toolCalls[0].input.reason).toBe("for [API key]");
-    expect(await runs(c, "?session=1")).toHaveLength(1);
+    expect(await runs(c, "?session=2")).toHaveLength(1);
   });
 
   it("stays of a moderate size with 200 machines and 200 unfinished jobs", async () => {
     const c = testCluster({ model: scripted(call(["query_state", {}]), say("Looked.")) });
     for (let i = 0; i < 200; i++) {
-      c.slaim.store.addMachine({ name: `marin-${i}`, host: `marin-${i}`, port: null, sshUser: "slaim", workDir: "slaim", labels: ["lab"], preference: 0, capCores: null, capMemoryMb: null, capGpus: null });
+      c.slaim.store.addMachine({ name: `marin-${i}`, host: `marin-${i}`, port: null, sshUser: "slaim", workDir: "slaim", labels: ["lab"], capCores: null, capMemoryMb: null, capGpus: null });
       c.slaim.store.updateMachine(`marin-${i}`, { os: "linux", arch: "arm64", cores: 256, memoryMb: 515_000.5, gpus: 0, load1: 12.34 });
-      await c.api("alice", "POST", "/api/jobs", job(3, { name: `sweep-${i}`, hold: true }));
+      const jobId = c.slaim.store.createJob(newJob(300, { name: `sweep-${i}` }));
+      c.slaim.store.enqueue({ machine: `marin-${i}`, jobId, count: 100, fit: limits(c.slaim.store.getMachine(`marin-${i}`)!) });
     }
     await ask(c, "anything");
     await c.slaim.policy.idle();
@@ -494,7 +510,7 @@ describe("the record of a run", () => {
     console.log(`a run's record with 200 machines and 200 jobs: ${size} bytes, of them ${prompt} characters of prompt; one step is a query_state`);
     expect(size).toBeLessThan(500_000);
     expect(JSON.stringify(await runs(c)).length).toBeLessThan(1000);
-  }, 60_000); // about size, not speed: a slow computer may need a while to submit 200 jobs
+  }, 60_000); // about size, not speed: a slow computer may need a while to make 200 jobs
 });
 
 describe("a call to the model", () => {

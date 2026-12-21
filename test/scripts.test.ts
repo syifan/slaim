@@ -151,7 +151,7 @@ describe("worker scripts on this machine", () => {
     expect(done).toMatchObject({ state: "exited", exitCode: 0 });
     expect(done.peakMemoryMb).toBeGreaterThan(35);
     expect(done.peakMemoryMb).toBeLessThan(500);
-  });
+  }, 15_000); // the task alone takes over 3 s, near the default 5 s when the whole suite runs
 
   it("runs a task with a broken PATH and still records its failure, once", async () => {
     const executor = new LocalExecutor();

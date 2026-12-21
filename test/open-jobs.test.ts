@@ -31,20 +31,23 @@ describe("open jobs", () => {
   it("takes batches while running and while idle, under one id, and finishes once closed", async () => {
     const c = testCluster();
     await c.addMachine("m1");
-    expect(await open(c, { tasks: tasks("./sim 0") })).toMatchObject({ id: 1, state: "running", acceptsTasks: true });
+    expect(await open(c, { tasks: tasks("./sim 0") })).toMatchObject({ id: 1, state: "queued", acceptsTasks: true });
+    c.enqueue(1, "m1");
     await c.slaim.dispatcher.settled();
 
     const running = await append(c, "b1", tasks("./sim 1"));
     expect(running).toMatchObject({ status: 201, body: { batch: { batchId: "b1", firstIndex: 1, count: 1 }, job: { id: 1, state: "running" } } });
+    c.enqueue(1, "m1");
     await c.slaim.dispatcher.settled();
-    expect((await get(c)).taskCounts).toEqual({ running: 2 }); // scheduled at once
+    expect((await get(c)).taskCounts).toEqual({ running: 2 });
 
     await finish(c, 1);
     await finish(c, 2, 1);
     expect(await get(c)).toMatchObject({ state: "idle", acceptsTasks: true, taskCounts: { succeeded: 1, failed: 1 } });
 
     const idle = await append(c, "b2", tasks("./sim 2", "./sim 3"));
-    expect(idle.body).toMatchObject({ batch: { firstIndex: 2, count: 2 }, job: { id: 1, taskCounts: { succeeded: 1, failed: 1 } } });
+    expect(idle.body).toMatchObject({ batch: { firstIndex: 2, count: 2 }, job: { id: 1, state: "queued", taskCounts: { succeeded: 1, failed: 1, queued: 2 } } });
+    c.enqueue(1, "m1");
     await c.slaim.dispatcher.settled();
     expect(await close(c)).toMatchObject({ status: 200, body: { state: "running", acceptsTasks: false } });
     await finish(c, 3);
@@ -61,6 +64,7 @@ describe("open jobs", () => {
     await first.addMachine("m1");
     await open(first, { resources: { cores: 1, memoryMb: 700 } });
     await append(first, "b1", tasks("./sim 0", "./sim 1"));
+    first.enqueue(1, "m1");
     await first.slaim.dispatcher.settled();
     await finish(first, 1);
     await finish(first, 2);
@@ -70,6 +74,7 @@ describe("open jobs", () => {
     expect(await get(c)).toMatchObject({ state: "idle", acceptsTasks: true, taskCounts: { succeeded: 2 } });
     expect(await append(c, "b1", tasks("./sim 0", "./sim 1"))).toMatchObject({ status: 200, body: { batch: { batchId: "b1", firstIndex: 0, count: 2 } } });
     expect(await append(c, "b2", tasks("./sim 2"))).toMatchObject({ status: 201, body: { batch: { firstIndex: 2, count: 1 } } });
+    c.enqueue(1, "m1");
     await c.slaim.dispatcher.settled();
     expect(await get(c)).toMatchObject({ state: "running", taskCounts: { succeeded: 2, running: 1 } });
     // The job's defaults were kept too.
@@ -89,11 +94,11 @@ describe("open jobs", () => {
       expect(c.slaim.store.countTasks({ jobId: 1 })).toBe(2);
       return again.body.job.state;
     };
-    expect(await replayed()).toBe("pending");
+    expect(await replayed()).toBe("queued");
     // The same tasks, written differently.
     expect((await append(c, "b", [{ resources: { cores: 2 }, env: { B: "2", A: "1" }, command: "./sim 0" }, { command: "./sim 1", env: {} }])).status).toBe(200);
     await close(c);
-    expect(await replayed()).toBe("pending");
+    expect(await replayed()).toBe("queued");
     await c.api("alice", "POST", "/api/jobs/1/cancel");
     expect(await replayed()).toBe("cancelled");
     // An id counts within its job only.
@@ -182,7 +187,7 @@ describe("open jobs", () => {
       expect([201, 409]).toContain(added.status);
       // Accepted tasks still run after the close; a refused batch leaves an empty, finished job.
       expect(await get(c, jobId)).toMatchObject(
-        added.status === 201 ? { state: "pending", acceptsTasks: false, taskCounts: { pending: 50 } } : { state: "succeeded", acceptsTasks: false, taskCounts: {} },
+        added.status === 201 ? { state: "queued", acceptsTasks: false, taskCounts: { queued: 50 } } : { state: "succeeded", acceptsTasks: false, taskCounts: {} },
       );
     }
     expect(outcomes).toEqual(new Set([201, 409])); // both happened
@@ -209,6 +214,7 @@ describe("open jobs", () => {
     await open(c);
     expect((await close(c)).body.state).toBe("succeeded"); // never had a task
     await c.api("alice", "POST", "/api/jobs", { ...job(1), open: true });
+    c.enqueue(2, "m1");
     await c.slaim.dispatcher.settled();
     c.executor.finish(dir("1-0", 2), 1);
     await c.tick();
@@ -250,8 +256,8 @@ describe("open jobs", () => {
       expect(refused.body.error).toContain("at least one task");
     }
     const { body: fixed } = await c.api("alice", "POST", "/api/jobs", job(1));
-    expect(fixed).toMatchObject({ state: "pending", acceptsTasks: false });
-    expect(await close(c)).toMatchObject({ status: 200, body: { state: "pending", taskCounts: { pending: 1 } } });
+    expect(fixed).toMatchObject({ state: "queued", acceptsTasks: false });
+    expect(await close(c)).toMatchObject({ status: 200, body: { state: "queued", taskCounts: { queued: 1 } } });
   });
 
   it("holds an open job's batches until it is started", async () => {
@@ -261,7 +267,9 @@ describe("open jobs", () => {
     expect((await append(c, "b1", tasks("./sim 0"))).body.job.state).toBe("held");
     await c.tick();
     expect((await close(c)).body.state).toBe("held"); // closing does not start it
-    expect((await c.api("alice", "POST", "/api/jobs/1/start")).body.state).toBe("running");
+    expect((await c.api("alice", "POST", "/api/jobs/1/start")).body.state).toBe("queued");
+    c.enqueue(1, "m1");
+    expect((await get(c)).state).toBe("running");
   });
 
   it("takes JSON Lines, as submitting a job does", async () => {
@@ -284,18 +292,21 @@ describe("open jobs", () => {
 
 /** Jobs of every kind, by acceptance, hold and cancellation, with tasks in every mix of states. */
 function everyKindOfJob(store: Store): void {
-  for (const acceptsTasks of [true, false]) for (const held of [true, false]) for (const cancelled of [true, false]) for (let mix = 0; mix < 32; mix++) {
+  const fit = { cores: 1, memoryMb: 1, gpus: 0, diskMb: 0 };
+  for (const acceptsTasks of [true, false]) for (const held of [true, false]) for (const cancelled of [true, false]) for (let mix = 0; mix < 64; mix++) {
     const jobId = store.createJob({
-      user: "alice", name: "", intent: "", priority: 0, os: null, arch: null, labels: [], token: `t${acceptsTasks}${held}${cancelled}${mix}`, held, acceptsTasks,
-      tasks: ["pending", "running", "succeeded", "failed", "cancelled"].filter((_, bit) => mix & (1 << bit)).map((command) => ({ command, env: {}, fingerprint: command, cores: 1, memoryMb: 1, gpus: 0, diskMb: 0 })),
+      user: "alice", name: "", intent: "", os: null, arch: null, labels: [], token: `t${acceptsTasks}${held}${cancelled}${mix}`, held, acceptsTasks,
+      tasks: ["queued", "pending", "running", "succeeded", "failed", "cancelled"].filter((_, bit) => mix & (1 << bit)).map((command) => ({ command, env: {}, fingerprint: command, cores: 1, memoryMb: 1, gpus: 0, diskMb: 0 })),
     });
-    for (const t of store.listTasks({ jobId, limit: 5 })) {
-      if (t.command === "pending") continue;
+    for (const t of store.listTasks({ jobId, limit: 6 })) {
+      if (t.command === "queued") continue;
       if (t.command === "cancelled") {
         store.cancelTask(t.id);
         continue;
       }
-      store.placeTask(t.id, "m1");
+      store.enqueue({ machine: "m1", jobId, count: 1, firstIndex: t.idx, lastIndex: t.idx, fit });
+      if (t.command === "pending") continue;
+      store.startTask(t.id);
       if (t.command !== "running") store.finishTask(t.id, t.command === "failed" ? 1 : 0);
     }
     if (cancelled) store.cancelJob(jobId);
@@ -306,8 +317,8 @@ it("the state filters and counts agree with each job's own state, for every kind
   const store = testCluster().slaim.store;
   everyKindOfJob(store);
   const all = store.listJobs({ limit: 1000 });
-  expect(all).toHaveLength(256);
-  const unfinished = ["idle", "held", "pending", "running"];
+  expect(all).toHaveLength(512);
+  const unfinished = ["idle", "held", "queued", "pending", "running"];
   for (const state of JOB_FILTER_STATES) {
     const expected = all.filter((j) =>
       state === "unfinished" ? unfinished.includes(j.state)
@@ -330,7 +341,10 @@ it("the state filters and counts agree with each job's own state, for every kind
   // Idle: open, not cancelled, nothing waiting or running, whether held or with failures.
   const idle = all.filter((j) => j.state === "idle");
   expect(idle).toHaveLength(16);
-  expect(idle.every((j) => j.acceptsTasks && !j.taskCounts.pending && !j.taskCounts.running)).toBe(true);
+  expect(idle.every((j) => j.acceptsTasks && !j.taskCounts.queued && !j.taskCounts.pending && !j.taskCounts.running)).toBe(true);
+  // Held: only while nothing of it is in a machine's queue or running.
+  expect(all.filter((j) => j.state === "held").every((j) => j.held && j.taskCounts.queued && !j.taskCounts.pending && !j.taskCounts.running)).toBe(true);
+  expect(all.filter((j) => j.state === "pending").every((j) => j.taskCounts.pending && !j.taskCounts.running)).toBe(true);
 });
 
 describe("long waits of open jobs", () => {
@@ -340,18 +354,23 @@ describe("long waits of open jobs", () => {
   const pause = (ms: number) => vi.setSystemTime(Date.now() + ms);
   const waiting = (c: TestCluster) => c.slaim.store.waitingJobs(10);
 
-  it("does not count the time a job was idle", async () => {
+  it("does not count the time a job was idle, nor the time it waited in the global queue", async () => {
     const c = testCluster();
     await c.addMachine("m1");
     await open(c, { tasks: tasks("./sim 0") });
+    c.enqueue(1, "m1");
     await c.slaim.dispatcher.settled();
     await finish(c, 1);
     await open(c); // and one that never had a task
     await c.api("admin", "POST", "/api/admin/machines/m1/drain");
     pause(60);
-    const before = Date.now();
     await append(c, "b", tasks("./sim 1"));
     await append(c, "b", tasks("./sim 1"), "alice", 2);
+    pause(60);
+    expect(c.slaim.store.takeLongWaitingJobs(50)).toEqual([]);
+    const before = Date.now();
+    c.enqueue(1, "m1");
+    c.enqueue(2, "m1");
     expect(c.slaim.store.takeLongWaitingJobs(50)).toEqual([]);
     pause(60);
     expect(c.slaim.store.takeLongWaitingJobs(50)).toEqual([1, 2]);
@@ -362,39 +381,50 @@ describe("long waits of open jobs", () => {
     const c = testCluster();
     await c.addMachine("m1", { cores: 1 });
     await open(c, { tasks: tasks("./sim 0") });
+    c.enqueue(1, "m1");
     await c.slaim.dispatcher.settled();
     pause(60);
     await append(c, "b", tasks("./sim 1"));
+    c.enqueue(1, "m1");
     expect(c.slaim.store.takeLongWaitingJobs(50)).toEqual([]);
   });
 
   it("is not put off by tasks added while others wait", async () => {
     const c = testCluster();
+    await c.addMachine("m1");
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain");
     await open(c);
     await append(c, "b0", tasks("./sim 0"));
+    c.enqueue(1, "m1");
     const since = c.slaim.store.getJob(1)!.waitingSince;
     for (let i = 1; i <= 4; i++) {
       pause(15);
       await append(c, `b${i}`, tasks(`./sim ${i}`));
+      c.enqueue(1, "m1");
     }
     expect(c.slaim.store.takeLongWaitingJobs(50)).toEqual([1]);
     expect(waiting(c)).toMatchObject([{ jobId: 1, since, waiting: 5 }]);
     // Reported, it stays listed when more are added.
     await append(c, "b5", tasks("./sim 5"));
+    c.enqueue(1, "m1");
     expect(waiting(c)).toMatchObject([{ jobId: 1, since, waiting: 6 }]);
   });
 
   it("no longer lists a job that was reported, became idle and waits again", async () => {
     const c = testCluster();
+    await c.addMachine("m1", { cores: 1 });
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain");
     await open(c, { tasks: tasks("./sim 0") });
+    c.enqueue(1, "m1");
     pause(10);
     expect(c.slaim.store.takeLongWaitingJobs(5)).toEqual([1]);
-    await c.addMachine("m1", { cores: 1 });
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain", { draining: false });
     await c.tick();
     await finish(c, 1);
     expect(waiting(c)).toEqual([]);
     await c.api("admin", "POST", "/api/admin/machines/m1/drain");
     await append(c, "b", tasks("./sim 1"));
+    c.enqueue(1, "m1");
     expect(waiting(c)).toEqual([]);
   });
 });

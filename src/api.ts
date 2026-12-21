@@ -12,13 +12,14 @@ import type { LanguageModel } from "ai";
 import { z } from "zod";
 import { newSecret, type Auth } from "./auth.ts";
 import { GITHUB_LOGIN, type Config } from "./config.ts";
-import { JOB_FILTER_STATES, SESSION_STATES, UNFINISHED_STATES, contentHash, jobDir, runDir, userKey, type Job, type Machine, type NewTask, type Session, type Store, type User } from "./db.ts";
+import { JOB_FILTER_STATES, SESSION_STATES, TASK_STATES, UNFINISHED_STATES, contentHash, jobDir, runDir, userKey, type Job, type Machine, type NewTask, type Session, type Store, type User } from "./db.ts";
 import { targetOf, usageInput, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
 import { joinScript } from "./join.ts";
 import type { Monitor } from "./monitor.ts";
 import type { PolicyEngine } from "./policy/engine.ts";
+import { cancelJob, emitRequeued } from "./policy/events.ts";
 import { testModel } from "./policy/model.ts";
 import type { Redact } from "./policy/redact.ts";
 import { fingerprint, learntMemory } from "./scheduler.ts";
@@ -71,7 +72,6 @@ const taskSchema = z.strictObject({
 const jobSchema = z.strictObject({
   name: z.string().max(200).default(""),
   intent: z.string().max(4000).default(""),
-  priority: z.number().int().min(-100).max(100).default(0),
   /** For the tasks that do not say otherwise. */
   resources: resourcesSchema.default({}),
   constraints: z
@@ -117,7 +117,6 @@ const machineSchema = z.strictObject({
   sshUser: sshUserSchema.optional(),
   workDir: workDirSchema.optional(),
   labels: z.array(z.string().regex(/^[\w.-]+$/)).default([]),
-  preference: z.number().int().min(-100).max(100).default(0),
   capCores: z.number().positive().optional(),
   capMemoryMb: z.number().positive().optional(),
   capGpus: z.number().int().min(0).optional(),
@@ -169,8 +168,6 @@ const limit = (c: Context, fallback: number) => {
   if (!Number.isInteger(n)) throw new HTTPException(400, { message: "limit must be a whole number" });
   return Math.min(Math.max(n || fallback, 1), 10_000);
 };
-
-const TASK_STATES = ["pending", "running", "succeeded", "failed", "lost", "cancelled"] as const;
 
 /** A filter that is either left out or `true`. */
 const onlyTrue = z.literal("true").transform(() => true).optional();
@@ -332,7 +329,6 @@ export function createApi(ctx: ApiContext): Hono<Env> {
         name: j.name,
         intent: j.intent.trim(),
         tokenName: c.get("tokenName"),
-        priority: j.priority,
         os: j.constraints.os ?? null,
         arch: j.constraints.arch ?? null,
         labels: j.constraints.labels,
@@ -345,7 +341,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       policy.emit(store.jobSubmitted(store.getJob(jobId)!));
       return jobId;
     });
-    dispatcher.schedule();
+    // Its tasks are in the global queue: nothing can start before the agent puts them in a machine's queue, which asks for a pass.
     return c.json(store.getJobSummary(jobId), 201);
   });
 
@@ -377,10 +373,13 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     c.header("X-Total-Count", String(store.countTasks(filter)));
     return c.json(store.listTasks({ ...filter, order: sort, limit: limit(c, 1000) }));
   });
-  /** Releases a job that was submitted with `hold`. */
+  /** Starts a job that was submitted with `hold`: its tasks may now be put in machines' queues. */
   app.post("/api/jobs/:id/start", (c) => {
-    store.releaseJob(ownJob(c).id);
-    dispatcher.schedule();
+    const job = ownJob(c);
+    store.transaction(() => {
+      const tasks = store.startJob(job.id);
+      if (tasks) policy.emit({ type: "tasks_queued", jobId: job.id, tasks });
+    });
     return c.json(store.getJobSummary(id(c)));
   });
   /**
@@ -390,12 +389,16 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.post("/api/jobs/:id/tasks", async (c) => {
     const job = ownJob(c);
     const { batchId, tasks } = parse(batchSchema, await bodyWithTasks(c));
-    const result = store.appendTasks(job.id, batchId, contentHash(tasks), (defaults) => newTasks(tasks, defaults));
+    const result = store.transaction(() => {
+      const result = store.appendTasks(job.id, batchId, contentHash(tasks), (defaults) => newTasks(tasks, defaults));
+      // Those of a held job wait for its start, which tells the agent of them all.
+      if (result.outcome === "added" && !store.getJob(job.id)!.held) policy.emit({ type: "tasks_queued", jobId: job.id, tasks: result.batch.count });
+      return result;
+    });
     if (result.outcome === "conflict") throw new HTTPException(409, { message: `batch ${batchId} was already added with other tasks` });
     if (result.outcome === "refused") {
       throw new HTTPException(409, { message: "the job takes no more tasks: it was closed or cancelled, or not submitted as open" });
     }
-    if (result.outcome === "added") dispatcher.schedule();
     return c.json({ batch: result.batch, job: store.getJobSummary(job.id) }, result.outcome === "added" ? 201 : 200);
   });
   /** Ends an open job's intake; what it has still runs. Without effect on other jobs. */
@@ -404,7 +407,8 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     return c.json(store.getJobSummary(id(c)));
   });
   app.post("/api/jobs/:id/cancel", async (c) => {
-    store.cancelJob(ownJob(c).id);
+    const job = ownJob(c);
+    cancelJob(store, (e) => policy.emit(e), job.id);
     // Carries out the kills right away rather than with the next periodic
     // polls, and gives the freed resources to other tasks.
     void monitor.requestTick().catch((e) => console.error(e));
@@ -459,8 +463,16 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const task = store.getTask(id(c));
     if (!task) throw new HTTPException(404, { message: "no such task" });
     requireOwner(c, store.getJob(task.jobId)!);
+    const cancelled = store.transaction(() => {
+      const before = store.cancelTask(task.id);
+      if (before) {
+        const machine = before.state === "queued" ? null : before.machine;
+        policy.emit({ type: "tasks_finished", jobId: task.jobId, machine, succeeded: 0, failed: 0, cancelled: 1 });
+      }
+      return before;
+    });
     // Kills it and reuses its resources right away, as when a job is cancelled.
-    if (store.cancelTask(task.id)) void monitor.requestTick().catch((e) => console.error(e));
+    if (cancelled) void monitor.requestTick().catch((e) => console.error(e));
     return c.json(store.getTask(task.id));
   });
 
@@ -468,8 +480,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   const taskLocation = (c: Context) => {
     const task = store.getTask(id(c));
     if (!task) throw new HTTPException(404, { message: "no such task" });
-    const machine = task.machine ? store.getMachine(task.machine) : undefined;
-    if (!machine) throw new HTTPException(404, { message: "the task has no files: it has not run, or its machine was removed" });
+    // A pending task's machine is the one in whose queue it waits.
+    const machine = task.machine && task.state !== "pending" ? store.getMachine(task.machine) : undefined;
+    if (!machine) throw new HTTPException(404, { message: "the task has no files: it has not started, or its machine was removed" });
     return { target: targetOf(machine), dir: runDir(store.getJob(task.jobId)!, task) };
   };
   const reach = async <T>(what: Promise<T>): Promise<T> =>
@@ -506,7 +519,6 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const { hours } = query(c, z.object({ hours: z.coerce.number().positive().max(24 * 7).default(24) }));
     return c.json(store.usageHistory(Date.now() - hours * 3_600_000));
   });
-  app.get("/api/reservations", (c) => c.json(store.activeReservations()));
   app.get("/api/params", (c) => c.json(store.getParams()));
 
   /**
@@ -514,7 +526,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
    * memory; `mismatch` marks the large differences. `scheduledMb` is what the
    * scheduler books right now, by its own rule, for such a task whose
    * arguments have not been measured (one whose have is booked by its own
-   * peak); it is null for a group with no waiting or running task.
+   * peak); it is null for a group with no queued, pending or running task.
    */
   app.get("/api/memory", (c) => {
     // What the scheduler knows of the listed groups, also those that only wait:
@@ -664,7 +676,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     store.transaction(() => {
       const before = store.getGlobalNote();
       if (expected !== before) {
-        throw new HTTPException(409, { message: "the global note was changed meanwhile, by someone else or the policy agent: look at it again" });
+        throw new HTTPException(409, { message: "the global note was changed meanwhile, by someone else or the policy agent: look at it again." });
       }
       if (note === before) return;
       store.setGlobalNote(note);
@@ -705,7 +717,6 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       }
       settings.update(section, changes, user);
       policy.settingsChanged();
-      dispatcher.schedule(); // its holds apply only while it is on
     } else {
       settings.update(section, changes, user);
       if (section === "monitor") monitor.rearm();
@@ -727,18 +738,13 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.put("/api/admin/users/:login", async (c) => {
     const login = c.req.param("login");
     if (!GITHUB_LOGIN.test(login)) throw new HTTPException(400, { message: "not a GitHub username" });
-    const body = parse(
-      z.strictObject({ isAdmin: z.boolean().optional(), quotaCores: z.number().positive().nullable().optional() }),
-      await json(c),
-    );
+    const body = parse(z.strictObject({ isAdmin: z.boolean().optional() }), await json(c));
     const existing = store.getUser(login);
     if (existing?.isAdmin && body.isAdmin === false && store.countAdmins() === 1) {
       throw new HTTPException(409, { message: "the last admin cannot be demoted" });
     }
     // Without a role, an existing user keeps theirs: adding a user again changes nothing.
     store.upsertUser(existing?.login ?? login, body.isAdmin ?? existing?.isAdmin ?? false);
-    if (body.quotaCores !== undefined) store.setUserQuota(existing?.login ?? login, body.quotaCores);
-    dispatcher.schedule();
     return c.json(store.getUser(login));
   });
   app.delete("/api/admin/users/:login", (c) => {
@@ -777,24 +783,30 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       sshUser: m.sshUser ?? defaults.user,
       workDir: m.workDir ?? defaults.workDir,
       labels: m.labels,
-      preference: m.preference,
       capCores: m.capCores ?? null,
       capMemoryMb: m.capMemoryMb ?? null,
       capGpus: m.capGpus ?? null,
     });
     const probed = await probe(store.getMachine(m.name)!);
+    monitor.announceMachines();
     dispatcher.schedule();
     return c.json(machineView(probed), 201);
   });
   app.post("/api/admin/machines/:name/probe", async (c) => {
     const probed = await probe(machine(c));
+    monitor.announceMachines();
     dispatcher.schedule();
     return c.json(machineView(probed));
   });
-  /** Draining: no new tasks are placed; running ones finish. `{"draining": false}` undoes it. */
+  /**
+   * Draining: the machine starts nothing new from its queue, whose tasks stay
+   * there until the policy agent takes them back; running ones finish.
+   * `{"draining": false}` undoes it.
+   */
   app.post("/api/admin/machines/:name/drain", async (c) => {
     const { draining } = parse(z.object({ draining: z.boolean().default(true) }), await json(c).catch(() => ({})));
     store.updateMachine(machine(c).name, { draining });
+    monitor.announceMachines();
     dispatcher.schedule();
     return c.json(machineView(machine(c)));
   });
@@ -804,19 +816,13 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     store.transaction(() => {
       const m = machine(c);
       if (expected !== m.note) {
-        throw new HTTPException(409, { message: `the note on ${m.name} was changed meanwhile, by someone else or the policy agent: look at it again` });
+        throw new HTTPException(409, { message: `the note on ${m.name} was changed meanwhile, by someone else or the policy agent: look at it again.` });
       }
       if (note === m.note) return;
       store.updateMachine(m.name, { note });
       auditChanges(store, c.get("user").login, `machines.${m.name}`, { note: m.note }, { note });
       policy.emit({ type: "machine_note_changed", machine: m.name });
     });
-    return c.json(machineView(machine(c)));
-  });
-  /** Machines with a higher preference are used first. */
-  app.post("/api/admin/machines/:name/preference", async (c) => {
-    const { preference } = parse(z.object({ preference: z.number().int().min(-100).max(100) }), await json(c));
-    store.updateMachine(machine(c).name, { preference });
     return c.json(machineView(machine(c)));
   });
   /**
@@ -850,9 +856,10 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     return c.json(machineView(machine(c)));
   });
   /**
-   * Removes a drained machine. Not while slaim still has to kill cancelled
-   * or requeued tasks there, which needs the machine to answer once more;
-   * `?force=true` gives those up, for a machine that is gone for good.
+   * Removes a drained machine; the tasks in its queue go back to the global
+   * queue. Not while slaim still has to kill cancelled or lost tasks there,
+   * which needs the machine to answer once more; `?force=true` gives those
+   * up, for a machine that is gone for good.
    */
   app.delete("/api/admin/machines/:name", (c) => {
     const m = machine(c);
@@ -862,10 +869,14 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const unfinished = store.pendingKills(m.name).length + dispatcher.startingOn(m.name);
     if (unfinished > 0 && c.req.query("force") !== "true") {
       throw new HTTPException(409, {
-        message: `${unfinished} cancelled or requeued tasks may still be running on the machine; slaim kills them when it next reaches it. Wait, or remove with ?force=true if the machine is gone for good.`,
+        message: `${unfinished} cancelled or lost tasks may still be running on the machine; slaim kills them when it next reaches it. Wait, or remove with ?force=true if the machine is gone for good.`,
       });
     }
-    store.deleteMachine(m.name);
+    store.transaction(() => {
+      // Its pending tasks are back in the global queue, for the agent to place anew.
+      emitRequeued((e) => policy.emit(e), store.deleteMachine(m.name));
+      policy.emit({ type: "machine_changed", machine: m.name, status: "removed" });
+    });
     return c.json({ ok: true });
   });
 

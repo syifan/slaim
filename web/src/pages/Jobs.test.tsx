@@ -6,16 +6,16 @@ import type { Job, User } from "../api/types.ts";
 import { fakeFetch, renderApp } from "../test/render.tsx";
 import { Jobs } from "./Jobs.tsx";
 
-const me: User = { login: "me", isAdmin: false, quotaCores: null, createdAt: 0 };
+const me: User = { login: "me", isAdmin: false, createdAt: 0 };
 const two = { cores: 2, memoryMb: 4096, gpus: 0, diskMb: 0 };
 const job = (id: number, user: string, state: Job["state"], name: string): Job => ({
-  id, user, name, sessionId: id + 100, state, intent: "", priority: 0, taskResources: { min: two, max: two }, coresInUse: state === "running" ? 6 : 0, os: null, arch: null, labels: [],
-  held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, agentHold: null, machines: null, machinesReason: null, messages: 0, awaitingReply: false, createdAt: 1_800_000_000_000, taskCounts: { [state === "held" ? "pending" : state]: 3 },
+  id, user, name, sessionId: id + 100, state, intent: "", taskResources: { min: two, max: two }, coresInUse: state === "running" ? 6 : 0, os: null, arch: null, labels: [],
+  held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, pendingOn: state === "pending" ? [{ machine: "m1", tasks: 3 }] : [], messages: 0, awaitingReply: false, createdAt: 1_800_000_000_000, taskCounts: { [state === "held" ? "queued" : state]: 3 },
 });
 const mine = job(1, "me", "running", "fir sweep");
 const theirs = job(2, "alice", "succeeded", "training");
 
-const counts = { idle: 0, held: 0, pending: 0, running: 1, unfinished: 1, succeeded: 1, failed: 0, cancelled: 0, finished: 1, failures: 0 };
+const counts = { idle: 0, held: 0, queued: 0, pending: 0, running: 1, unfinished: 1, succeeded: 1, failed: 0, cancelled: 0, finished: 1, failures: 0 };
 
 function serve(extra: Parameters<typeof fakeFetch>[0] = {}) {
   const fetch = vi.fn(

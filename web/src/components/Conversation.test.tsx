@@ -6,7 +6,7 @@ import type { Message, Session, User } from "../api/types.ts";
 import { SessionDetail } from "../pages/SessionDetail.tsx";
 import { fakeFetch, renderApp } from "../test/render.tsx";
 
-const user = (login: string, isAdmin = false): User => ({ login, isAdmin, quotaCores: null, createdAt: 0 });
+const user = (login: string, isAdmin = false): User => ({ login, isAdmin, createdAt: 0 });
 const message = (id: number, m: Partial<Message>): Message => ({ id, sessionId: 5, author: "alice", token: null, text: `text ${id}`, question: false, runId: null, at: 1_800_000_000_000, ...m });
 const session = (r: Partial<Session> = {}): Session => ({
   id: 5, user: "alice", jobId: null, text: "keep off m1 at night", status: "open", resolution: null, runId: null, createdAt: 1_800_000_000_000, resolvedAt: null, endsAt: null, endedAt: null, endReason: null,

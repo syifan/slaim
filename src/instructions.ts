@@ -53,7 +53,6 @@ A task's command is a shell command line; this job needs no input files:
         "name": "hello",
         "intent": "urgent, paper deadline Friday",
         "resources": {"cores": 1, "memoryMb": 500, "gpus": 0, "diskMb": 100},
-        "priority": 0,
         "tasks": [
           {"command": "echo \\"task $SLAIM_TASK_INDEX says $GREETING\\" > result.txt", "env": {"GREETING": "hi"}},
           {"command": "uname -a > result.txt"}
@@ -72,9 +71,8 @@ A task's command is a shell command line; this job needs no input files:
   \`os\` is "linux" or "macos", \`arch\` is
   "x86_64" or "arm64", \`labels\` must all be present on the machine
   (see \`GET /api/machines\`).
-- \`priority\` is -100 to 100, default 0. Higher runs first.
 - \`intent\` is free text for slaim's policy agent, which decides when and
-  where the job may start: what matters about this job, e.g. "urgent, paper
+  where the job's tasks run: what matters about this job, e.g. "urgent, paper
   deadline Friday", "do not use marin-5 between 8 am and 10 pm" or "not
   before Monday". Write it as your user would say it, with
   the time zone if it is not the cluster's. Leave it out if
@@ -90,9 +88,11 @@ A task's command is a shell command line; this job needs no input files:
   (\`Content-Type: application/x-ndjson\`): the job object without \`tasks\`
   on the first line, then one task object per line.
 
-The response is the job, with its \`id\`. A new job first waits for the policy
-agent, which usually releases it soon; see section 4. (If
-\`GET /api/info\` says \`"agentEnabled": false\`, jobs start without it.)
+The response is the job, with its \`id\`. Its tasks wait in the global queue
+until the policy agent puts them in machines' queues, usually soon; see
+section 4. Without the agent the global queue does not move: if
+\`GET /api/info\` says \`"agentEnabled": false\`, new tasks stay in it until
+an admin sets the agent up. Tasks already in machines' queues still start.
 
 ### Adding tasks later
 
@@ -113,8 +113,8 @@ start with none:
     # 3. No more tasks will come.
     curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" "${url}/api/jobs/$JOB_ID/close"
 
-- A batch is added in full or not at all, and scheduled at once unless the
-  job is held, by you or by the policy agent. The response has \`batch\`, with
+- A batch is added in full or not at all, and its tasks join the global
+  queue at once, unless you hold the job. The response has \`batch\`, with
   \`batchId\`, \`firstIndex\` and \`count\`, and \`job\`, the job as
   \`GET /api/jobs/<id>\` gives it. Indices go on across batches: the batch's tasks
   are \`GET /api/jobs/<id>/tasks?offset=<firstIndex>&limit=<count>\`.
@@ -127,7 +127,7 @@ start with none:
   cancelled. Status 409 means that the id was used for other tasks, or that
   the job takes no more: it was closed or cancelled, or not submitted as
   open.
-- An open job without waiting or running tasks is \`idle\`: unfinished, but
+- An open job without queued, pending or running tasks is \`idle\`: unfinished, but
   it uses nothing. \`acceptsTasks\` in the job says whether it is open.
 - After closing, the job's remaining tasks still run, and it ends as
   succeeded, failed or cancelled as any other; an idle job ends at once. Closing twice does no
@@ -179,7 +179,7 @@ data) to the head as job inputs, and let each task pull what it needs:
 
    \`GET /api/jobs/<id>/inputs\` lists what is uploaded.
 
-3. Release the job:
+3. Start the job; its tasks join the global queue:
 
        curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" ${url}/api/jobs/<id>/start
 
@@ -197,34 +197,41 @@ have only standard tools: sh, curl, tar and the like.
 
 ## 4. Watch a job
 
-- \`GET /api/jobs/<id>\`: \`state\` (held, pending, running, idle, succeeded,
-  failed, cancelled), \`sessionId\` (its session, section 7), \`taskCounts\` by task state, \`taskResources\` (the
+Scheduling has two levels. A task is first \`queued\`, in the global queue.
+The policy agent moves tasks from there into machines' queues, where they
+are \`pending\`, and may take them back. Each machine starts the tasks in
+its queue in their order as they fit; a task that fits goes before one
+ahead of it that does not fit yet. Then a task is \`running\`, and at last
+\`succeeded\`, \`failed\` (non-zero exit) or \`cancelled\`. A running task
+whose machine became unreachable is queued again, for a new attempt; failed
+tasks are not retried (submit them again if you want).
+
+- \`GET /api/jobs/<id>\`: \`state\` (held, queued, pending, running, idle,
+  succeeded, failed, cancelled: held is your hold, queued that tasks wait
+  only in the global queue, pending that some wait in machines' queues),
+  \`sessionId\` (its session, section 7), \`taskCounts\` by task state,
+  \`pendingOn\` (the machines whose queues hold its pending tasks, with
+  how many), \`taskResources\` (the
   \`min\` and \`max\` any task declares; null without tasks), \`coresInUse\`
   and \`acceptsTasks\` (see "Adding tasks later").
-  \`agentHold\` is null unless the policy agent keeps the job's waiting tasks
-  from starting: an object with \`state\`, \`since\` and \`reason\`, where \`state\` is
-  "waiting" until the agent has first decided about the job, and "held" if it
-  decided to hold it. The job's own \`state\` goes on describing its tasks
-  (pending, but also running, idle, or held by you), so look at \`agentHold\`. There is
-  no need to submit it again: while the agent's model cannot be reached
-  (\`GET /api/agent/status\` says whether it is \`failing\`), new jobs wait.
-  \`machines\` lists the machines the agent allows, null for any, and
-  \`machinesReason\` says why. \`awaitingReply\` is true while the agent
+  There is no need to submit a job again because it waits: while the
+  agent's model cannot be reached (\`GET /api/agent/status\` says whether
+  it is \`failing\`), machines go on starting what is in their queues, and
+  the rest waits. \`awaitingReply\` is true while the agent
   waits for an answer to a question in the job's session (section 7).
 - \`GET /api/jobs/<id>/summary\`: counts by task state, finished tasks per
   10 minutes, an estimate of the time left, and failures grouped by exit code
   and the last line of stderr: the 20 largest groups, each with a \`key\`,
   and \`otherFailures\` counting the groups and failed tasks past those.
-- \`GET /api/jobs/<id>/tasks?state=failed&limit=1000&offset=0\`: the tasks.
-  Task states: pending, running, succeeded, failed (non-zero exit), lost
-  (the worker became unreachable; the task is run again automatically),
-  cancelled. Failed tasks are not retried; submit them again if you want.
-  A finished task has \`stderrTail\` (a text preview of its stderr: up to
+- \`GET /api/jobs/<id>/tasks?state=failed&limit=1000&offset=0\`: the tasks,
+  with \`state\` as above and \`machine\`: for a pending task the machine in
+  whose queue it waits, else where it runs or ran. A finished task has \`stderrTail\` (a text preview of its stderr: up to
   the last 500 bytes, decoded as UTF-8; null if stderr was empty or could
   not be read) and \`errorLine\` (the last line of that, or null); a failed one has \`failureKey\`.
   More filters: \`exitCode=<n>\`, \`failure=<key>\` (one failure group, by
-  its key from the summary), \`machine=<name>\` (tasks placed on that
-  machine), \`q=<text in the command or a machine's name>\`.
+  its key from the summary), \`machine=<name>\` (tasks pending
+  on, running on or finished on that machine), \`q=<text in the command or
+  a machine's name>\`.
 - \`GET /api/jobs?user=<login>&state=unfinished\`: jobs, newest first.
   \`state\` is a job state, or \`unfinished\`, \`finished\` or
   \`failures\` (has failed tasks). Also \`label=<label>\`, \`q=<id, or
@@ -235,7 +242,7 @@ have only standard tools: sh, curl, tar and the like.
 - \`POST /api/jobs/<id>/cancel\`: stops the job and kills its running tasks.
   They are told to terminate (SIGTERM); what ignores that is killed 5 s later.
 - \`POST /api/tasks/<taskId>/cancel\`: cancels one task of your job and
-  returns it. A waiting task will not run; a running one is killed. The rest
+  returns it. A queued or pending task will not run; a running one is killed. The rest
   of the job goes on, and an open job still takes batches. Repeating it does
   no harm, and a finished task stays as it is: read \`state\` in the
   response. A task that had just exited, but whose result slaim had not read
@@ -270,11 +277,13 @@ unfinished job you can also write in the job's session, section 7.)
       -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
       -d '{"text": "I need marin-3 exclusively until Friday 18:00 UTC for benchmarking"}'
 
-The text is the session's first message. The policy agent reads it and may hold, release, cancel or limit your jobs to
-some machines, change priorities, reserve a machine or set quotas. Say until
+The text is the session's first message. The policy agent reads it and
+decides which tasks go into which machine's queue, in what order, and when;
+it may take tasks back from a queue, or cancel jobs. Say until
 when a wish holds, if it ends; times are read in the cluster's time zone
-unless you name another. They are not exact: tasks may still start for a while
-after the time at which they should not, and then run to their end. \`GET /api/sessions/<id>\` shows \`status\` (open,
+unless you name another. They are not exact: the agent wakes itself at the
+time, and tasks already in a machine's queue can still start there after it,
+until the agent has changed that queue; a task that started runs to its end. \`GET /api/sessions/<id>\` shows \`status\` (open,
 done, declined, lasting, ended, withdrawn), \`resolution\` (the agent's answer) and \`agentChanges\` (what it
 changed, each with a reason). \`lasting\` means that what you asked for stays in force,
 also for jobs you submit later, until \`endsAt\` or, if that is null, until
@@ -369,8 +378,9 @@ Handle what it printed, then start it again with \`SEEN\` set to the last id.
 
 - \`GET /api/machines\`: machines with OS, arch, labels, size and current use.
   \`note\` is what the admins say about the machine, e.g. when it may be used;
-  while \`paused\` is not null, the policy agent lets no new tasks start there,
-  for the \`reason\` in it
+  \`queue\` is null or its pending \`tasks\`, the \`cores\` they declare and
+  \`since\`, when the oldest of them was put there; \`draining\` means that it
+  starts nothing more
 - \`GET /api/tasks?state=running\`: tasks across all jobs, newest first
 - \`GET /api/agent/runs?job=<jobId>\`: the policy agent's runs that were woken
   by an event about the job or changed something about it, newest first;
@@ -382,7 +392,7 @@ Handle what it printed, then start it again with \`SEEN\` set to the last id.
 - \`GET /api/memory\`: declared and observed memory by job, program and
   declared memory. \`scheduledMb\` is what is booked now for such a task with
   arguments that have not succeeded before
-- \`GET /api/reservations\`, \`GET /api/agent/runs\`
+- \`GET /api/agent/runs\`
 - \`GET /api/tokens\`, \`DELETE /api/tokens/<id>\`
 `;
 }

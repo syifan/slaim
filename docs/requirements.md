@@ -16,8 +16,8 @@ Items under **Deferred** are agreed to be left out of the first version.
   starts; slaim sends nothing by itself:
   users and their agents look at the API and the website.
 - **Admins** (one or more) manage the cluster and write scheduling policy in
-  natural language, in the global note or in sessions, e.g. "use the x86 machines before the arm64 ones" or
-  "user alice has higher priority this week".
+  natural language, in the global note, in machines' notes or in sessions, e.g. "use the x86 machines before the arm64 ones" or
+  "alice's jobs go first this week".
 - Identity is GitHub login through the **OAuth Device Flow** (as in
   `gh auth login`): the website shows a code, the user enters it at
   github.com/login/device. Device Flow needs only a public client ID, no
@@ -67,8 +67,8 @@ Items under **Deferred** are agreed to be left out of the first version.
 
 ## Jobs and tasks
 
-- A **job** is one submission, e.g. a sweep of 10,000 simulations. Priority,
-  constraints, intent text and input files belong to the job.
+- A **job** is one submission, e.g. a sweep of 10,000 simulations.
+  Constraints, intent text and input files belong to the job.
 - A **task** is one execution of one program inside a job. Tasks are the unit
   of scheduling and execution.
 - A job lists **every task explicitly** in JSON or JSONL: one entry per task
@@ -77,8 +77,8 @@ Items under **Deferred** are agreed to be left out of the first version.
 - A job has a **fixed size** unless it is submitted as **open**: its owner (or
   an admin) may then add tasks in batches until they close it, e.g. a
   dispatcher that picks later configurations from earlier results. An open
-  job may start without tasks, and is `idle` while it has none waiting or
-  running: unfinished, neither succeeded nor failed. Closing ends only the
+  job may start without tasks, and is `idle` while it has none queued,
+  pending or running: unfinished, neither succeeded nor failed. Closing ends only the
   intake: its remaining tasks still run, and a job with none left finishes at
   once (as succeeded if it never had any). Cancelling ends the intake too.
 - Each batch has an ID chosen by the client and is added in full or not at
@@ -94,9 +94,15 @@ Items under **Deferred** are agreed to be left out of the first version.
   machine sees all its GPUs and the program decides.
 - A job may carry free-text **intent** ("urgent, paper deadline Friday") for
   the policy agent.
-- Task states include pending, running, succeeded, failed (non-zero exit) and
-  lost (worker unreachable). Failed tasks are not retried; they are shown on
-  the website and returned by the API. Lost tasks are requeued.
+- Task states: `queued` (in the global queue), `pending` (in a machine's
+  queue), `running`, `succeeded`, `failed` (non-zero exit) and `cancelled`.
+  Failed tasks are not retried; they are shown on the website and returned
+  by the API. A running task whose machine becomes unreachable (or whose
+  process vanished, or that could not be started) is queued again for a new
+  attempt.
+- Job states: `held` (by its owner, until they start it), `queued`,
+  `pending`, `running`, `idle`, `succeeded`, `failed`, `cancelled`. A job's
+  page and the API say in which machines' queues its pending tasks are.
 - When a task exits, the head keeps a text preview of its stderr, read in the
   same poll that sees the exit: up to the last 500 bytes, decoded as UTF-8
   (bytes that are not valid UTF-8 are replaced), or null if stderr was empty
@@ -133,19 +139,53 @@ There is no shared file system and no automatic sync. slaim follows the
 
 ## Scheduling
 
-Two layers.
+Two levels. New tasks wait in a **global queue**. The policy agent moves
+them in bulk into **per-machine queues**; on each machine the deterministic
+dispatcher starts what fits. All policy is the agent's; the dispatcher keeps
+only to hardware safety.
 
-### Deterministic scheduler
+### Machines' queues
 
-- Runs on events: task finished, job submitted, tasks added, policy parameters changed.
-  New work starts as soon as resources free up.
+- A machine's queue is an ordered list of pending tasks. It has no size
+  limit: the agent keeps each machine supplied, and is woken whenever tasks
+  end.
+- The agent's tools, never raw SQL: **enqueue** (a job's queued tasks onto a
+  machine, a count in submission order, optionally within a range of
+  indices; several entries at once), **dequeue** (back to the global queue:
+  of a machine, a job or both, optionally a count from the end of a queue),
+  and **reorder** (a job's pending tasks to the front or the back of one
+  queue or all). Fast at 100,000 tasks, and each change is logged with its
+  reason. Each entry of an enqueue is its own transaction, with its own
+  outcome and log entry (the call's reason); a dequeue or reorder is one
+  transaction, logged per machine and job.
+- Enqueue refuses, with the reason, what can never run on the machine: a job
+  whose OS, architecture or labels it lacks, tasks that declare more cores,
+  memory or GPUs than the machine has (with an admin's caps), and a machine
+  not probed yet. Of a job's tasks, those that fit go in and the agent is
+  told how many do not. Tasks that merely do not fit now are accepted; free
+  disk changes, so it is checked only when a task is about to start. A job
+  its owner holds is refused until they start it.
+- The agent sees how long the pending tasks of each machine have waited.
+- An admin's **drain**: the machine starts nothing more; its pending tasks
+  stay in its queue until the agent takes them back.
+- An **unreachable** machine keeps its pending tasks; its running tasks go
+  back to the global queue, and the agent is told. A machine that is
+  removed gives its pending tasks back to the global queue.
+
+### Dispatcher
+
+- Runs on events: task finished, tasks put in a queue, machine probed,
+  settings changed. New work starts as soon as resources free up.
+- Goes through each machine's queue in order and starts every task that
+  fits: one that fits goes before one ahead of it that does not fit yet
+  (backfill).
 - Keeps a ledger per worker:
-  `available = capacity − Σ(scheduled usage of running tasks) − reservations`.
-- Scans pending tasks in priority order and places each one where it fits;
-  a lower-priority task may take resources a higher-priority task cannot use.
-- Before placing, checks the worker's measured load and free memory; if the
-  machine is actually full (e.g. someone uses it outside slaim), it places
-  nothing there.
+  `available = capacity − Σ(scheduled usage of running tasks)`.
+- Before starting a task, checks the worker's measured load and free memory;
+  if the machine is actually full (e.g. someone uses it outside slaim), it
+  starts nothing there.
+- Its parameters (slow start, memory margin, load factor) are hardware
+  safety, set by admins only.
 
 ### Memory learning
 
@@ -170,26 +210,26 @@ Two layers.
   but does not stand in for the peak of a run that succeeded.
 - **Slow start** (deterministic rule): when a program has no history,
   only a few tasks run first; once their peak memory is known, the scheduler
-  computes how many fit per machine and opens up. The policy agent may tune
-  the slow-start parameters and the margin.
+  computes how many fit per machine and opens up.
 - Large mismatches between declared and observed memory are shown on the
   website.
 
 ### Policy agent
 
-- Natural language is the source of truth: the global note, sessions and job
-  intents stay in their authors' words, and there is no schema for rules. An
-  LLM agent reads them with the cluster's state and decides which jobs may
-  start, when and on which machines. The scheduler only executes. The agent
-  decides about jobs, never about single tasks.
-- **New jobs wait** for the agent's first decision, without a time limit. It
-  releases, holds or cancels each; a run that leaves one of its new jobs
-  undecided has failed. This is apart from the user's own hold: a job starts
-  only if neither holds it back. Time spent waiting for the agent is not
-  reported as a long wait.
-- For a job it may also set the machines that tasks may start on, and the
-  priority. Holds and machine limits do not affect running tasks. Cancelling
-  kills them, and must name as its ground a session of the job's owner, a
+- Natural language is the source of truth: the global note, machines' notes,
+  sessions and job intents stay in their authors' words, and there is no
+  schema for rules. An LLM agent reads them with the cluster's state and
+  decides which tasks go into which machine's queue, in what order and when.
+  The dispatcher only executes. Rules of any shape ("only two cores between
+  18:00 and 06:00", "alice alone on m3 until Friday", "two thirds for bob")
+  are expressed by what the agent puts in the queues, and when.
+- **Every task waits** for the agent, without a time limit: nothing starts
+  that it has not put in a machine's queue. Without a key the global queue
+  does not move, while machines still start what is in their queues; there
+  is no fallback. Time spent in the global queue is not reported as a
+  long wait; time in a machine's queue is.
+- Taking tasks out of a queue does not affect running tasks. Cancelling a
+  job kills them, and must name as its ground a session of the job's owner, a
   message, the global note or the job's intent. The code checks that the ground
   exists, that a session is the owner's own and still counts, that a message was
   written in one of the owner's sessions, that the global note has not changed
@@ -202,9 +242,8 @@ Two layers.
   prompt or by asking for it, as a later message may change an intent or a
   session. The same holds for ending a lasting session. Whether its text calls for cancelling is the agent's judgment. After any cancel, the machine takes new
   tasks once the termination signal has been delivered; a process that ignores
-  it may overlap with its replacement until it is killed 5 s later. Further tools: machine
-  reservations (exclusive use for a time window), user quotas, slow-start
-  settings. It has no shell or file-system access.
+  it may overlap with its replacement until it is killed 5 s later. It has
+  no shell or file-system access.
 - **Sessions**: everything people and the agent say to each other is said in
   a session, all of them kept alike. Every job has one, opened by its intent;
   users, their agents and admins can start others for anything not tied to
@@ -248,28 +287,34 @@ Two layers.
   its note, what holds for the whole cluster in the global note. It may change
   a note itself only on the word of an admin, which it names and the code
   checks.
-- **Pausing a machine**: the agent can keep new tasks of everybody from
-  starting there until it resumes it. Running tasks finish. This is apart from
-  an admin's draining.
 - **Wake-ups**: for rules that depend on time the agent schedules when it is
-  to be woken next. One that was missed fires as soon as the head is up and
-  the agent on. Times are meant in the head's time zone unless the text says
-  otherwise. They are not exact: until the agent has answered a wake-up, tasks
-  of released jobs may start under the old settings, and then run to their
-  end.
-- While the agent is off, jobs start at once, and its holds, machine
-  limits and pauses are suspended until it is on again.
+  to be woken: once, at a time, or repeating at a time of day, every day or
+  on some weekdays. Cancelling a repeating one ends the series. Times are
+  meant in the head's time zone unless the text says otherwise; a repeating
+  one keeps to local time across daylight saving changes (a skipped time
+  fires when the clocks jump, a doubled one fires once). One that was missed
+  fires once as soon as the head is up and the agent on. They are not
+  exact: until the agent has answered a wake-up, tasks already in a
+  machine's queue may start there, and then run to their end.
+- While the agent is off, the global queue stands still: nothing more is put
+  in machines' queues, and machines go on starting what is in them. When it
+  is turned on, it is told about the jobs that came meanwhile. While its
+  attempts fail, placing tasks may be late; what an attempt put in or took
+  out of the queues holds at once, also if the attempt failed afterwards.
 - Each session's status, its messages and the agent's reasoning are
   queryable through the API.
 - Every change the agent makes is logged with a reason and shown on the
   website.
-- It is **event-triggered**, not periodic. A rule-based filter decides which
-  events wake it: new job or session, a message, end of a lasting session, an admin's
-  change of the global note or of a machine's note, a wake-up, task failure, reservation expiry, long-waiting jobs. Ordinary task completion
-  does not wake it.
+- It is **event-triggered**, not periodic. Every event wakes it: new job or
+  session, a message, end of a lasting session, an admin's change of the
+  global note or of a machine's note, a wake-up, tasks added to the global
+  queue, tasks that ended (succeeded, failed or cancelled), running tasks
+  lost, a machine's status changed (ready, draining, unreachable, error,
+  removed), long-waiting jobs.
 - Events are coalesced: at most one agent run at a time; events arriving
-  during a run are batched into the next run. They wait in the database until
-  a run that was given them succeeds.
+  during a run are batched into the next run. Events that count tasks add
+  up per kind, job and machine while they wait. They wait in the database
+  until a run that was given them succeeds.
 - A run has no time limit. A failed one is tried again for ever: three times
   with the main provider, then three times with the backup provider if one is
   set, then after a longer pause from the start. Each attempt learns what
@@ -292,8 +337,7 @@ Two layers.
   or removing the key, applies from the agent's next run; a run in progress
   finishes with the settings it started with, but removing the key stops it. Tests use a fake model.
   The backup provider has the same settings under the same rules.
-- The agent cannot change the admin console's settings other than the
-  scheduler parameters.
+- The agent cannot change the admin console's settings.
 
 ## Machines
 
@@ -310,8 +354,9 @@ Two layers.
   runs on it (drain it first); the machine is then probed again.
 - The head probes OS, arch, cores, memory, disk, GPUs and required tools, and
   marks the machine ready.
-- Removing a machine: mark it draining (no new tasks), wait for running tasks,
-  then remove.
+- Removing a machine: mark it draining (it starts nothing more from its
+  queue), wait for running tasks, then remove; its pending tasks go back to
+  the global queue.
 
 ## Website
 
@@ -320,25 +365,26 @@ Two layers.
 - Pages that stay usable at about 200 machines of 256 cores and 100,000
   tasks: nothing lists every task or every job at once.
   - **Cluster**: cores, memory and GPUs in use against capacity; machines in
-    service; tasks waiting; use per user; cores in use per user over the last
+    service; tasks in machines' queues and in the global queue; use per user; cores in use per user over the last
     24 hours (sampled every 5 minutes, kept 7 days); all machines as a
     heatmap; and what needs attention (machines down, jobs with failures,
     jobs that waited long, the policy agent's recent changes).
   - **Jobs**: a paged table, filtered by state group, user, label and text,
-    with each job's progress.
+    with each job's progress, and its pending and queued tasks and where
+    the pending ones are.
   - **Job**: counts by state, finished tasks over time, time left at the
     current rate, failures grouped by exit code and last line of stderr,
-    the machines it runs on, and a paged, filtered table of its tasks.
+    the machines it runs on, in which machines' queues its pending tasks
+    are, and a paged, filtered table of its tasks ("pending on m1").
   - **Machines**: a dense, sortable table of every machine's resources
-    (cores, memory, disk, GPUs) and use, its note, and whether the agent has
-    paused it.
+    (cores, memory, disk, GPUs) and use, its note, and its queue: pending
+    tasks, the cores they declare, and how long the oldest has waited.
   - A **Go to** box: a job, a task or a machine by its id or name.
 - A **policy agent log**: every run, with all that is on record about it, and
   whether the agent is failing; the global note; the sessions in force, with a
   way to withdraw them, and the agent's pending wake-ups. First comes what
-  waits for the reader's own reply. Each session has a page with its messages. A job's page shows whether the agent
-  holds it, since when and why, and the machines it is limited to, its
-  session, and links to the runs about it.
+  waits for the reader's own reply. Each session has a page with its messages. A job's page shows where its tasks
+  wait, its session, and links to the runs about it.
 - An **admin console**, for admins only, with a tab per area: users;
   scheduler parameters; the policy agent (the global note, and its
   model and API key, with a connection test); the monitor (poll interval,
@@ -362,9 +408,9 @@ Two layers.
 
 ## Deferred
 
-- Time limits and killing overdue tasks, and with them reservation-aware
-  backfill. Until then the scheduler places tasks greedily in priority order;
-  the policy agent can raise the priority of a job that waits too long.
+- Time limits and killing overdue tasks. Until then a machine starts its
+  queue's tasks greedily in order, with backfill; the policy agent can move
+  a job that waits too long to the front.
 - Enforcing memory limits where the OS supports it.
 - GPU index assignment.
 - Data retention: deleting old job data, or under disk pressure.

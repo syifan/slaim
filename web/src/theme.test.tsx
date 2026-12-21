@@ -73,7 +73,10 @@ test("every state has a mark: a dot in its tone's color, by a label in the page'
   }
   expect(rule(".state::before").background).toBe("var(--tone)");
 
-  const states = ["running", "succeeded", "pending", "held", "idle", "lost", "failed", "cancelled", "ready", "unprobed", "draining", "paused", "awaiting", "unreachable", "error", "open", "done", "declined", "enabled", "disabled", "over", "under"];
+  const states = [
+    "running", "succeeded", "queued", "pending", "held", "idle", "failed", "cancelled", "ready", "unprobed", "draining", "unreachable", "error",
+    "open", "done", "declined", "lasting", "ended", "withdrawn", "awaiting", "enabled", "disabled", "over", "under",
+  ];
   renderApp(<>{states.map((state) => <StateChip key={state} state={state} />)}</>);
   for (const state of states) {
     const mark = screen.getByText(state);

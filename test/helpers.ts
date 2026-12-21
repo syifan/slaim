@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { LanguageModel } from "ai";
 import { createSlaim, type Dependencies, type Slaim } from "../src/app.ts";
 import { parseConfig, type Config } from "../src/config.ts";
+import { admits, type NewJob, type Store, type Task } from "../src/db.ts";
 import { FakeExecutor } from "../src/executor/fake.ts";
 
 export interface TestCluster {
@@ -14,12 +15,49 @@ export interface TestCluster {
   /** Calls the API as `user` (logged in through dev mode) and returns status, parsed body and headers. */
   api(user: string | null, method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<{ status: number; body: any; headers: Headers }>;
   /** Registers a fake worker as a ready machine. */
+  /**
+   * Adds a machine through the API, as if the policy agent had been told of
+   * it already: no run is woken for it, so that a scripted model's answers
+   * go to the runs a test is about.
+   */
   addMachine(name: string, probe?: Parameters<FakeExecutor["addWorker"]>[1], extra?: Record<string, unknown>): Promise<void>;
   /** Polls the workers and schedules, then waits until task starts have been delivered. */
   tick(): Promise<void>;
+  /**
+   * Waits until the policy agent has nothing to do, the polls and the
+   * scheduling pass that its changes asked for have run, and the starts are
+   * delivered.
+   */
+  settle(): Promise<void>;
+  /**
+   * Puts up to `count` (by default all) queued tasks of a job in a machine's
+   * queue, as the policy agent does, and lets the dispatcher start what fits;
+   * returns how many. Without the agent nothing else does.
+   */
+  enqueue(jobId: number, machine: string, count?: number): number;
 }
 
 export const tempDir = () => mkdtempSync(join(tmpdir(), "slaim-test-"));
+
+const most = Number.MAX_SAFE_INTEGER;
+/** A machine's size that any task fits: for `Store.enqueue` in tests. */
+export const anySize = { cores: most, memoryMb: most, gpus: most, diskMb: most };
+
+/**
+ * A job of alice's for `Store.createJob`, which tells the policy agent
+ * nothing of it: `n` tasks `./x <i>` of 1 core and 100 MB.
+ */
+export const newJob = (n: number, over: Partial<NewJob> = {}): NewJob => ({
+  user: "alice", name: "", intent: "", os: null, arch: null, labels: [], token: "t", held: false,
+  tasks: Array.from({ length: n }, (_, i) => ({ command: `./x ${i}`, env: {}, fingerprint: "./x _", cores: 1, memoryMb: 100, gpus: 0, diskMb: 0 })),
+  ...over,
+});
+
+/** Puts a queued task in a machine's queue and starts it there, in the database only: what the dispatcher does, without a worker. */
+export function startOn(store: Store, task: Pick<Task, "id" | "jobId" | "idx">, machine: string): void {
+  store.enqueue({ machine, jobId: task.jobId, count: 1, firstIndex: task.idx, lastIndex: task.idx, fit: anySize });
+  if (!store.startTask(task.id)) throw new Error(`task ${task.id} could not be started`);
+}
 
 /** A head with a fake executor; users `admin` (admin), `alice` and `bob` exist. */
 export function testCluster(
@@ -82,12 +120,29 @@ export function testCluster(
     api,
     async addMachine(name, probe, extra = {}) {
       executor.addWorker(name, probe);
-      const res = await api("admin", "POST", "/api/admin/machines", { name, ...extra });
-      if (res.status !== 201 || res.body.status !== "ready") throw new Error(`adding ${name} failed: ${JSON.stringify(res.body)}`);
+      const announce = slaim.monitor.announceMachines;
+      slaim.monitor.announceMachines = () => void slaim.store.machineChanges();
+      try {
+        const res = await api("admin", "POST", "/api/admin/machines", { name, ...extra });
+        if (res.status !== 201 || res.body.status !== "ready") throw new Error(`adding ${name} failed: ${JSON.stringify(res.body)}`);
+      } finally {
+        slaim.monitor.announceMachines = announce;
+      }
     },
     async tick() {
       await slaim.monitor.requestTick();
       await slaim.dispatcher.settled();
+    },
+    async settle() {
+      await slaim.policy.idle();
+      await slaim.monitor.settled();
+      await slaim.dispatcher.settled();
+    },
+    enqueue(jobId, machine, count = 1_000_000) {
+      const fit = admits(slaim.store.getMachine(machine)!);
+      const tasks = slaim.store.enqueue({ machine, jobId, count, fit });
+      slaim.dispatcher.schedule();
+      return tasks;
     },
   };
 }

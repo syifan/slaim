@@ -16,10 +16,6 @@ import {
 const machine = (name: string, over: Partial<MachineState> = {}): MachineState => ({
   name,
   schedulable: true,
-  os: "linux",
-  arch: "x86_64",
-  labels: [],
-  preference: 0,
   capacity: { cores: 8, memoryMb: 16000, gpus: 0, diskMb: 100_000 },
   cores: 8,
   load1: null,
@@ -29,16 +25,15 @@ const machine = (name: string, over: Partial<MachineState> = {}): MachineState =
 });
 
 let nextId = 1;
+/** A task in m1's queue unless `machine` says another. */
 const pending = (over: Partial<PendingTask> & { cores?: number; memoryMb?: number; gpus?: number } = {}): PendingTask => ({
-  machines: null,
+  machine: "m1",
   id: nextId++,
   jobId: 1,
   user: "alice",
   fingerprint: "./sim",
   commandKey: `key${nextId}`, // every task its own arguments
   declared: { cores: over.cores ?? 1, memoryMb: over.memoryMb ?? 1000, gpus: over.gpus ?? 0, diskMb: 0 },
-  priority: 0,
-  constraints: { os: null, arch: null, labels: [] },
   ...over,
 });
 
@@ -74,8 +69,6 @@ const input = (over: Partial<SchedulerInput>): SchedulerInput => ({
   machines: [machine("m1")],
   running: [],
   pending: [],
-  reservations: [],
-  quotaCores: new Map(),
   history: learnt({}, { "./sim": 100 }),
   params: DEFAULT_PARAMS,
   ...over,
@@ -119,102 +112,55 @@ describe("ledger", () => {
     expect(schedule(input({ pending: Array.from({ length: 5 }, () => pending({ memoryMb: 5000 })) }))).toHaveLength(3);
     expect(schedule(input({ pending: [pending({ gpus: 1 })] }))).toHaveLength(0);
     const gpuBox = machine("g1", { capacity: { cores: 8, memoryMb: 16000, gpus: 2, diskMb: 500 } });
-    expect(schedule(input({ machines: [gpuBox], pending: [pending({ gpus: 1 }), pending({ gpus: 1 }), pending({ gpus: 1 })] }))).toHaveLength(2);
-    const big = pending();
+    const gpuTask = () => pending({ machine: "g1", gpus: 1 });
+    expect(schedule(input({ machines: [gpuBox], pending: [gpuTask(), gpuTask(), gpuTask()] }))).toHaveLength(2);
+    const big = pending({ machine: "g1" });
     big.declared.diskMb = 600;
     expect(schedule(input({ machines: [gpuBox], pending: [big] }))).toHaveLength(0);
   });
 
-  it("spills over to the next machine", () => {
-    const placements = schedule(
-      input({ machines: [machine("m1"), machine("m2")], pending: Array.from({ length: 10 }, () => pending()) }),
-    );
+  it("starts a task only on the machine whose queue it is in", () => {
+    const machines = [machine("m1"), machine("m2")];
+    const placements = schedule(input({ machines, pending: Array.from({ length: 10 }, () => pending()) }));
     expect(on(placements, "m1")).toBe(8);
-    expect(on(placements, "m2")).toBe(2);
+    expect(on(placements, "m2")).toBe(0);
+    // A task in a queue of a machine the scheduler does not know of starts nowhere.
+    expect(schedule(input({ machines, pending: [pending({ machine: "gone" })] }))).toEqual([]);
   });
 });
 
-describe("priority", () => {
-  it("places higher-priority tasks first, then older jobs", () => {
-    const low = Array.from({ length: 8 }, () => pending({ jobId: 1, priority: 0 }));
-    const high = Array.from({ length: 6 }, () => pending({ jobId: 2, priority: 5 }));
-    const placed = new Set(schedule(input({ pending: [...low, ...high] })).map((p) => p.taskId));
-    expect(high.every((t) => placed.has(t.id))).toBe(true);
-    expect(low.filter((t) => placed.has(t.id))).toHaveLength(2);
-    // Same priority: the earlier job goes first.
-    const early = pending({ jobId: 3, cores: 8 });
-    const late = pending({ jobId: 4, cores: 8 });
-    expect(schedule(input({ pending: [late, early] }))).toEqual([{ taskId: early.id, machine: "m1" }]);
+describe("a machine's queue", () => {
+  it("starts in queue order, also across jobs", () => {
+    const first = Array.from({ length: 6 }, () => pending({ jobId: 2 }));
+    const second = Array.from({ length: 6 }, () => pending({ jobId: 1 }));
+    const placed = schedule(input({ pending: [...first, ...second] })).map((p) => p.taskId);
+    expect(placed).toEqual([...first, ...second.slice(0, 2)].map((t) => t.id));
   });
 
-  it("lets a lower-priority task use what a higher-priority task cannot", () => {
-    const wide = pending({ priority: 9, cores: 6 });
-    const narrow = pending({ priority: 0, cores: 2 });
+  it("lets a later task start where an earlier one does not fit yet (backfill)", () => {
+    const wide = pending({ cores: 6 });
+    const narrow = pending({ cores: 2 });
     const placements = schedule(input({ running: [running("m1", { cores: 4 })], pending: [wide, narrow] }));
     expect(placements).toEqual([{ taskId: narrow.id, machine: "m1" }]);
-  });
-});
-
-describe("constraints, draining, reservations, quotas", () => {
-  it("honours OS, architecture and labels", () => {
-    const machines = [machine("x86"), machine("mac", { os: "macos", arch: "arm64", labels: ["gpu", "fast"] })];
-    const place = (constraints: PendingTask["constraints"]) =>
-      schedule(input({ machines, pending: [pending({ constraints })] }))[0]?.machine;
-    expect(place({ os: "macos", arch: null, labels: [] })).toBe("mac");
-    expect(place({ os: null, arch: "arm64", labels: [] })).toBe("mac");
-    expect(place({ os: null, arch: null, labels: ["fast", "gpu"] })).toBe("mac");
-    expect(place({ os: "linux", arch: "arm64", labels: [] })).toBeUndefined();
-    expect(place({ os: null, arch: null, labels: ["nope"] })).toBeUndefined();
+    // Once there is room, the earlier one goes first.
+    expect(schedule(input({ pending: [wide, narrow] })).map((p) => p.taskId)).toEqual([wide.id, narrow.id]);
   });
 
-  it("uses machines in order of preference, then name", () => {
-    // "Use the x86 machines before the arm64 ones."
-    const machines = [machine("arm-a", { arch: "arm64" }), machine("x86-b", { preference: 10 }), machine("x86-a", { preference: 10 })];
-    const placements = schedule(input({ machines, pending: Array.from({ length: 18 }, () => pending()) }));
-    expect(placements.slice(0, 8).every((p) => p.machine === "x86-a")).toBe(true);
-    expect(placements.slice(8, 16).every((p) => p.machine === "x86-b")).toBe(true);
-    expect(placements.slice(16).map((p) => p.machine)).toEqual(["arm-a", "arm-a"]);
-    // A preferred machine that does not fit or match is passed over.
-    const arm = pending({ constraints: { os: null, arch: "arm64", labels: [] } });
-    expect(schedule(input({ machines, pending: [arm] }))).toEqual([{ taskId: arm.id, machine: "arm-a" }]);
+  it("backfills by memory too, and stops looking once the machine's cores are taken", () => {
+    const heavy = pending({ memoryMb: 15_000 });
+    const light = Array.from({ length: 3 }, () => pending({ memoryMb: 1000 }));
+    const placed = schedule(input({ running: [running("m1", { memoryMb: 2000 })], pending: [heavy, ...light] })).map((p) => p.taskId);
+    expect(placed).toEqual(light.map((t) => t.id));
+    const full = Array.from({ length: 100 }, () => pending());
+    expect(schedule(input({ running: [running("m1", { cores: 8 })], pending: full }))).toEqual([]);
   });
 
-  it("places nothing on machines that are draining or not ready", () => {
+  it("starts nothing on a machine that is draining or not ready; its queue waits", () => {
     const machines = [machine("m1", { schedulable: false }), machine("m2")];
-    const placements = schedule(input({ machines, pending: Array.from({ length: 10 }, () => pending()) }));
+    const tasks = [...Array.from({ length: 4 }, () => pending()), ...Array.from({ length: 4 }, () => pending({ machine: "m2" }))];
+    const placements = schedule(input({ machines, pending: tasks }));
     expect(on(placements, "m1")).toBe(0);
-    expect(on(placements, "m2")).toBe(8);
-  });
-
-  it("keeps a reserved machine for its holder while the window is open", () => {
-    const machines = [machine("m1"), machine("m2", { capacity: { cores: 1, memoryMb: 16000, gpus: 0, diskMb: 1000 } })];
-    const tasks = () => [pending({ user: "alice" }), pending({ user: "alice" }), pending({ user: "bob" }), pending({ user: "bob" })];
-    const open = { machine: "m1", user: "bob", startsAt: 0, endsAt: 2_000_000 };
-    let pendingTasks = tasks();
-    let placements = schedule(input({ machines, pending: pendingTasks, reservations: [open] }));
-    // alice only gets the single core of m2; bob has m1 to himself.
-    expect(placements).toEqual([
-      { taskId: pendingTasks[0]!.id, machine: "m2" },
-      { taskId: pendingTasks[2]!.id, machine: "m1" },
-      { taskId: pendingTasks[3]!.id, machine: "m1" },
-    ]);
-    // Before the window opens and after it closes, the reservation has no effect.
-    for (const r of [{ ...open, startsAt: 1_500_000 }, { ...open, endsAt: 1_000_000 }]) {
-      pendingTasks = tasks();
-      placements = schedule(input({ machines, pending: pendingTasks, reservations: [r] }));
-      expect(on(placements, "m1")).toBe(4);
-    }
-  });
-
-  it("holds a user to a core quota", () => {
-    const placements = schedule(
-      input({
-        running: [running("m1", { user: "alice", cores: 2 })],
-        pending: [...Array.from({ length: 4 }, () => pending({ user: "alice" })), pending({ user: "bob" })],
-        quotaCores: new Map([["alice", 4]]),
-      }),
-    );
-    expect(placements).toHaveLength(3); // two more for alice, one for bob
+    expect(on(placements, "m2")).toBe(4);
   });
 });
 
@@ -222,7 +168,8 @@ describe("measured load and memory", () => {
   it("skips a machine that is busy outside slaim", () => {
     const busy = machine("m1", { load1: 7.6, measuredAt: 999_000 });
     const idle = machine("m2", { load1: 0.2, measuredAt: 999_000 });
-    const placements = schedule(input({ machines: [busy, idle], pending: [pending(), pending()] }));
+    const tasks = [pending(), pending(), pending({ machine: "m2" }), pending({ machine: "m2" })];
+    const placements = schedule(input({ machines: [busy, idle], pending: tasks }));
     expect(on(placements, "m1")).toBe(0);
     expect(on(placements, "m2")).toBe(2);
   });
@@ -266,6 +213,13 @@ describe("memory learning", () => {
     // The parameter is tunable.
     const params = { ...DEFAULT_PARAMS, slowStartTasks: 4 };
     expect(schedule(input({ history: unknown, params, pending: Array.from({ length: 6 }, () => pending()) }))).toHaveLength(4);
+  });
+
+  it("slow start counts a program across machines", () => {
+    const machines = [machine("m1"), machine("m2")];
+    const tasks = [...Array.from({ length: 3 }, () => pending()), ...Array.from({ length: 3 }, () => pending({ machine: "m2" }))];
+    expect(schedule(input({ machines, history: unknown, pending: tasks })).map((p) => p.machine)).toEqual(["m1", "m1"]);
+    expect(schedule(input({ machines, history: unknown, running: [running("m1")], pending: tasks.slice(3) }))).toHaveLength(1);
   });
 
   it("slow start applies per command group, not per job", () => {
@@ -384,10 +338,9 @@ describe("memory of one program with different arguments", () => {
     expect(schedule(input({ history: learnt({ "1|./sim": 10 }), pending: tasks() }))).toHaveLength(6);
   });
 
-  it("places and counts against the quota what each task of a job declares", () => {
+  it("books what each task of a job declares", () => {
     const sizes = [6, 1, 4, 1].map((cores) => pending({ cores }));
-    const placed = (over: Partial<SchedulerInput>) => schedule(input({ pending: sizes, ...over })).map((p) => sizes.findIndex((t) => t.id === p.taskId));
-    expect(placed({})).toEqual([0, 1, 3]); // 6 + 1 + 1 of 8 cores
-    expect(placed({ quotaCores: new Map([["alice", 5]]) })).toEqual([1, 2]); // 1 + 4
+    const placed = schedule(input({ pending: sizes })).map((p) => sizes.findIndex((t) => t.id === p.taskId));
+    expect(placed).toEqual([0, 1, 3]); // 6 + 1 + 1 of 8 cores
   });
 });

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { FAILURE_GROUPS, USAGE_KEEP_MS, USAGE_SAMPLE_MS, commandKey, lastLine, type NewJob, type NewTask } from "../src/db.ts";
-import { dir, job, testCluster as baseCluster } from "./helpers.ts";
+import { anySize, dir, job, startOn, testCluster as baseCluster } from "./helpers.ts";
 
 /** A test cluster that starts all tasks of a new command at once, without the slow start. */
 const testCluster = (options: Parameters<typeof baseCluster>[0] = {}) => {
@@ -41,21 +41,26 @@ describe("paged and filtered lists", () => {
     await c.api("alice", "POST", "/api/jobs", job(2)); // 1: runs, then one task fails
     await c.api("alice", "POST", "/api/jobs", job(1, { hold: true })); // 2: held
     await c.api("alice", "POST", "/api/jobs", job(1, { resources: { cores: 2, memoryMb: 1000 } })); // 3: waits for two cores
+    c.enqueue(1, "m1");
+    c.enqueue(3, "m1");
     await c.slaim.dispatcher.settled();
     c.executor.finish(dir("1-0"), 1);
     c.executor.finish(dir("2-0"), 0);
     await c.tick(); // job 3 starts on the freed cores
-    await c.api("alice", "POST", "/api/jobs", job(1)); // 4: pending
+    await c.api("alice", "POST", "/api/jobs", job(1)); // 4: in the global queue
+    await c.api("alice", "POST", "/api/jobs", job(1)); // 5: in m1's queue
+    c.enqueue(5, "m1");
 
     const states = Object.fromEntries((await c.api("alice", "GET", "/api/jobs")).body.map((j: any) => [j.id, j.state]));
-    for (const state of ["running", "held", "pending", "failed", "succeeded"]) {
+    for (const state of ["running", "held", "queued", "pending", "failed", "succeeded"]) {
       const ids = (await c.api("alice", "GET", `/api/jobs?state=${state}`)).body.map((j: any) => j.id);
       expect(ids).toEqual(Object.keys(states).filter((id) => states[id] === state).map(Number).reverse());
     }
-    expect(states).toMatchObject({ 1: "failed", 2: "held", 3: "running", 4: "pending" });
+    expect(states).toMatchObject({ 1: "failed", 2: "held", 3: "running", 4: "queued", 5: "pending" });
     expect((await c.api("alice", "GET", "/api/jobs?state=failures")).body.map((j: any) => j.id)).toEqual([1]);
-    expect((await c.api("alice", "GET", "/api/jobs/counts")).body).toEqual({ unfinished: 3, running: 1, pending: 1, idle: 0, held: 1, failures: 1, finished: 1 });
-    expect((await c.api("alice", "GET", "/api/jobs/counts?user=bob")).body).toEqual({ unfinished: 0, running: 0, pending: 0, idle: 0, held: 0, failures: 0, finished: 0 });
+    expect((await c.api("alice", "GET", "/api/jobs/counts")).body).toEqual({ unfinished: 4, running: 1, pending: 1, queued: 1, idle: 0, held: 1, failures: 1, finished: 1 });
+    expect((await c.api("alice", "GET", "/api/jobs/counts?user=bob")).body).toEqual({ unfinished: 0, running: 0, pending: 0, queued: 0, idle: 0, held: 0, failures: 0, finished: 0 });
+    expect((await c.api("alice", "GET", "/api/jobs/5")).body.pendingOn).toEqual([{ machine: "m1", tasks: 1 }]);
   });
 
   it("filters tasks by their exact machine, apart from text in their commands", async () => {
@@ -66,15 +71,15 @@ describe("paged and filtered lists", () => {
       { command: "./sim", fingerprint: "./sim" },
     ]));
     const [a, b] = store.listTasks({ jobId: id, limit: 2 });
-    store.placeTask(a!.id, "m2");
-    store.placeTask(b!.id, "m1");
+    startOn(store, a!, "m2");
+    startOn(store, b!, "m1");
     const ids = async (query: string) => (await c.api("alice", "GET", `/api/jobs/${id}/tasks?${query}`)).body.map((t: any) => t.id);
     expect(await ids("machine=m1")).toEqual([b!.id]);
     expect(await ids("q=m1")).toEqual([a!.id, b!.id]); // free text: the command, or the machine
     // Free text matches part of a machine's name, on both routes; `machine` only the whole.
     const other = store.createJob(newJob([{ command: "./x", fingerprint: "./x" }]));
     const [x] = store.listTasks({ jobId: other, limit: 1 });
-    store.placeTask(x!.id, "epyc-031");
+    startOn(store, x!, "epyc-031");
     expect((await c.api("alice", "GET", `/api/jobs/${other}/tasks?q=PYC-03`)).body.map((t: any) => t.id)).toEqual([x!.id]);
     expect((await c.api("alice", "GET", "/api/tasks?q=pyc-03")).body.map((t: any) => t.id)).toEqual([x!.id]);
     expect((await c.api("alice", "GET", "/api/tasks?machine=pyc-03")).body).toEqual([]);
@@ -86,7 +91,7 @@ describe("paged and filtered lists", () => {
     const id = store.createJob(newJob([0, 1, 2].map((i) => ({ command: `x ${i}`, fingerprint: "x _" }))));
     const shared = "E".repeat(320);
     store.listTasks({ jobId: id, limit: 3 }).forEach((t, i) => {
-      store.placeTask(t.id, "m1");
+      startOn(store, t, "m1");
       store.finishTask(t.id, 1, `${shared} ${i === 2 ? "b" : "a"}\n`);
     });
     const groups = store.jobProgress(id)!.failureGroups;
@@ -106,14 +111,15 @@ describe("paged and filtered lists", () => {
 
   it("learns each command group's peak from its own finished tasks, among many groups in one job", () => {
     const store = testCluster().slaim.store;
-    // Every task its own command: half finished with a peak, half still waiting.
+    // Every task its own command: half finished with a peak, half waiting in a machine's queue.
     const tasks = Array.from({ length: 400 }, (_, i) => ({ command: `./c${i % 200}/run`, fingerprint: `./c${i % 200}/run` }));
     const id = store.createJob(newJob(tasks));
     for (const t of store.listTasks({ jobId: id, limit: 200 })) {
-      store.placeTask(t.id, "m1");
+      startOn(store, t, "m1");
       store.recordTaskPeak(t.id, 1000 + t.idx);
       store.finishTask(t.id, t.idx % 2);
     }
+    store.enqueue({ machine: "m1", jobId: id, count: 200, fit: anySize });
     const { programs, commands } = store.memoryHistory();
     expect(programs.sameJob.size).toBe(200);
     expect(programs.sameJob.get(`${id}|./c7/run`)).toEqual({ peakMb: 1007, overrun: 10.07 });
@@ -135,7 +141,7 @@ describe("paged and filtered lists", () => {
     const run = (tasks: [memoryMb: number, peakMb: number][]) => {
       const id = store.createJob(newJob(tasks.map(([memoryMb]) => ({ command: "./sim 1", fingerprint: "./sim _", memoryMb }))));
       store.listTasks({ jobId: id, limit: -1 }).forEach((t, i) => {
-        store.placeTask(t.id, "m1");
+        startOn(store, t, "m1");
         store.recordTaskPeak(t.id, tasks[i]![1]);
         store.finishTask(t.id, 0);
       });
@@ -146,6 +152,7 @@ describe("paged and filtered lists", () => {
     run([[8000, 6000], [10, 30], ...Array.from({ length: 18 }, (): [number, number] => [100, 50])]);
     vi.useRealTimers();
     const waiting = store.createJob(newJob([{ command: "./sim 1", fingerprint: "./sim _" }]));
+    store.enqueue({ machine: "m1", jobId: waiting, count: 1, fit: anySize });
     const { programs, commands } = store.memoryHistory();
     expect(programs.anyJob.get("./sim _")).toEqual({ peakMb: 6000, overrun: 3 });
     expect(commands.anyJob.get(commandKey("./sim 1", {}))).toBe(6000);
@@ -161,8 +168,8 @@ describe("paged and filtered lists", () => {
       { command: "c", fingerprint: "c", cores: 2, memoryMb: 1000 },
     ]));
     const [a, b] = store.listTasks({ jobId: id, limit: 3 });
-    store.placeTask(a!.id, "m1");
-    store.placeTask(b!.id, "m1");
+    startOn(store, a!, "m1");
+    startOn(store, b!, "m1");
     expect(store.getJobSummary(id)).toMatchObject({
       coresInUse: 5,
       taskResources: { min: { cores: 1, memoryMb: 500, gpus: 0, diskMb: 0 }, max: { cores: 4, memoryMb: 8000, gpus: 1, diskMb: 0 } },
@@ -184,6 +191,7 @@ describe("paged and filtered lists", () => {
     const c = testCluster();
     await c.addMachine("m1", { cores: 3 });
     await c.api("alice", "POST", "/api/jobs", job(5));
+    c.enqueue(1, "m1");
     await c.slaim.dispatcher.settled();
     c.executor.finish(dir("1-0"), 2, null, { stderr: "loading\nSegmentation fault\n" });
     c.executor.finish(dir("2-0"), 2, null, { stderr: "Segmentation fault\n" });
@@ -231,6 +239,8 @@ describe("job summary", () => {
     await c.addMachine("m1", { cores: 4 });
     await c.addMachine("m2", { cores: 2 });
     await c.api("alice", "POST", "/api/jobs", job(10));
+    c.enqueue(1, "m1", 6);
+    c.enqueue(1, "m2");
     await c.slaim.dispatcher.settled();
     const placed = c.slaim.store.listTasks({ jobId: 1, state: "running", limit: 10 });
     expect(placed).toHaveLength(6);
@@ -264,7 +274,7 @@ describe("job summary", () => {
     const tasks = Array.from({ length: 25 }, (_, g) => Array.from({ length: g + 1 }, () => ({ command: `./run ${g}`, fingerprint: "./run _", group: g }))).flat();
     const id = store.createJob(newJob(tasks));
     store.listTasks({ jobId: id, limit: tasks.length }).forEach((t, i) => {
-      store.placeTask(t.id, "m1");
+      startOn(store, t, "m1");
       store.finishTask(t.id, 1, `error ${tasks[i]!.group}\n`);
     });
     const progress = store.jobProgress(id)!;
@@ -292,6 +302,8 @@ describe("cluster summary and history", () => {
     await c.api("alice", "POST", "/api/jobs", job(3, { resources: { cores: 2, memoryMb: 1000 } }));
     await c.api("bob", "POST", "/api/jobs", job(2, { resources: { cores: 1, memoryMb: 500, gpus: 1 } }));
     await c.api("bob", "POST", "/api/jobs", job(4, { hold: true }));
+    c.enqueue(1, "m2");
+    c.enqueue(2, "m1");
     await c.slaim.dispatcher.settled();
     c.executor.finish(dir("1-0"), 4, null, { stderr: "bad input\n" });
     await c.tick();
@@ -302,7 +314,7 @@ describe("cluster summary and history", () => {
     expect(body.memoryMb.capacity).toBe(16000);
     expect(body.machines).toEqual({ total: 2, ready: 2, draining: 0, down: 0 });
     // bob's second task waits for the GPU; his held job does not count.
-    expect(body.tasks).toEqual({ running: 3, waiting: 1 });
+    expect(body.tasks).toEqual({ running: 3, pending: 1, queued: 0 });
     expect(body.users).toEqual([
       { user: "alice", cores: 4, gpus: 0, running: 2, waiting: 0, jobs: 1 },
       { user: "bob", cores: 1, gpus: 1, running: 1, waiting: 1, jobs: 1 },
@@ -337,14 +349,17 @@ describe("cluster summary and history", () => {
   it("lists a job for the wait it was reported for, not for a later, short one", async () => {
     const c = testCluster({ monitor: { longWaitMinutes: 0.0001 } });
     const waiting = async () => (await c.api("alice", "GET", "/api/cluster/summary")).body.attention.filter((a: { kind: string }) => a.kind === "waiting");
+    await c.addMachine("m1", { cores: 4 });
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain");
     await c.api("alice", "POST", "/api/jobs", job(2, { resources: { cores: 4, memoryMb: 1000 } }));
+    c.enqueue(1, "m1");
     await new Promise((r) => setTimeout(r, 20));
     await c.tick();
     expect(await waiting()).toMatchObject([{ jobId: 1, waiting: 2, taskResources: { min: { cores: 4 }, max: { cores: 4 } } }]);
 
     // One task runs and finishes; the other has only just begun to wait again.
     c.slaim.store.setParam("monitor", { longWaitMinutes: 60 });
-    await c.addMachine("m1", { cores: 4 });
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain", { draining: false });
     await c.tick();
     expect(await waiting()).toEqual([]); // something runs
     await c.api("admin", "POST", "/api/admin/machines/m1/drain");
@@ -359,34 +374,41 @@ describe("cluster summary and history", () => {
     expect(await waiting()).toMatchObject([{ jobId: 1, waiting: 1 }]);
   });
 
-  it("takes a lost placement as the end of the wait a job was reported for", async () => {
+  it("takes a start as the end of the wait a job was reported for, and a lost task's new place in a queue as the beginning of the next", async () => {
     const c = testCluster({ monitor: { longWaitMinutes: 0.0001, unreachableAfterPolls: 1 } });
     const waiting = async () => (await c.api("alice", "GET", "/api/cluster/summary")).body.attention.filter((a: { kind: string }) => a.kind === "waiting");
+    await c.addMachine("m1", { cores: 4 });
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain");
     await c.api("alice", "POST", "/api/jobs", job(1));
+    c.enqueue(1, "m1");
     await new Promise((r) => setTimeout(r, 20));
     await c.tick();
     expect(await waiting()).toHaveLength(1);
 
     c.slaim.store.setParam("monitor", { longWaitMinutes: 60, unreachableAfterPolls: 1 });
-    await c.addMachine("m1", { cores: 4 });
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain", { draining: false });
     await c.tick();
-    const placedAt = c.slaim.store.getTask(1)!.placedAt!;
+    expect(c.slaim.store.getTask(1)!.state).toBe("running");
+    expect(await waiting()).toEqual([]);
     c.executor.workers.get("m1")!.reachable = false;
     await c.tick();
-    expect(c.slaim.store.getTask(1)).toMatchObject({ state: "lost", placedAt: null });
+    expect(c.slaim.store.getTask(1)).toMatchObject({ state: "queued", placedAt: null });
     expect(await waiting()).toEqual([]);
 
-    // The next report, and the time waited, count from that placement.
+    // Back in a queue: the next report, and the time waited, count from then.
+    c.enqueue(1, "m1");
+    const enqueuedAt = c.slaim.store.getTask(1)!.enqueuedAt!;
     expect(c.slaim.store.takeLongWaitingJobs(60_000)).toEqual([]);
     await new Promise((r) => setTimeout(r, 20));
     expect(c.slaim.store.takeLongWaitingJobs(5)).toEqual([1]);
-    expect(await waiting()).toMatchObject([{ jobId: 1, since: placedAt }]);
+    expect(await waiting()).toMatchObject([{ jobId: 1, since: enqueuedAt }]);
   });
 
   it("samples use every few minutes, serves it and forgets old samples", async () => {
     const c = testCluster();
     await c.addMachine("m1", { cores: 4 });
     await c.api("alice", "POST", "/api/jobs", job(6));
+    c.enqueue(1, "m1");
     await c.slaim.dispatcher.settled();
     const store = c.slaim.store;
     const t0 = Date.now() - USAGE_KEEP_MS - 2 * USAGE_SAMPLE_MS;
@@ -409,7 +431,7 @@ describe("cluster summary and history", () => {
 /** A job of alice's; its tasks declare 1 core and 100 MB unless they say otherwise. */
 function newJob(tasks: (Pick<NewTask, "command" | "fingerprint"> & Partial<NewTask>)[]): NewJob {
   return {
-    user: "alice", name: "j", intent: "test", priority: 0, os: null, arch: null, labels: [], token: "t", held: false,
+    user: "alice", name: "j", intent: "test", os: null, arch: null, labels: [], token: "t", held: false,
     tasks: tasks.map((t) => ({ env: {}, cores: 1, memoryMb: 100, gpus: 0, diskMb: 0, ...t })),
   };
 }

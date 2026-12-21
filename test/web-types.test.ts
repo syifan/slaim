@@ -18,7 +18,6 @@ test("the website's API types match the server's", () => {
   expectTypeOf<Web.Token>().toEqualTypeOf<Db.Token>();
   expectTypeOf<Web.Job>().toEqualTypeOf<Db.JobSummary>();
   expectTypeOf<Web.Task>().toEqualTypeOf<Db.Task>();
-  expectTypeOf<Web.Reservation>().toEqualTypeOf<Db.ReservationRow>();
   expectTypeOf<Web.Session>().toEqualTypeOf<Db.Session>();
   expectTypeOf<Web.Message>().toEqualTypeOf<Db.Message>();
   expectTypeOf<Web.Wakeup>().toEqualTypeOf<Db.Wakeup>();
@@ -44,7 +43,7 @@ test("the website's API types match the server's", () => {
   expectTypeOf<Extract<Web.Attention, { kind: "waiting" }>>().toEqualTypeOf<Extract<Attention, { kind: "waiting" }>>();
   expectTypeOf<Extract<Web.Attention, { kind: "agent" }>>().toEqualTypeOf<Extract<Attention, { kind: "agent" }>>();
   // The views the API builds on top of the stored rows (src/api.ts).
-  type MachineUse = "capacity" | "runningTasks" | "usedCores" | "usedMemoryMb" | "scheduledMemoryMb" | "usedGpus";
+  type MachineUse = "capacity" | "runningTasks" | "usedCores" | "usedMemoryMb" | "scheduledMemoryMb" | "usedGpus" | "queue";
   expectTypeOf<Omit<Web.Machine, MachineUse>>().toEqualTypeOf<Db.Machine>();
   expectTypeOf<Omit<Web.MemoryGroup, "scheduledMb" | "mismatch">>().toEqualTypeOf<Db.MemoryGroup>();
 });

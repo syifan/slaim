@@ -4,18 +4,23 @@ import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
 import { serve, type ServerType } from "@hono/node-server";
 import type { LanguageModel } from "ai";
+import { MockLanguageModelV4 } from "ai/test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createSlaim, type Slaim } from "../../src/app.ts";
 import { parseConfig } from "../../src/config.ts";
+import type { Store } from "../../src/db.ts";
 import { SshExecutor } from "../../src/executor/ssh.ts";
 import { PULL_AND_RUN_EXAMPLE } from "../../src/instructions.ts";
 import { ensureHeadKey } from "../../src/keys.ts";
-import { call, release, say, scripted } from "../model.ts";
+import { matches } from "../../src/scheduler.ts";
+import { call, say } from "../model.ts";
 
 /**
  * End-to-end tests against real workers: Docker containers that run sshd and
  * have nothing of slaim installed. The head runs in this process with the
- * real SshExecutor, and everything goes through its HTTP API.
+ * real SshExecutor, and everything goes through its HTTP API. A task starts
+ * only once the policy agent has put it in a machine's queue: a scripted
+ * model does that through the agent's own tools.
  */
 
 const IMAGE = "slaim-test-worker";
@@ -37,8 +42,27 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
   const workers: { name: string; container: string; port: number }[] = [];
   let head: Head;
   let token: string;
-  /** The policy agent's; null: it is off. */
-  let model: LanguageModel | null = null;
+  /** The store of the head that runs now, for the agent's model to look at. */
+  let store: Store;
+  /** Jobs whose tasks the agent puts in this machine's queue. */
+  const pinned = new Map<number, string>();
+  /**
+   * The policy agent's model in these tests: in every run it puts the queued
+   * tasks of each job that its owner does not hold in a machine's queue: the
+   * one it is pinned to, or else the first by name that is ready and suits it.
+   */
+  const placer = new MockLanguageModelV4({
+    doGenerate: async ({ prompt }) => {
+      if (prompt.at(-1)!.role === "tool") return say("Done.");
+      const machines = store.listMachines().filter((m) => m.status === "ready" && !m.draining);
+      const entries = store.listJobs({ state: "unfinished", limit: 1000 }).flatMap((j) => {
+        const machine = pinned.get(j.id) ?? machines.find((m) => matches(m, j))?.name;
+        return !j.held && j.taskCounts.queued && machine ? [{ machine, jobId: j.id, count: j.taskCounts.queued }] : [];
+      });
+      return entries.length ? call(["enqueue", { entries, reason: "first machine that suits" }]) : say("Nothing to do.");
+    },
+  });
+  let model: LanguageModel = placer;
 
   /** Starts a head on the shared data directory, as a (re)started service would. */
   async function startHead(): Promise<Head> {
@@ -57,6 +81,7 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
       headPublicKey: key.publicKey,
       agentModel: () => model,
     });
+    store = slaim.store;
     slaim.settings.update("monitor", { pollIntervalSeconds: 0.5, unreachableAfterPolls: 2 }, "admin");
     slaim.settings.update("ssh", { extraArgs: ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"] }, "admin");
     slaim.start();
@@ -168,7 +193,7 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     expect((await api("PUT", `/api/jobs/${id}/inputs/data/in.txt`, "hello slaim\n")).status).toBe(201);
     const [task] = (await api("GET", `/api/jobs/${id}/tasks`)).body;
     await new Promise((r) => setTimeout(r, 1200));
-    expect((await api("GET", `/api/tasks/${task.id}`)).body.state).toBe("pending"); // held
+    expect((await api("GET", `/api/tasks/${task.id}`)).body.state).toBe("queued"); // held
     expect((await api("POST", `/api/jobs/${id}/start`)).status).toBe(200);
 
     const done = await waitFor(task.id, finished);
@@ -250,7 +275,10 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     await waitFor(taskId, started);
     const sleeping = () => spawnSync("docker", ["exec", workers[0]!.container, "pgrep", "-f", "^sleep 31[12]$"], { encoding: "utf8" }).stdout.trim();
     expect(sleeping().split("\n")).toHaveLength(2);
-    const other = await submit("sleep 2; echo untouched");
+    // Explicitly on w1, while the first job's task is being killed there.
+    const other = await submit("sleep 2; echo untouched", { hold: true });
+    pinned.set(other.jobId, "w1");
+    expect((await api("POST", `/api/jobs/${other.jobId}/start`)).status).toBe(200);
 
     expect((await api("POST", `/api/jobs/${jobId}/cancel`)).body.state).toBe("cancelled");
     for (let i = 0; i < 50 && sleeping() !== ""; i++) await new Promise((r) => setTimeout(r, 100));
@@ -266,7 +294,7 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
 
   it("cancels single tasks of an open job: only their processes stop, and the job goes on", async () => {
     const pgrep = (pattern: string) => spawnSync("docker", ["exec", workers[0]!.container, "pgrep", "-f", pattern], { encoding: "utf8" }).stdout.trim();
-    // The third task asks for a machine's every core, so it waits while the others run.
+    // The third task asks for a machine's every core, so it waits in w1's queue while the others run.
     const { cores } = (await api("GET", "/api/machines")).body.find((m: any) => m.name === "w1");
     const { body: job } = await api("POST", "/api/jobs", {
       open: true,
@@ -352,24 +380,32 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     throw new Error("w1 did not come back");
   });
 
-  it("lets a job start only when and where the policy agent says", async () => {
+  it("starts a task only once the policy agent puts it in a machine's queue, and there", async () => {
     const jobId = (await api("GET", "/api/jobs?limit=1")).body[0].id + 1;
     let decide!: () => void;
     const thinking = new Promise<void>((r) => (decide = r));
-    const agent = scripted(call(["set_job_machines", { jobId, machines: ["w2"], reason: "only there" }]), release(jobId), say("Only on w2."));
-    const answer = agent.doGenerate;
-    agent.doGenerate = async (options) => (await thinking, answer(options));
-    const turn = (to: LanguageModel | null) => ((model = to), head.slaim.policy.settingsChanged());
+    let decided = false;
+    const agent = new MockLanguageModelV4({
+      doGenerate: async ({ prompt }) => {
+        if (prompt.at(-1)!.role === "tool") return say("On w2.");
+        if (decided) return say("Nothing to do.");
+        await thinking;
+        decided = true;
+        return call(["enqueue", { entries: [{ machine: "w2", jobId, count: 1 }], reason: "only there" }]);
+      },
+    });
+    const turn = (to: LanguageModel) => ((model = to), head.slaim.policy.settingsChanged());
     turn(agent);
     try {
-      const { taskId } = await submit("echo here"); // else it would run on w1, the first by name
+      const { taskId } = await submit("echo here"); // w1 is free, and first by name
       await new Promise((r) => setTimeout(r, 1500)); // some polls
-      expect((await api("GET", `/api/jobs/${jobId}`)).body).toMatchObject({ state: "pending", agentHold: { state: "waiting" } });
+      expect((await api("GET", `/api/jobs/${jobId}`)).body).toMatchObject({ state: "queued", taskCounts: { queued: 1 } });
       decide();
       expect(await waitFor(taskId, finished)).toMatchObject({ state: "succeeded", machine: "w2" });
-      expect((await api("GET", `/api/jobs/${jobId}`)).body).toMatchObject({ agentHold: null, machines: ["w2"], machinesReason: "only there" });
+      const changes = (await api("GET", `/api/agent/runs?job=${jobId}`)).body.flatMap((r: any) => r.changes);
+      expect(changes).toContainEqual(expect.objectContaining({ action: "enqueue", detail: { machine: "w2", jobId, tasks: 1 }, reason: "only there" }));
     } finally {
-      turn(null);
+      turn(placer);
     }
   });
 

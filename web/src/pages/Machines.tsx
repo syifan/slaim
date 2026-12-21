@@ -4,14 +4,14 @@ import { Link } from "wouter";
 import { useState } from "react";
 import { api, ApiError } from "../api/client.ts";
 import { POLL, useAction, useApiQuery } from "../api/hooks.ts";
-import type { JoinInfo, Machine, MemoryGroup, Reservation, User } from "../api/types.ts";
+import type { JoinInfo, Machine, MemoryGroup, User } from "../api/types.ts";
 import { CopyBlock, Notice, NumberField, Page, Section, StateChip } from "../components/bits.tsx";
 import { SegmentBar } from "../components/marks.tsx";
 import { TONE_COLOR } from "../theme.ts";
 import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable, type Column } from "../components/DataTable.tsx";
 import { NoteEditor } from "../components/NoteEditor.tsx";
-import { count, memory, num, size, when } from "../format.ts";
+import { cores, count, duration, memory, num, plural, size, when } from "../format.ts";
 import { useQueryParams } from "../useQueryParams.ts";
 
 const MACHINES = "/api/machines";
@@ -172,7 +172,7 @@ function MachineActions({ machine: m }: { machine: Machine }) {
         <Menu.Dropdown>
           <Menu.Label>{m.name}</Menu.Label>
           <Menu.Item onClick={() => post.mutate({ action: "probe", done: `${m.name} probed` })}>Probe</Menu.Item>
-          <Menu.Item onClick={() => post.mutate({ action: "drain", body: { draining: !m.draining }, done: !m.draining ? `${m.name} is draining` : m.paused ? `${m.name} no longer drains; the policy agent has paused it` : `${m.name} takes tasks again` })}>
+          <Menu.Item onClick={() => post.mutate({ action: "drain", body: { draining: !m.draining }, done: !m.draining ? `${m.name} is draining` : `${m.name} starts tasks again` })}>
             {m.draining ? "Undrain" : "Drain"}
           </Menu.Item>
           <Menu.Item onClick={() => setEditingNote(true)}>Note</Menu.Item>
@@ -196,13 +196,16 @@ function MachineActions({ machine: m }: { machine: Machine }) {
   );
 }
 
-function Preference({ machine: m }: { machine: Machine }) {
-  const set = useAction({
-    run: (preference: number) => api<Machine>("POST", `${ADMIN}/${m.name}/preference`, { preference }),
-    success: (_, preference) => `Preference of ${m.name} set to ${preference}`,
-    invalidates: [MACHINES],
-  });
-  return <NumberField label={`Preference of ${m.name}`} value={m.preference} width={64} size="xs" onCommit={(preference) => set.mutate(preference)} />;
+/** The machine's queue: its pending tasks, the cores they declare, and how long the first has waited. */
+function Queue({ machine: m }: { machine: Machine }) {
+  if (!m.queue) return <span className="muted">empty</span>;
+  return (
+    <div style={{ whiteSpace: "nowrap" }}>
+      {plural(m.queue.tasks, "task")}{" "}
+      <span className="muted">{cores(m.queue.cores)} {m.queue.cores === 1 ? "core" : "cores"}</span>
+      <Text size="xs" c="dimmed">oldest waits {duration(Date.now() - m.queue.since)}</Text>
+    </div>
+  );
 }
 
 /** Used against available, with a thin bar under the numbers. */
@@ -217,14 +220,13 @@ function Use({ used, total, format, warnWhenFull = false }: { used: number; tota
   );
 }
 
-const STATUS_ORDER = ["unreachable", "error", "unprobed", "draining", "paused", "ready"];
-const statusOf = (m: Machine) => (m.status !== "ready" ? m.status : m.draining ? "draining" : m.paused ? "paused" : "ready");
+const STATUS_ORDER = ["unreachable", "error", "unprobed", "draining", "ready"];
+const statusOf = (m: Machine) => (m.status !== "ready" ? m.status : m.draining ? "draining" : "ready");
 const byText = (of: (m: Machine) => string) => (a: Machine, b: Machine) => of(a).localeCompare(of(b), undefined, { numeric: true });
 const byNumber = (of: (m: Machine) => number) => (a: Machine, b: Machine) => of(a) - of(b);
 
 export function Machines({ me }: { me: User }) {
   const machines = useApiQuery<Machine[]>(MACHINES);
-  const reservations = useApiQuery<Reservation[]>("/api/reservations", { poll: POLL.slow });
   const memoryGroups = useApiQuery<MemoryGroup[]>("/api/memory", { poll: POLL.slow });
   const [params, setParams] = useQueryParams();
   const q = params.get("q") ?? "";
@@ -241,7 +243,6 @@ export function Machines({ me }: { me: User }) {
         <span title={m.error ?? undefined}>
           <StateChip state={statusOf(m)} />
           {m.error && <Text size="xs" c="dimmed" maw={260} lineClamp={1}>{m.error}</Text>}
-          {m.paused && <Text className="cell-text" size="xs" c="dimmed" maw={260}>Paused by the policy agent since {when(m.paused.since)}: {m.paused.reason}</Text>}
         </span>
       ),
     },
@@ -251,10 +252,10 @@ export function Machines({ me }: { me: User }) {
     { header: "Cores", sort: byNumber((m) => m.usedCores / (m.capacity.cores || 1)), cell: (m) => <Use used={m.usedCores} total={m.capacity.cores} format={num} /> },
     { header: "Memory scheduled", sort: byNumber((m) => m.scheduledMemoryMb / (m.capacity.memoryMb || 1)), cell: (m) => <Use used={m.scheduledMemoryMb} total={m.capacity.memoryMb} format={memory} warnWhenFull /> },
     { header: "GPUs", align: "right", sort: byNumber((m) => m.capacity.gpus), cell: (m) => (m.capacity.gpus ? `${m.usedGpus} / ${m.capacity.gpus}` : "") },
-    { header: "Tasks", align: "right", sort: byNumber((m) => m.runningTasks), cell: (m) => count(m.runningTasks) },
+    { header: "Running", align: "right", sort: byNumber((m) => m.runningTasks), cell: (m) => count(m.runningTasks) },
+    { header: "Queue", sort: byNumber((m) => m.queue?.tasks ?? 0), cell: (m) => <Queue machine={m} /> },
     { header: "Load", align: "right", sort: byNumber((m) => m.load1 ?? -1), cell: (m) => m.load1?.toFixed(1) },
     { header: "Free disk", align: "right", nowrap: true, sort: byNumber((m) => m.freeDiskMb ?? -1), cell: (m) => m.freeDiskMb != null && size(m.freeDiskMb) },
-    { header: "Preference", align: "right", sort: byNumber((m) => m.preference), cell: (m) => (me.isAdmin ? <Preference machine={m} /> : m.preference) },
     ...(me.isAdmin ? [{ header: "", align: "right" as const, cell: (m: Machine) => <MachineActions machine={m} /> }] : []),
   ];
 
@@ -285,29 +286,11 @@ export function Machines({ me }: { me: User }) {
           defaultSort={{ by: "Machine", descending: false }}
         />
         <p className="sub" style={{ marginTop: 10 }}>
-          Machines with a higher preference are used first. On a machine that the policy agent has paused no new tasks start; running ones finish. A machine in the error state could not start a task; it is probed again every few minutes
-          {me.isAdmin ? ", or at once with Probe. To remove a machine: drain it, wait for its tasks to finish, then remove it." : "."}
+          The policy agent puts tasks in each machine's queue; the machine starts them in their order as they fit, and a task that fits goes before one ahead of it that does not fit yet.
+          A draining machine starts nothing more from its queue, and its running tasks finish. A machine in the error state could not start a task; it is probed again every few minutes
+          {me.isAdmin ? ", or at once with Probe. To remove a machine: drain it, wait for its tasks to finish, then remove it; tasks still in its queue go back to the global queue." : "."}
         </p>
       </div>
-
-      {/* Shown when there is something to show, or it could not be read. */}
-      {(!!reservations.data?.length || reservations.error) && (
-        <Section title="Reservations" hint="While a reservation is open, only its user's tasks are placed on the machine.">
-          <DataTable
-            rows={reservations.data}
-            error={reservations.error} updatedAt={reservations.dataUpdatedAt}
-            rowKey={(r) => r.id}
-            empty=""
-            columns={[
-              { header: "Machine", title: true, cell: (r) => r.machine },
-              { header: "Reserved for", cell: (r) => r.user },
-              { header: "From", nowrap: true, cell: (r) => when(r.startsAt) },
-              { header: "Until", nowrap: true, cell: (r) => when(r.endsAt) },
-              { header: "Reason", cell: (r) => r.reason },
-            ]}
-          />
-        </Section>
-      )}
 
       {(!!mismatches?.length || memoryGroups.error) && (
         <Section title="Memory: declared and observed differ" hint="Jobs whose tasks use much more or much less memory than they declared. The scheduler goes by what it observed: “Scheduled now” is what it books for such a task whose exact arguments have not succeeded before.">

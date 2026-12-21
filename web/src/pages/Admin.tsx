@@ -59,7 +59,7 @@ function Users() {
   const [login, setLogin] = useState("");
   // Without a role, an existing user keeps theirs.
   const put = useAction({
-    run: ({ user, ...change }: { user: string; isAdmin?: boolean; quotaCores?: number | null; done: string }) => api<User>("PUT", `${USERS}/${user}`, { isAdmin: change.isAdmin, quotaCores: change.quotaCores }),
+    run: ({ user, isAdmin }: { user: string; isAdmin?: boolean; done: string }) => api<User>("PUT", `${USERS}/${user}`, { isAdmin }),
     success: (_, { done }) => done,
     // A change of one's own role also changes what the site shows, which follows /api/me.
     invalidates: [USERS, "/api/me"],
@@ -67,7 +67,7 @@ function Users() {
   const remove = useAction({ run: (user: User) => api("DELETE", `${USERS}/${user.login}`), success: (_, user) => `${user.login} removed`, invalidates: [USERS] });
 
   return (
-    <Section title="Users" hint="GitHub users who may log in. A core quota limits how many cores a user's running tasks hold.">
+    <Section title="Users" hint="GitHub users who may log in. How much of the cluster each gets is the policy agent's to decide, by what the global note and the users' sessions say.">
       <DataTable
         rows={users.data}
         error={users.error} updatedAt={users.dataUpdatedAt}
@@ -76,18 +76,6 @@ function Users() {
         columns={[
           { header: "GitHub user", title: true, cell: (u) => u.login },
           { header: "Role", cell: (u) => (u.isAdmin ? "Admin" : "User") },
-          {
-            header: "Core quota",
-            cell: (u) => (
-              <NumberField
-                label={`Core quota of ${u.login}`}
-                placeholder="none"
-                value={u.quotaCores}
-                onCommit={(quotaCores) => put.mutate({ user: u.login, quotaCores, done: `Quota of ${u.login} set to ${quotaCores} cores` })}
-                onClear={() => put.mutate({ user: u.login, quotaCores: null, done: `Quota of ${u.login} removed` })}
-              />
-            ),
-          },
           {
             header: "",
             cell: (u) => (
@@ -140,7 +128,7 @@ function Params() {
     invalidates: [PARAMS, AUDIT],
   });
   return (
-    <Section title="Scheduler parameters" hint="The policy agent may tune these too. An edit is saved when you leave the field.">
+    <Section title="Scheduler parameters" hint="Hardware safety for the dispatcher, set by admins only; the policy agent cannot change them. An edit is saved when you leave the field.">
       <QueryError error={params.error} updatedAt={params.dataUpdatedAt} />
       {params.data &&
         (Object.keys(PARAM_LABELS) as (keyof SchedulerParams)[]).map((key) => (
@@ -162,7 +150,7 @@ const PROVIDERS = {
     on: "The agent is on.",
     off: "The agent is off: it has no API key. Sessions wait for an answer until it has one.",
     removed: "API key removed: the policy agent starts no more runs",
-    removing: "The policy agent starts no more runs: sessions and intents get no answer until a key is set again. A run in progress is stopped. The agent's holds and machine limits stop applying at once, and jobs that wait because of them, or for the agent, may start. Putting the key back does not undo that.",
+    removing: "The policy agent stops: a run in progress is stopped, and it starts no more. The global queue stands still, so new tasks wait there, while tasks already in machines' queues still start. Sessions and intents get no answer until a key is set again.",
   },
   agentBackup: {
     label: "Backup model",
