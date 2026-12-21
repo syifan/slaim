@@ -1886,17 +1886,18 @@ export class Store {
    * events that carry them, or an earlier run was and has handled them. One
    * that only a failed attempt was given does not count: its job may have been
    * cancelled since, to take the text back. The words a session was opened
-   * with count as read by a run that was under way when they came, or later:
-   * the agent is shown them with the job or the session wherever it sees
-   * that, also of one that came while the agent was off. A run that had
-   * finished before has not had them.
+   * with count as read by a run that is under way, and by a finished one
+   * that started after they came: the agent is shown them with the job or
+   * the session wherever it sees that, also of one that came while the agent
+   * was off. A finished run that started before had its prompt without them.
+   * One that never finished, as the head stopped, counts as having had them.
    */
   private static readonly READ =
     `SELECT json_extract(event, '$.messageId') FROM agent_events e
      WHERE json_extract(event, '$.sessionId') = ?1 AND json_extract(event, '$.messageId') IS NOT NULL
        AND (e.runId < ?2 OR EXISTS (SELECT 1 FROM agent_run_events WHERE eventId = e.id AND runId = ?2))
      UNION SELECT m.id FROM sessions s JOIN messages m ON m.id = s.openingId
-     WHERE s.id = ?1 AND m.at <= coalesce((SELECT finishedAt FROM agent_runs WHERE id = ?2), ${Number.MAX_SAFE_INTEGER})`;
+     WHERE s.id = ?1 AND m.at <= coalesce((SELECT CASE WHEN finishedAt IS NULL THEN NULL ELSE startedAt END FROM agent_runs WHERE id = ?2), ${Number.MAX_SAFE_INTEGER})`;
 
   /** Whether a user's message had been read by the time of a run. */
   wasRead(message: Message, runId: number): boolean {

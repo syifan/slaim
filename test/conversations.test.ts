@@ -754,6 +754,28 @@ describe("the agent and a session", () => {
     expect(await get(c, "/api/sessions/2")).toMatchObject({ status: "ended" });
   });
 
+  it("ends a session in force on the intent of a job that came while the run that answered it was under way", async () => {
+    const answers: (Answer | (() => Promise<Answer>))[] = [
+      async () => {
+        at("2027-03-01T07:00:00Z"); // after the run began: its prompt is without the job
+        await c.api("alice", "POST", "/api/jobs", job(1, { intent: "m1 is fine again: use it for my jobs" })); // session 2, message 2
+        return call(resolve(1, "lasting", "Kept off m1.")); // 3
+      },
+      say("Kept."),
+      call(["release_jobs", { jobIds: [1], reason: "x" }], ["end_session", { sessionId: 1, because: { messageId: 2 }, reason: "message 2" }]), say("Ended."), say("Undone."),
+    ];
+    const model = scripted();
+    model.doGenerate = async () => {
+      const next = answers.shift()!;
+      return typeof next === "function" ? next() : next;
+    };
+    const c: TestCluster = testCluster({ model });
+    at("2027-03-01T06:00:00Z");
+    await ask(c, "keep my jobs off m1"); // session 1, message 1
+    expect(outputs(c, 2).map((o) => o.error ?? "ok")).toEqual(["ok", "ok"]);
+    expect(await get(c, "/api/sessions/1")).toMatchObject({ status: "ended" });
+  });
+
   it("is not handed an open session again that awaits a reply, but the reply, also one from while it was off", async () => {
     const model = scripted(call(question(1)), say("Asked."), say("Seen."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
