@@ -213,7 +213,11 @@ message when it answered the session.
 The admins' word about the whole cluster is the **global note**, one free
 text: Admin > Policy agent. Every user sees it on the Policy agent page, and
 every run of the agent is given it. Editing it on the website keeps the draft
-if someone else changed the note meanwhile. If an admin says such a thing in
+if someone else changed the note meanwhile. Over the API, `PUT /api/admin/note`
+and a machine's `PUT /api/admin/machines/<name>/note` take the note they
+replace as `expected` (`""` for none), refuse a request without it (400) and
+answer 409 if the note is no longer that one, so nothing is overwritten
+blindly. The agent, too, replaces only a note as this run was shown it. If an admin says such a thing in
 a session, the agent may write it into the global note itself. What concerns
 one machine belongs in that machine's note instead.
 
@@ -263,10 +267,13 @@ about it; a run that only looked at the job is not among them. Everyone can
 thus read the global note and the list of users with their quotas,
 which the prompt contains. A run blanks out the providers' API keys, those
 configured when it started and those configured at the moment something is
-recorded or sent to the model; what is already recorded or already in the
-conversation stays as it is. A message itself, and the global note an admin
-wrote, stay as their authors wrote them where they are shown. Any
-other secret that somebody writes into free text (an intent, a message, a
+recorded or sent to the model, in its prompt and record and in the notes and
+messages that the agent writes; what is already recorded or already in the
+conversation stays as it is. Nothing else is blanked: what people write (an
+intent, a message, the global note, a machine's note) is stored as they wrote
+it and shown so on the website and over the API, and the audit log keeps an
+admin's edits of the notes as written. Any
+other secret that somebody writes into free text (an intent, a message, a note, a
 command) can be read in the record by every user. The record is kept for
 good: expect up to some 300 kB per run for 200 machines and 200 unfinished
 jobs, and more if the agent asks for the state several times.

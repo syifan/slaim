@@ -112,14 +112,24 @@ export interface Concerned {
   queried: Set<number>;
   /** The global note as the prompt shows it. */
   globalNote: string;
+  /** The notes, the global one and machines' (`noteKey`), as the run has been shown them: in its prompt, by a tool in an earlier step, or as it wrote them. */
+  notes: Set<string>;
+  /** Those that tools of the current step show: `stepEnded` adds them to `notes`. */
+  queriedNotes: Set<string>;
 }
 
-export const concernedWith = (shown = new Set<number>()): Concerned => ({ jobs: new Map(), sessions: new Map(), messages: [], shown, queried: new Set(), globalNote: "" });
+export const concernedWith = (shown = new Set<number>(), notes = new Set<string>()): Concerned =>
+  ({ jobs: new Map(), sessions: new Map(), messages: [], shown, queried: new Set(), globalNote: "", notes, queriedNotes: new Set() });
+
+/** What `Concerned.notes` holds of a note: of a machine's, or with null of the global one. */
+export const noteKey = (machine: string | null, note: string) => JSON.stringify([machine, note]);
 
 /** Call when a step of the run has ended: what its tools showed, the model has seen now. */
 export function stepEnded(about: Concerned): void {
   for (const id of about.queried) about.shown.add(id);
   about.queried.clear();
+  for (const key of about.queriedNotes) about.notes.add(key);
+  about.queriedNotes.clear();
 }
 
 /** A job that the events are about, as the agent sees it: with its session, which its intent opens. */
@@ -158,6 +168,7 @@ export function snapshot(store: Store, about: Concerned = concernedWith()) {
     pendingWakeups: store.pendingWakeups().map((w) => ({ id: w.id, at: iso(w.at), atLocal: localTime(w.at), note: w.note, reason: w.reason })),
     machines: store.listMachines().map((m) => {
       const here = running.filter((t) => t.machine === m.name);
+      about.notes.add(noteKey(m.name, m.note));
       return {
         name: m.name,
         status: m.draining ? "draining" : m.status,
@@ -260,9 +271,14 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     if (!session) return `no session ${g.sessionId}`;
     if (session.jobId !== null) return `session ${g.sessionId} is job ${session.jobId}'s: name the message in it that calls for this`;
     if (userKey(session.user) !== userKey(user)) return `session ${g.sessionId} is ${session.user}'s: only ${user}'s own sessions and the global note count here`;
+    return noLongerCounts(session);
+  };
+
+  /** Whether a standalone session's word still counts; a message if not. */
+  const noLongerCounts = (session: Session): string | null => {
     // Its end may have come before the monitor has marked it.
-    if (session.status === "lasting" && session.endsAt !== null && session.endsAt <= Date.now()) return `session ${g.sessionId} no longer counts: its end has come`;
-    return ["open", "done", "lasting"].includes(session.status!) ? null : `session ${g.sessionId} no longer counts: it is ${session.status}`;
+    if (session.status === "lasting" && session.endsAt !== null && session.endsAt <= Date.now()) return `session ${session.id} no longer counts: its end has come`;
+    return ["open", "done", "lasting"].includes(session.status!) ? null : `session ${session.id} no longer counts: it is ${session.status}`;
   };
 
   /** Whether the last word in a session is a question of the agent's; also where nobody can reply any more, as then it was never answered. */
@@ -317,19 +333,29 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
    */
   const mayNotWrite = (sessionId: number): string | null => (unanswered(sessionId) ? WAITS : store.hasUnread(sessionId, runId) ? NEWER : null);
 
-  /** A note is the admins' word: checks that one of them said what it is changed for. */
+  /**
+   * A note is the admins' word: checks that one of them said what it is
+   * changed for. That is a message an admin wrote, in any session, or a
+   * standalone session an admin started; either, of a standalone session,
+   * only while that still counts. A job's session is no word by itself.
+   */
   const checkAdmin = (g: Ground): string | null => {
     if ("globalNote" in g) return checkGround(g, "");
     let author: string;
+    let session: Session | undefined;
     if ("messageId" in g) {
       const message = said(g.messageId);
       if (typeof message === "string") return message;
       author = message.author!;
+      session = store.getSession(message.sessionId)!;
     } else {
-      const session = store.getSession(g.sessionId);
+      session = store.getSession(g.sessionId);
       if (!session) return `no session ${g.sessionId}`;
+      if (session.jobId !== null) return `session ${g.sessionId} is job ${session.jobId}'s: name the message in it that calls for this`;
       author = session.user;
     }
+    const over = session.jobId === null ? noLongerCounts(session) : null;
+    if (over) return over;
     return store.getUser(author)?.isAdmin ? null : `${author} is not an admin: only admins' words belong in a note`;
   };
 
@@ -338,7 +364,11 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       description:
         "The current state, as in the prompt: the global note, machines, unfinished jobs, standalone sessions in force and open, wake-ups, users and quotas, reservations and scheduler parameters.",
       inputSchema: z.object({}),
-      execute: async () => ({ globalNote: store.getGlobalNote(), ...snapshot(store, concernedWith(about.queried)) }),
+      execute: async () => {
+        const globalNote = store.getGlobalNote();
+        about.queriedNotes.add(noteKey(null, globalNote));
+        return { globalNote, ...snapshot(store, concernedWith(about.queried, about.queriedNotes)) };
+      },
     }),
     list_jobs: tool({
       description: `All unfinished jobs, or one user's, by id: ${LISTED_JOBS} at a time, with the fields of activeJobs. For the next page pass the last id as afterId.`,
@@ -611,7 +641,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         }),
     }),
     set_machine_note: tool({
-      description: "Replace a machine's note, or remove it with null. It is the admins' word and every user sees it: only for what an admin said, about this machine, in a session, a message or the global note, which you name.",
+      description: "Replace a machine's note, or remove it with null. It is the admins' word and every user sees it: only for what an admin said about this machine, which you name: a message an admin wrote, a standalone session an admin started that still counts, or the global note. Only in place of the note as this run was shown it: if it has changed since, call query_state first.",
       inputSchema: z.object({
         machine: z.string(),
         replaces: z.string().nullable().describe("The note you replace, exactly as you were shown it; null if it has none."),
@@ -625,16 +655,17 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           if (before === undefined) return `no machine ${machine}`;
           const refused = checkAdmin(because);
           if (refused) return refused;
-          // An admin may have changed it while the model thought.
-          if (redact(before) !== (replaces ?? "")) return "the note was changed meanwhile: look at it again";
+          // An admin may have changed it after the run was shown it, e.g. while the model thought.
+          if (redact(before) !== (replaces ?? "") || !about.notes.has(noteKey(machine, before))) return "the note was changed meanwhile: look at it again";
           const note = text === null ? "" : redact(text);
           store.updateMachine(machine, { note });
+          about.notes.add(noteKey(machine, note));
           return { machine, note, noteBefore: redact(before), because };
         }),
     }),
     set_global_note: tool({
       description:
-        "Replace the global note, or remove it with null. It is the admins' word about the whole cluster, every user sees it, and every run is given it: only for what an admin said in a session or a message, which you name. Keep what still holds; what is about one machine goes in its note.",
+        "Replace the global note, or remove it with null. It is the admins' word about the whole cluster, every user sees it, and every run is given it: only for what an admin said, which you name: a message an admin wrote, or a standalone session an admin started that still counts. Only in place of the note as this run was shown it: if it has changed since, call query_state first. Keep what still holds; what is about one machine goes in its note.",
       inputSchema: z.object({
         replaces: z.string().nullable().describe("The note you replace, exactly as you were shown it; null if there is none."),
         note: z.string().min(1).max(8000).nullable(),
@@ -647,10 +678,11 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           const refused = checkAdmin(because);
           if (refused) return refused;
           const before = store.getGlobalNote();
-          // An admin may have changed it while the model thought.
-          if (redact(before) !== (replaces ?? "")) return "the global note was changed meanwhile: look at it again (query_state)";
+          // An admin may have changed it after the run was shown it, e.g. while the model thought.
+          if (redact(before) !== (replaces ?? "") || !about.notes.has(noteKey(null, before))) return "the global note was changed meanwhile: look at it again (query_state)";
           const note = text === null ? "" : redact(text);
           store.setGlobalNote(note);
+          about.notes.add(noteKey(null, note));
           return { note, noteBefore: redact(before), because };
         }),
     }),

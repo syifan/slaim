@@ -7,7 +7,7 @@ import { INTERRUPTED } from "../src/policy/agent.ts";
 import { agentModel } from "../src/policy/model.ts";
 import { redactor } from "../src/policy/redact.ts";
 import type { ProviderSettings } from "../src/settings.ts";
-import { dir, job, testCluster, type TestCluster } from "./helpers.ts";
+import { dir, job, putGlobalNote, testCluster, type TestCluster } from "./helpers.ts";
 import { call, release, say, scripted, type Answer } from "./model.ts";
 
 const shown = (model: MockLanguageModelV4, n = 0) => JSON.stringify(model.doGenerateCalls[n]!.prompt);
@@ -23,7 +23,7 @@ const NEVER = { pausesMs: [1e9, 1e9], roundPauseMs: 1e9 };
 
 const ask = (c: TestCluster, text: string, user = "alice") => c.api(user, "POST", "/api/sessions", { text });
 /** Changes the global note, which wakes the agent. */
-const note = (c: TestCluster, text: string) => c.api("admin", "PUT", "/api/admin/note", { note: text });
+const note = (c: TestCluster, text: string) => putGlobalNote(c, text);
 const runs = async (c: TestCluster, query = "") => (await c.api("bob", "GET", `/api/agent/runs${query}`)).body as any[];
 const status = async (c: TestCluster) => (await c.api("bob", "GET", "/api/agent/status")).body;
 /** Both providers set up, each with its model. */

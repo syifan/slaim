@@ -3,7 +3,7 @@ import { serve } from "@hono/node-server";
 import type { MockLanguageModelV4 } from "ai/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TOKEN_MESSAGES } from "../src/api.ts";
-import { job, testCluster, type TestCluster } from "./helpers.ts";
+import { job, putGlobalNote, putMachineNote, testCluster, type TestCluster } from "./helpers.ts";
 import { call, release, say, scripted, type Answer } from "./model.ts";
 
 /** What users and the policy agent say to each other in sessions, the global note, the notes on machines, and pausing them. */
@@ -30,7 +30,7 @@ const ask = (c: TestCluster, text: string, user = "alice") => post(c, "/api/sess
 const write = (c: TestCluster, sessionId: number, text: string, user = "alice") => post(c, `/api/sessions/${sessionId}/messages`, { text }, user);
 /** An admin changes the global note on the website, which wakes the agent. */
 const globalNote = async (c: TestCluster, note: string) => {
-  const res = await c.api("admin", "PUT", "/api/admin/note", { note });
+  const res = await putGlobalNote(c, note);
   await settle(c);
   return res;
 };
@@ -739,6 +739,21 @@ describe("the agent and a session", () => {
     expect(run(c, 4).prompt).toMatch(/no longer in force[^]*"conversation":\[.*"text":"no longer"/);
   });
 
+  it("ends a session in force on the intent of a later job, not on one that was there at the answer", async () => {
+    const end = (messageId: number): Call => ["end_session", { sessionId: 2, because: { messageId }, reason: `message ${messageId}` }];
+    const c = testCluster({ model: scripted(call(resolve(2, "lasting", "Kept off m1.")), say("Kept."), call(["release_jobs", { jobIds: [2], reason: "x" }], end(1), end(4)), say("Ended."), say("Undone.")) });
+    at("2027-03-01T06:00:00Z");
+    c.slaim.store.createJob({ // behind the agent's back: no event; session 1, its intent message 1
+      user: "alice", name: "old", intent: "use m1 again", priority: 0, os: null, arch: null, labels: [], token: "t1", held: true, acceptsTasks: false,
+      tasks: [{ command: "x", env: {}, fingerprint: "x", cores: 1, memoryMb: 1, gpus: 0, diskMb: 0 }],
+    });
+    await ask(c, "keep my jobs off m1"); // session 2, message 2; the answer is 3
+    at("2027-03-02T06:00:00Z");
+    await submit(c, job(1, { intent: "m1 is fine again: use it for my jobs" })); // session 3, message 4
+    expect(outputs(c, 2).map((o) => o.error ?? "ok")).toEqual(["ok", "message 1 is from before your answer", "ok"]);
+    expect(await get(c, "/api/sessions/2")).toMatchObject({ status: "ended" });
+  });
+
   it("is not handed an open session again that awaits a reply, but the reply, also one from while it was off", async () => {
     const model = scripted(call(question(1)), say("Asked."), say("Seen."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
@@ -867,7 +882,7 @@ describe("a message that the provider refuses", () => {
 describe("the global note", () => {
   it("is the admins' to change, on record; everybody sees it, and the agent is woken and given it", async () => {
     const c = testCluster({ model: scripted(say("Seen.")) });
-    expect((await c.api("alice", "PUT", "/api/admin/note", { note: "x" })).status).toBe(403);
+    expect((await putGlobalNote(c, "x", "alice")).status).toBe(403);
     expect((await globalNote(c, "marin-5 is kept for the class this week")).body).toEqual({ note: "marin-5 is kept for the class this week" });
     await globalNote(c, "marin-5 is kept for the class this week"); // no change: nothing to tell
     expect(await get(c, "/api/note")).toEqual({ note: "marin-5 is kept for the class this week" });
@@ -880,7 +895,7 @@ describe("the global note", () => {
   it("waits for the agent if it is changed while that is off, and is (none) when empty", async () => {
     const model = scripted(say("Seen."), say("Seen."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
-    await c.api("admin", "PUT", "/api/admin/note", { note: "x" });
+    await putGlobalNote(c, "x");
     await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: "sk-test-0123456789" });
     await vi.waitFor(() => expect(run(c, 1)).toMatchObject({ summary: "Seen.", events: [{ type: "global_note_changed" }] }));
     await globalNote(c, "");
@@ -910,21 +925,30 @@ describe("the global note", () => {
     expect((await c.api("admin", "GET", "/api/admin/audit")).body).toEqual([]); // the agent's changes are in its runs
   });
 
-  it("changed by an admin while the model thinks is not overwritten by the agent", async () => {
-    const set = (replaces: string | null): Call => ["set_global_note", { replaces, note: "m1 only at night", because: { messageId: 1 }, reason: "message 1" }];
-    const answers: (Answer | (() => Promise<Answer>))[] = [
-      async () => (await c.api("admin", "PUT", "/api/admin/note", { note: "m1 is out of service" }), call(set(null))),
-      call(set("m1 is out of service")), say("Noted."), say("Seen."),
-    ];
+  /** Gives the answers in turn; a function is called first, while the model thinks. */
+  const thinking = (...answers: (Answer | (() => Promise<Answer>))[]) => {
     const model = scripted();
     model.doGenerate = async () => {
       const next = answers.shift()!;
       return typeof next === "function" ? next() : next;
     };
-    const c: TestCluster = testCluster({ model });
+    return model;
+  };
+  const MEANWHILE = { ok: false, error: "the global note was changed meanwhile: look at it again (query_state)" };
+
+  it("changed by an admin while the model thinks is not overwritten by the agent, not even on a guess, until a step has shown it", async () => {
+    const set = (replaces: string | null): Call => ["set_global_note", { replaces, note: "m1 only at night", because: { messageId: 1 }, reason: "message 1" }];
+    const c: TestCluster = testCluster({
+      model: thinking(
+        async () => (await putGlobalNote(c, "m1 is out of service"), call(set(null))),
+        call(set("m1 is out of service"), ["query_state", {}]), // a guess: what the query shows counts from the next step
+        call(set("m1 is out of service")), say("Noted."), say("Seen."),
+      ),
+    });
     await ask(c, "note that m1 is usable at night only", "admin");
     expect(run(c, 1).steps.map((s) => s.toolCalls.map((x) => x.output))).toEqual([
-      [{ ok: false, error: "the global note was changed meanwhile: look at it again (query_state)" }],
+      [MEANWHILE],
+      [MEANWHILE, expect.objectContaining({ globalNote: "m1 is out of service" })],
       [expect.objectContaining({ ok: true, noteBefore: "m1 is out of service", note: "m1 only at night" })],
       [],
     ]);
@@ -932,11 +956,40 @@ describe("the global note", () => {
     expect(run(c, 2).events).toEqual([{ type: "global_note_changed" }]); // the admin's change, read after the run
   });
 
+  it("removed by an admin while the model thinks is not written anew by the agent in place of none", async () => {
+    const c: TestCluster = testCluster({
+      model: thinking(
+        async () => (await putGlobalNote(c, ""), call(["set_global_note", { replaces: null, note: "m1 only at night", because: { messageId: 1 }, reason: "message 1" }])),
+        say("Left."), say("Seen."),
+      ),
+    });
+    c.slaim.store.setGlobalNote("m1 is out of service");
+    await ask(c, "note that m1 is usable at night only", "admin");
+    expect(outputs(c, 1)).toEqual([MEANWHILE]);
+    expect(await get(c, "/api/note")).toEqual({ note: "" });
+  });
+
+  it("is written on the word of an admin's standalone session only while it counts, or of a message an admin wrote, also in a job's session", async () => {
+    const set = (because: object): Call => ["set_global_note", { replaces: null, note: "m2 is free for all", because, reason: "x" }];
+    const c = testCluster({ model: scripted(release(1), say("Ok."), call(set({ sessionId: 1 }), set({ sessionId: 2 }), set({ messageId: 1 }), set({ messageId: 2 })), say("Noted.")) });
+    await submit(c, job(1), "admin"); // session 1, without messages
+    c.slaim.store.startSession("admin", { text: "m2 is free for all", token: null }); // session 2, message 1
+    c.slaim.store.endSession(2, "withdrawn", "withdrawn by admin");
+    await write(c, 1, "m2 is free for all now", "admin"); // 2
+    expect(outputs(c, 2).map((o) => o.error ?? "ok")).toEqual([
+      "session 1 is job 1's: name the message in it that calls for this",
+      "session 2 no longer counts: it is withdrawn",
+      "session 2 no longer counts: it is withdrawn",
+      "ok",
+    ]);
+    expect(await get(c, "/api/note")).toEqual({ note: "m2 is free for all" });
+  });
+
   it("counts as a ground only as the run was shown it", async () => {
     const cancel: Call = ["cancel_job", { jobId: 1, because: { globalNote: true }, reason: "the global note" }];
     const answers: (Answer | (() => Promise<Answer>))[] = [
       release(1), say("Ok."),
-      async () => (await c.api("admin", "PUT", "/api/admin/note", { note: "keep every job" }), call(cancel)), say("Left."),
+      async () => (await putGlobalNote(c, "keep every job"), call(cancel)), say("Left."),
       say("Seen."),
     ];
     const model = scripted();
@@ -955,7 +1008,7 @@ describe("the global note", () => {
     const KEY = "sk-test-0123456789";
     const model = scripted(call(["set_global_note", { replaces: "use [API key] here", note: null, because: { messageId: 1 }, reason: "message 1" }]), say("Removed."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
-    await c.api("admin", "PUT", "/api/admin/note", { note: `use ${KEY} here` });
+    await putGlobalNote(c, `use ${KEY} here`);
     await c.api("admin", "POST", "/api/sessions", { text: "remove the global note" });
     await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: KEY });
     await vi.waitFor(() => expect(run(c, 1)).toMatchObject({ summary: "Removed." }));
@@ -970,10 +1023,12 @@ describe("a machine's note", () => {
   it("is the admins' to change, on record; everybody sees it, and the agent is woken", async () => {
     const c = testCluster({ model: scripted(say("Seen.")) });
     await c.addMachine("m1");
-    const put = (text: unknown, user = "admin") => c.api(user, "PUT", "/api/admin/machines/m1/note", { note: text });
+    const put = (text: unknown, user = "admin") => putMachineNote(c, "m1", text, user);
     expect((await put("x", "alice")).status).toBe(403);
     expect((await put("x".repeat(4001))).status).toBe(400);
-    expect((await c.api("admin", "PUT", "/api/admin/machines/m9/note", { note: "x" })).status).toBe(404);
+    expect((await putMachineNote(c, "m9", "x")).status).toBe(404);
+    // Without the note it replaces, nothing is overwritten blindly.
+    expect((await c.api("admin", "PUT", "/api/admin/machines/m1/note", { note: "x" })).status).toBe(400);
     expect((await put("only from 8 pm")).body).toMatchObject({ name: "m1", note: "only from 8 pm" });
     await put("only from 8 pm"); // no change
     await settle(c);
@@ -992,7 +1047,7 @@ describe("a machine's note", () => {
     const model = scripted(say("Seen."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
     await c.addMachine("m1");
-    await c.api("admin", "PUT", "/api/admin/machines/m1/note", { note: "x" });
+    await putMachineNote(c, "m1", "x");
     await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: "sk-test-0123456789" });
     await vi.waitFor(() => expect(run(c, 1)).toMatchObject({ summary: "Seen.", events: [{ type: "machine_note_changed" }] }));
   });
@@ -1019,6 +1074,15 @@ describe("a machine's note", () => {
     expect(c.slaim.store.countAgentRuns({})).toBe(3);
   });
 
+  it("is written on the word of a message an admin wrote in a job's session, not of the session itself", async () => {
+    const set = (because: object): Call => ["set_machine_note", { machine: "m1", replaces: null, note: "only from 8 pm", because, reason: "x" }];
+    const c = testCluster({ model: scripted(release(1), say("Ok."), call(set({ sessionId: 1 }), set({ messageId: 1 })), say("Noted.")) });
+    await c.addMachine("m1");
+    await submit(c, job(1), "admin"); // session 1, without messages
+    await write(c, 1, "m1 only from 8 pm", "admin"); // 1
+    expect(outputs(c, 2).map((o) => o.error ?? "ok")).toEqual(["session 1 is job 1's: name the message in it that calls for this", "ok"]);
+  });
+
   it("is not written on the word of an empty global note", async () => {
     const c = testCluster({ model: scripted(call(["set_machine_note", { machine: "m1", replaces: null, note: "x", because: { globalNote: true }, reason: "x" }]), say("No.")) });
     await c.addMachine("m1");
@@ -1028,10 +1092,11 @@ describe("a machine's note", () => {
 });
 
 describe("a machine's note changed by an admin while the model thinks", () => {
-  it("is not overwritten by the agent", async () => {
+  it("is not overwritten by the agent, not even on a guess, until a step has shown it", async () => {
     const set = (replaces: string | null): Call => ["set_machine_note", { machine: "m1", replaces, note: "only at night", because: { globalNote: true }, reason: "the global note" }];
     const answers: (Answer | (() => Promise<Answer>))[] = [
-      async () => (await c.api("admin", "PUT", "/api/admin/machines/m1/note", { note: "out of service" }), call(set(null))),
+      async () => (await putMachineNote(c, "m1", "out of service"), call(set(null))),
+      call(set("out of service"), ["query_state", {}]), // a guess: what the query shows counts from the next step
       call(set("out of service")), say("Noted."), say("Seen."),
     ];
     const model = scripted();
@@ -1042,8 +1107,10 @@ describe("a machine's note changed by an admin while the model thinks", () => {
     const c: TestCluster = testCluster({ model });
     await c.addMachine("m1");
     await globalNote(c, "m1 only at night");
+    const MEANWHILE = { ok: false, error: "the note was changed meanwhile: look at it again" };
     expect(run(c, 1).steps.map((s) => s.toolCalls.map((x) => x.output))).toEqual([
-      [{ ok: false, error: "the note was changed meanwhile: look at it again" }],
+      [MEANWHILE],
+      [MEANWHILE, expect.objectContaining({ machines: [expect.objectContaining({ name: "m1", note: "out of service" })] })],
       [expect.objectContaining({ ok: true, noteBefore: "out of service", note: "only at night" })],
       [],
     ]);
@@ -1057,8 +1124,8 @@ describe("a machine's earlier note", () => {
     const model = scripted(call(["set_machine_note", { machine: "m1", replaces: "use [API key] here", note: null, because: { globalNote: true }, reason: "the global note" }]), say("Removed."));
     const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
     await c.addMachine("m1");
-    await c.api("admin", "PUT", "/api/admin/machines/m1/note", { note: `use ${KEY} here` });
-    await c.api("admin", "PUT", "/api/admin/note", { note: "no notes" });
+    await putMachineNote(c, "m1", `use ${KEY} here`);
+    await putGlobalNote(c, "no notes");
     await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: KEY });
     await vi.waitFor(() => expect(run(c, 1)).toMatchObject({ summary: "Removed." }));
     expect(run(c, 1).changes).toMatchObject([{ action: "set_machine_note", detail: { noteBefore: "use [API key] here" } }]);
@@ -1076,7 +1143,7 @@ describe("a paused machine", () => {
     await c.addMachine("m1");
     await submit(c);
     expect(places(c)).toEqual(["m1"]);
-    const note = async (text: string) => (await c.api("admin", "PUT", "/api/admin/machines/m1/note", { note: text }), await settle(c));
+    const note = async (text: string) => (await putMachineNote(c, "m1", text), await settle(c));
     at("2027-03-01T08:00:00Z");
     await note("only from 8 pm");
     await submit(c, job(1), "admin");

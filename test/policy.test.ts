@@ -5,7 +5,7 @@ import { Store } from "../src/db.ts";
 import { wakesAgent, type PolicyEvent } from "../src/policy/events.ts";
 import { INTERRUPTED } from "../src/policy/agent.ts";
 import { PolicyEngine } from "../src/policy/engine.ts";
-import { dir, job, tempDir, testCluster } from "./helpers.ts";
+import { dir, job, putGlobalNote, tempDir, testCluster } from "./helpers.ts";
 import { call, release, say, scripted } from "./model.ts";
 
 /** What the model was shown in its n-th call, as text. */
@@ -137,7 +137,7 @@ describe("agent", () => {
       tasks: [{ command: "./small" }, { command: "./big", resources: { cores: 8, memoryMb: 64000, gpus: 2, diskMb: 900 } }],
     });
     await c.api("alice", "POST", "/api/jobs", { open: true });
-    await c.api("admin", "PUT", "/api/admin/note", { note: "look around" });
+    await putGlobalNote(c, "look around");
     await c.slaim.policy.idle();
 
     const results = model.doGenerateCalls[1]!.prompt.flatMap((m) => (m.role === "tool" ? m.content : []))
@@ -230,7 +230,7 @@ describe("agent", () => {
     const c = testCluster({ model });
     await c.addMachine("arm", { arch: "arm64" });
     await c.addMachine("x86");
-    await c.api("admin", "PUT", "/api/admin/note", { note: "use the x86 machines before the arm64 ones" });
+    await putGlobalNote(c, "use the x86 machines before the arm64 ones");
     await c.slaim.policy.idle();
     expect(shown(model, 1)).toContain("no machine ghost");
     const [run] = (await c.api("admin", "GET", "/api/agent/runs")).body;

@@ -3,7 +3,7 @@ import { UNFINISHED_STATES, type AgentEvent, type AgentLogEntry, type AgentToolC
 import type { PolicyEvent } from "./events.ts";
 import { modelError } from "./model.ts";
 import type { Redact } from "./redact.ts";
-import { LEFT_OUT, agentTools, concernedWith, stepEnded, localTime, sessionState, snapshot, type Concerned } from "./tools.ts";
+import { LEFT_OUT, agentTools, concernedWith, noteKey, stepEnded, localTime, sessionState, snapshot, type Concerned } from "./tools.ts";
 
 const INSTRUCTIONS = `
 You are the policy agent of slaim, a job scheduler for a small team that shares a few machines.
@@ -125,6 +125,7 @@ function endedSessions(store: Store, events: AgentEvent[], about: Concerned): st
 function concerned(store: Store, events: AgentEvent[]): Concerned {
   const about = concernedWith();
   about.globalNote = store.getGlobalNote();
+  about.notes.add(noteKey(null, about.globalNote));
   const mark = (map: Map<number, boolean>, id: number, leftOut: boolean) => map.set(id, leftOut || (map.get(id) ?? false));
   for (const { id, event } of events) {
     const tried = store.wasTried(id);

@@ -230,7 +230,7 @@ describe("admin and public pages", () => {
   it("lets admins write the global note, which everybody reads, and scheduler parameters", async () => {
     const c = testCluster();
     expect((await c.api("alice", "GET", "/api/note")).body).toEqual({ note: "" });
-    expect((await c.api("alice", "PUT", "/api/admin/note", { note: "x" })).status).toBe(403);
+    expect((await c.api("alice", "PUT", "/api/admin/note", { note: "x", expected: "" })).status).toBe(403);
     expect((await c.api("admin", "PUT", "/api/admin/note", { note: " use the x86 machines first\n", expected: "" })).body).toEqual({ note: "use the x86 machines first" });
     expect((await c.api("alice", "GET", "/api/note")).body).toEqual({ note: "use the x86 machines first" });
     // An edit that began before a newer one is refused, and changes nothing.
@@ -238,7 +238,10 @@ describe("admin and public pages", () => {
     expect([stale.status, stale.body.error]).toEqual([409, expect.stringContaining("changed meanwhile")]);
     expect(c.slaim.store.getGlobalNote()).toBe("use the x86 machines first");
     expect((await c.api("admin", "PUT", "/api/admin/note", { note: "", expected: "use the x86 machines first" })).body).toEqual({ note: "" });
-    expect((await c.api("admin", "PUT", "/api/admin/note", { note: "x".repeat(8001) })).status).toBe(400);
+    expect((await c.api("admin", "PUT", "/api/admin/note", { note: "x".repeat(8001), expected: "" })).status).toBe(400);
+    // Without the note it replaces, nothing is overwritten blindly.
+    expect((await c.api("admin", "PUT", "/api/admin/note", { note: "use any machine" })).status).toBe(400);
+    expect((await c.api("alice", "GET", "/api/note")).body).toEqual({ note: "" });
     expect((await c.api("admin", "GET", "/api/admin/audit")).body.filter((e: any) => e.key === "globalNote.note")).toMatchObject([
       { user: "admin", oldValue: '"use the x86 machines first"', newValue: '""' },
       { user: "admin", oldValue: '""', newValue: '"use the x86 machines first"' },

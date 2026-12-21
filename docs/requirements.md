@@ -237,9 +237,11 @@ Two layers.
 - **The global note**: one free text in which admins say what holds for the
   whole cluster. Every user can read it and every run is given it. Admins edit
   it in the admin console; an edit made after someone else changed it is
-  refused and the draft kept. The agent may change it itself only on the word
-  of an admin, which it names and the code checks, and only in place of the
-  text it was shown. Admins' edits are in the audit log, the agent's in its
+  refused and the draft kept. Over the API, an edit of the global note or of a
+  machine's note must name the note it replaces, or it is refused. The agent may change it itself only on the word
+  of an admin, which it names and the code checks (a message an admin wrote,
+  or a standalone session an admin started that still counts), and only in
+  place of the text the run was shown. Admins' edits are in the audit log, the agent's in its
   runs.
 - **Notes on machines**: admins describe a machine in their own words; the
   agent keeps to it as to the global note. What concerns one machine goes in
@@ -276,10 +278,13 @@ Two layers.
   instructions and prompt), each step (text, tool calls, results, tokens) and
   what it changed is kept without limit and readable by every user. A run
   blanks out the agent's API keys, those configured when it started and those
-  configured at the moment something is recorded or sent. Job tokens are never
-  part of what the agent is given, so they are not in the record. Secrets that
-  somebody writes into free text (an intent, a message, a command) can be
-  read there by every user.
+  configured at the moment something is recorded or sent, also in the notes
+  and messages the agent writes. Job tokens are never
+  part of what the agent is given, so they are not in the record. Nothing else
+  is blanked: what people write (an intent, a message, the global note, a
+  machine's note) is stored and shown as written, and the audit log keeps an
+  admin's edits of the notes so. Secrets that somebody writes into free text
+  (an intent, a message, a note, a command) can be read by every user.
 - Model: OpenAI `gpt-6.2-sol` by default; provider, model, base URL and API
   key are set in the admin console. The key is write-only there (only its
   last four characters are shown, if it has at least 12) and is never read from the environment.

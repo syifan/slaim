@@ -218,8 +218,8 @@ const messageQuery = z.object({
 });
 
 const textSchema = z.object({ text: z.string().min(1).max(4000) });
-/** `expected`: the note as the editor showed it, so that an old draft does not overwrite a newer note. */
-const noteSchema = (max: number) => z.strictObject({ note: z.string().trim().max(max), expected: z.string().optional() });
+/** `expected`: the note as the editor showed it ("" for none), so that an old draft does not overwrite a newer note. */
+const noteSchema = (max: number) => z.strictObject({ note: z.string().trim().max(max), expected: z.string() });
 
 const query = <T>(c: Context, schema: z.ZodType<T>): T => parse(schema, c.req.query());
 
@@ -663,7 +663,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const { note, expected } = parse(noteSchema(8000), await json(c));
     store.transaction(() => {
       const before = store.getGlobalNote();
-      if (expected !== undefined && expected !== before) {
+      if (expected !== before) {
         throw new HTTPException(409, { message: "the global note was changed meanwhile, by someone else or the policy agent: look at it again" });
       }
       if (note === before) return;
@@ -803,7 +803,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const { note, expected } = parse(noteSchema(4000), await json(c));
     store.transaction(() => {
       const m = machine(c);
-      if (expected !== undefined && expected !== m.note) {
+      if (expected !== m.note) {
         throw new HTTPException(409, { message: `the note on ${m.name} was changed meanwhile, by someone else or the policy agent: look at it again` });
       }
       if (note === m.note) return;

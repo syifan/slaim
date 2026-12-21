@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MockLanguageModelV4 } from "ai/test";
-import { dir, job, testCluster, type TestCluster } from "./helpers.ts";
+import { dir, job, putGlobalNote, testCluster, type TestCluster } from "./helpers.ts";
 import { TURNED_OFF } from "../src/policy/agent.ts";
 import { call, release, say, scripted, type Answer } from "./model.ts";
 
@@ -24,7 +24,7 @@ const submit = async (c: TestCluster, body: unknown, user = "alice") => {
 };
 const ask = async (c: TestCluster, text: string, user = "alice") => (await c.api(user, "POST", "/api/sessions", { text }), await settle(c));
 /** Changes the global note, which wakes the agent. */
-const note = (c: TestCluster, text: string) => c.api("admin", "PUT", "/api/admin/note", { note: text });
+const note = (c: TestCluster, text: string) => putGlobalNote(c, text);
 const getJob = async (c: TestCluster, id: number) => (await c.api("bob", "GET", `/api/jobs/${id}`)).body;
 const getSession = async (c: TestCluster, id: number) => (await c.api("bob", "GET", `/api/sessions/${id}`)).body;
 const runs = async (c: TestCluster) => (await c.api("bob", "GET", "/api/agent/runs")).body as any[];

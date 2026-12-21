@@ -291,7 +291,12 @@ answered later; do not start them again. If \`GET /api/info\` says
 agent is on. Put no secrets into a message: every user can read it.
 
 The admins' word about the whole cluster is in the global note,
-\`GET /api/note\`; the policy agent keeps to it in every run.
+\`GET /api/note\`; the policy agent keeps to it in every run. An admin's agent
+changes it with \`PUT /api/admin/note\` and
+\`{"note": "...", "expected": "<the note it replaces, \"\" for none>"}\`:
+status 409 if the note is no longer that one (look at it again), 400 without
+\`expected\`. A machine's note, \`PUT /api/admin/machines/<name>/note\`, takes the
+same. Both are stored as written: put no secrets into them.
 
 ## 7. Talk with the policy agent
 
@@ -311,7 +316,8 @@ one from a login session: ask your user to go on on the website. A message in a 
 that was done or declined opens it again.
 
 \`GET /api/sessions/<id>\` is one session: \`jobId\` (null for a standalone one),
-\`text\` (its first message, if its user wrote it), \`status\` (null for a job's), \`messages\`
+\`text\` (a standalone session's first message, or the intent its job was
+submitted with, empty if it had none: a later message never becomes it), \`status\` (null for a job's), \`messages\`
 and \`awaitingReply\`. \`GET /api/sessions\` lists them, newest first, jobs' ones too; filters:
 \`user=<login>\`, \`kind=standalone\` or \`kind=job\`, \`status=<status>\`, \`awaitingReply=true\`.
 
