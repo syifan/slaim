@@ -1590,7 +1590,7 @@ export class Store {
 
   /**
    * A machine's queue in its order, as runs of tasks of one job whose indices
-   * follow each other: at most `limit` runs, from the first task after queue
+   * follow each other without a gap: at most `limit` runs, from the first task after queue
    * position `after` (from the start if not given). `tasks` counts the whole
    * queue, `tasksNotShown` the tasks after the runs; `next`, if there are any,
    * is the position to go on from. Positions stay with their tasks and are
@@ -1609,7 +1609,7 @@ export class Store {
       const run = runs.at(-1);
       if (tasksNotShown) {
         tasksNotShown++;
-      } else if (run?.jobId === t.jobId && run.lastIndex < t.idx) {
+      } else if (run?.jobId === t.jobId && t.idx === run.lastIndex + 1) {
         run.tasks++;
         run.lastIndex = t.idx;
         run.cores = Math.max(run.cores, t.cores);

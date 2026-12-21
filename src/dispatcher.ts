@@ -193,18 +193,20 @@ export class Dispatcher {
       // killed. If the task is still on this attempt it is queued again, for
       // the policy agent to place anew; if it was cancelled or lost
       // meanwhile, it is left alone.
-      const lost = this.store.transaction(() => {
+      this.store.transaction(() => {
         const lost = this.store.loseTask(task, { kill: true });
         if (lost) this.emit({ type: "tasks_lost", jobId: task.jobId, machine: machine.name, tasks: 1 });
-        return lost;
+        if (!this.store.isRegistered(machine)) return; // removed meanwhile: nothing to clean up or blame
+        if (!lost) this.store.addKill(machine.name, dir);
+        // The machine takes no more tasks until a probe of it succeeds, so a
+        // machine that cannot start tasks is not tried over and over. The
+        // agent is told, as by the monitor (a draining machine stays
+        // draining to it), so that it is told again when the machine is ready.
+        if (this.store.getMachine(machine.name)?.status === "ready") {
+          this.store.updateMachine(machine.name, { status: "error", error: message });
+          for (const change of this.store.machineChanges()) this.emit({ type: "machine_changed", ...change });
+        }
       });
-      if (!this.store.isRegistered(machine)) return; // removed meanwhile: nothing to clean up or blame
-      if (!lost) this.store.addKill(machine.name, dir);
-      // The machine takes no more tasks until a probe of it succeeds, so a
-      // machine that cannot start tasks is not tried over and over.
-      if (this.store.getMachine(machine.name)?.status === "ready") {
-        this.store.updateMachine(machine.name, { status: "error", error: message });
-      }
       return;
     }
     if (current()) this.store.confirmTaskStart(task.id);

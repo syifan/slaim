@@ -282,7 +282,8 @@ decides which tasks go into which machine's queue, in what order, and when;
 it may take tasks back from a queue, or cancel jobs. Say until
 when a wish holds, if it ends; times are read in the cluster's time zone
 unless you name another. They are not exact: the agent wakes itself at the
-time, and a task that started before then runs to its end. \`GET /api/sessions/<id>\` shows \`status\` (open,
+time, and tasks already in a machine's queue can still start there after it,
+until the agent has changed that queue; a task that started runs to its end. \`GET /api/sessions/<id>\` shows \`status\` (open,
 done, declined, lasting, ended, withdrawn), \`resolution\` (the agent's answer) and \`agentChanges\` (what it
 changed, each with a reason). \`lasting\` means that what you asked for stays in force,
 also for jobs you submit later, until \`endsAt\` or, if that is null, until

@@ -152,6 +152,26 @@ describe("query_machine", () => {
     expect(fourth).toMatchObject({ queuedTasks: 51 });
     expect(jobs(fourth)).toEqual([2]);
   });
+
+  it("splits a run where the indices have a gap, also across pages", async () => {
+    const c = testCluster();
+    const store = c.slaim.store;
+    await c.addMachine("m1");
+    store.updateMachine("m1", { draining: true });
+    store.createJob(newJob(10));
+    // Tasks 0-1, then 4-5 and 8 of job 1 follow each other in the queue, as after a backfill took 2-3 and 6-7.
+    for (const [firstIndex, lastIndex] of [[0, 1], [4, 5], [8, 8]] as const) {
+      store.enqueue({ machine: "m1", jobId: 1, count: 10, firstIndex, lastIndex, fit: anySize });
+    }
+    const run = (r: { firstIndex: number; lastIndex: number; tasks: number }) => [r.firstIndex, r.lastIndex, r.tasks];
+    expect(store.queueOrder("m1", 10).runs.map(run)).toEqual([[0, 1, 2], [4, 5, 2], [8, 8, 1]]);
+    const paged = [];
+    for (let page = store.queueOrder("m1", 1); ; page = store.queueOrder("m1", 1, page.next!)) {
+      paged.push(...page.runs.map(run));
+      if (page.next === null) break;
+    }
+    expect(paged).toEqual([[0, 1, 2], [4, 5, 2], [8, 8, 1]]);
+  });
 });
 
 describe("agent", () => {
