@@ -325,14 +325,16 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
 
   /**
    * Every tool that writes into a session checks this first; a message if it
-   * may not: what `unsettled` says. After a question of the agent's own
-   * nothing goes there before the reply: the question would no longer count
-   * as open, and what waits for the reply would go ahead. Nor while a message
-   * there has not been given to the run, e.g. a reply that came while it
-   * thought, or while its texts are left out of the prompt: what the run
-   * would write is without them.
+   * may not: what `unsettled` and `unseen` say. After a question of the
+   * agent's own nothing goes there before the reply: the question would no
+   * longer count as open, and what waits for the reply would go ahead. Nor
+   * while a message there has not been given to the run, e.g. a reply that
+   * came while it thought, while its texts are left out of the prompt, or
+   * before the run has been shown all that was said there, e.g. an earlier
+   * correction beyond what the prompt shows: what the run would write is
+   * without them.
    */
-  const mayNotWrite = (sessionId: number): string | null => unsettled(sessionId);
+  const mayNotWrite = (sessionId: number): string | null => unsettled(sessionId) ?? unseen(sessionId);
 
   /**
    * A note is the admins' word: checks that one of them said what it is

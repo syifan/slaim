@@ -654,6 +654,33 @@ describe("the agent and a session", () => {
     expect(run(c, 2).prompt).not.toMatch(/never on m1|handled long ago|part 33/);
   });
 
+  it("writes nothing into a session, nor answers it anew, before it has been shown all that was said there", async () => {
+    const answer = resolve(1, "lasting", "Kept off m1 and m2, as before.");
+    const c = testCluster({
+      model: scripted(
+        call(resolve(1, "lasting", "Kept off m1.")), say("Kept."),
+        call(resolve(1, "lasting", "Kept off m1 and m2.")), say("Kept."),
+        call(tell(1, "Noted."), answer, ["query_session", { sessionId: 1 }]), call(tell(1, "Noted."), answer), say("Kept."),
+      ),
+    });
+    await ask(c, "keep my jobs off m1"); // message 1; the answer is 2
+    await write(c, 1, "and off m2"); // 3, handled by the second run; its answer is 4
+    const { store } = c.slaim;
+    store.transaction(() => {
+      for (let i = 1; i <= 23; i++) {
+        const { id } = store.addMessage(1, { author: "alice", text: `part ${i}` });
+        store.addAgentEvent({ type: "message_posted", messageId: id, user: "alice", sessionId: 1 });
+      }
+    });
+    await write(c, 1, "part 24"); // 28: the third run is shown 1 and 5 to 28
+    expect(state(c, 3).lastingSessions[0]).toMatchObject({ earlierMessagesNotShown: 3 });
+    const UNSEEN = { ok: false, error: "you have not been shown all that was said in session 1 in this run, which may have changed it: call query_session first" };
+    const [first, second] = run(c, 3).steps.map((s) => s.toolCalls.map((x) => x.output as any));
+    expect(first).toEqual([UNSEEN, UNSEEN, expect.objectContaining({ sessionId: 1, status: "lasting" })]);
+    expect(second).toMatchObject([{ ok: true }, { ok: true, status: "lasting" }]);
+    expect(await get(c, "/api/sessions/1")).toMatchObject({ resolution: "Kept off m1 and m2, as before.", runId: 3, messages: 30 });
+  });
+
   it("takes no word from a finished job's session whose question was never answered", async () => {
     const c = testCluster({ model: scripted(release(1), say("Ok."), release(2), say("Ok."), call(tell(1, "never mind"), ["cancel_job", { jobId: 2, because: { messageId: 1 }, reason: "x" }]), say("Seen."))});
     await submit(c);

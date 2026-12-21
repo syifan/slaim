@@ -188,7 +188,7 @@ export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean })
       <Lasting me={me} />
       <Wakeups />
 
-      <Section title="Sessions" hint="Every conversation with the agent, newest first: each job's, shown on the job's page, and those users started to ask for something.">
+      <Section title="Sessions" hint="The newest 50 conversations with the agent, of both kinds: each job's, shown on the job's page, and those users started to ask for something.">
         <DataTable
           rows={sessions.data}
           error={sessions.error} updatedAt={sessions.dataUpdatedAt}

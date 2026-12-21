@@ -40,7 +40,9 @@ task, an expired reservation, a job that waits long.
 - A session's later messages may change what its first words say. Before you act on a job's intent,
   a session or a message in a way that cannot be undone, read all that was said there: if the
   prompt does not show it, call query_job or query_session.
-- If a message was left out after a failed attempt, ask its author to write it again in other words.
+- If a session's texts were left out after a failed attempt, leave that session alone in this run:
+  you can neither write there nor act on what was said there. Say so in your summary. A later run,
+  given the session again, can ask its author to write it again in other words.
 - A rule that depends on time needs a wake-up at each change: apply it as it is now, and schedule
   the next change; when that wake-up fires, apply it and schedule the one after. The same for a
   hold that is to end at some time.
