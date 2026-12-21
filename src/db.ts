@@ -1460,6 +1460,19 @@ export class Store {
     });
   }
 
+  /**
+   * How long a job's tasks that succeeded ran, by program (fingerprint), the
+   * programs with the most such tasks first: how many, on average and at most.
+   */
+  taskDurations(jobId: number, limit: number): { program: string; succeeded: number; meanMs: number; maxMs: number }[] {
+    return this.all<{ program: string; succeeded: number; meanMs: number; maxMs: number }>(
+      `SELECT fingerprint AS program, count(*) AS succeeded, round(avg(finishedAt - startedAt)) AS meanMs, max(finishedAt - startedAt) AS maxMs
+       FROM tasks WHERE jobId = ? AND state = 'succeeded' AND startedAt IS NOT NULL
+       GROUP BY fingerprint ORDER BY succeeded DESC, fingerprint LIMIT ?`,
+      jobId, limit,
+    );
+  }
+
   /** How many queued tasks of a job, within the range of indices, declare more than `fit` allows. */
   countTooLarge(e: { jobId: number; firstIndex?: number; lastIndex?: number; fit: Resources }): number {
     return this.get<{ n: number }>(

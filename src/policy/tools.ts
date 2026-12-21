@@ -3,6 +3,7 @@ import { z } from "zod";
 import { TASK_STATES, UNFINISHED_STATES, limits, userKey, type JobSummary, type Machine, type Message, type Session, type Store } from "../db.ts";
 import { WEEKDAYS, headTimeZone, isTimeOfDay, nextDue, type Repeat } from "../recurrence.ts";
 import { matches, type Resources } from "../scheduler.ts";
+import { cancelJob, type PolicyEvent } from "./events.ts";
 import type { Redact } from "./redact.ts";
 
 const reason = z.string().min(1).describe("Why you make this change. Shown to users and admins.");
@@ -65,6 +66,16 @@ export const sessionState = (store: Store, s: Session, about?: Concerned) => ({
   awaitingReply: s.awaitingReply,
 });
 
+/**
+ * The state shows this many machines whose queues hold a job's tasks, and of
+ * a machine's queue this many jobs; the rest is counted. That keeps the state
+ * small with many jobs over many machines; query_machine shows a whole queue.
+ */
+const SHOWN_PLACES = 5;
+
+/** What a list leaves out: how many of them, with how many tasks. */
+const others = (rest: { tasks: number }[]) => ({ count: rest.length, tasks: rest.reduce((n, r) => n + r.tasks, 0) });
+
 /** A job as the agent sees it, without what was said about it. */
 const jobState = (j: JobSummary) => ({
   id: j.id,
@@ -77,8 +88,9 @@ const jobState = (j: JobSummary) => ({
   /** Its owner may add tasks to it later. */
   acceptsTasks: j.acceptsTasks,
   taskCounts: j.taskCounts,
-  /** How many of its tasks are in each machine's queue. */
-  ...(j.pendingOn.length ? { pendingOn: Object.fromEntries(j.pendingOn.map((p) => [p.machine, p.tasks])) } : {}),
+  /** How many of its tasks are in each machine's queue: the machines with the most. */
+  ...(j.pendingOn.length ? { pendingOn: Object.fromEntries(j.pendingOn.slice(0, SHOWN_PLACES).map((p) => [p.machine, p.tasks])) } : {}),
+  ...(j.pendingOn.length > SHOWN_PLACES ? { pendingOnOtherMachines: others(j.pendingOn.slice(SHOWN_PLACES)) } : {}),
   perTask: j.taskResources,
   constraints: { os: j.os, arch: j.arch, labels: j.labels },
   submittedAt: iso(j.createdAt),
@@ -205,9 +217,15 @@ export function snapshot(store: Store, about: Concerned = concernedWith()) {
         runningTasks: here.length,
         coresInUse: here.reduce((n, t) => n + t.cores, 0),
         measuredLoad: m.load1,
-        /** Its pending tasks, by job, the job first that has waited longest. */
+        /** Its pending tasks, by job, the job first that has waited longest; query_machine shows them all. */
         queue: queue
-          ? { tasks: queue.tasks, cores: queue.cores, waitingSince: iso(queue.since), jobs: queue.jobs.map((j) => ({ ...j, since: iso(j.since) })) }
+          ? {
+              tasks: queue.tasks,
+              cores: queue.cores,
+              waitingSince: iso(queue.since),
+              jobs: queue.jobs.slice(0, SHOWN_PLACES).map((j) => ({ ...j, since: iso(j.since) })),
+              ...(queue.jobs.length > SHOWN_PLACES ? { otherJobs: others(queue.jobs.slice(SHOWN_PLACES)) } : {}),
+            }
           : { tasks: 0 },
       };
     }),
@@ -223,20 +241,33 @@ export function snapshot(store: Store, about: Concerned = concernedWith()) {
   };
 }
 
+/** `query_job` tells how long the tasks of this many of a job's programs took, those with the most tasks that succeeded. */
+const DURATION_PROGRAMS = 10;
+
 /** `query_machine` shows this many runs of a machine's queue, the first, and counts the tasks after them. */
 const QUEUE_RUNS = 100;
+
+/** What the tools set going outside the database. */
+export interface AgentHooks {
+  /** Records an event for the agent, in the transaction of the change it is about. */
+  emit: (event: PolicyEvent) => void;
+  /** A machine's queue changed: the dispatcher runs soon, once for many changes. */
+  queuesChanged: () => void;
+  /** Running tasks wait to be killed: their machines are polled at once. */
+  killsWaiting: () => void;
+}
 
 /**
  * The policy agent's whole reach. Every tool that changes something takes a
  * reason and writes it to the agent log of the current run. The tools put
  * tasks in the machines' queues and take them out, and say in which order
  * they start; none starts a task, runs a command or reads a file: the
- * dispatcher starts what fits. `queuesChanged` is called when a queue has
- * changed. Once the run is stopped (`signal`) the tools do nothing any more.
- * What they return to the model has no API keys in it. `about` is what the
- * run's prompt was made with.
+ * dispatcher starts what fits, soon after `hooks.queuesChanged` (one
+ * request per tool call that changed a queue). Once the run is stopped
+ * (`signal`) the tools do nothing any more. What they return to the model
+ * has no API keys in it. `about` is what the run's prompt was made with.
  */
-export function agentTools(store: Store, runId: number, redact: Redact, signal: AbortSignal, about: Concerned, queuesChanged: () => void = () => {}) {
+export function agentTools(store: Store, runId: number, redact: Redact, signal: AbortSignal, about: Concerned, hooks: AgentHooks) {
   /**
    * Makes one change together with its log entry, or neither: no change
    * without a recorded reason. `apply` returns the details to log, or a
@@ -393,7 +424,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       for (const c of changes) store.logAgentAction(runId, action, c, redact(why));
       return { ok: true as const, changes };
     });
-    if (result.ok) queuesChanged();
+    if (result.ok) hooks.queuesChanged();
     return result;
   };
 
@@ -418,7 +449,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       }),
     }),
     query_job: tool({
-      description: `One job in detail, with its session (its first and the latest ${QUERIED_MESSAGES} messages) and up to 50 of its tasks in the given state.`,
+      description: `One job in detail, with its session (its first and the latest ${QUERIED_MESSAGES} messages), how long its tasks that succeeded took, by program, and up to 50 of its tasks in the given state, each with how long it ran (durationMs) or runs so far (runningForMs).`,
       inputSchema: z.object({
         jobId: z.number().int(),
         taskState: z.enum(TASK_STATES).optional(),
@@ -426,6 +457,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       execute: async ({ jobId, taskState }) => {
         const job = store.getJobSummary(jobId);
         if (!job) return fail(`no job ${jobId}`);
+        const now = Date.now();
         const tasks = store.listTasks({ jobId, state: taskState, limit: 50 }).map((t) => ({
           id: t.id,
           command: t.command,
@@ -440,10 +472,13 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           diskMb: t.diskMb,
           exitCode: t.exitCode,
           peakMemoryMb: t.peakMemoryMb,
+          ...(t.startedAt === null ? {} : t.finishedAt !== null ? { durationMs: t.finishedAt - t.startedAt } : t.state === "running" ? { runningForMs: now - t.startedAt } : {}),
         }));
+        /** Of its tasks that succeeded. */
+        const durations = store.taskDurations(jobId, DURATION_PROGRAMS);
         const { intent: _, ...fields } = job;
-        if (about.jobs.get(jobId)) return { job: { ...fields, name: LEFT_OUT, intent: LEFT_OUT }, tasks };
-        return { job: fields, ...conversation(store, job.sessionId, job.messages, [], about.queried, QUERIED_MESSAGES), tasks };
+        if (about.jobs.get(jobId)) return { job: { ...fields, name: LEFT_OUT, intent: LEFT_OUT }, durations, tasks };
+        return { job: fields, ...conversation(store, job.sessionId, job.messages, [], about.queried, QUERIED_MESSAGES), durations, tasks };
       },
     }),
     query_session: tool({
@@ -513,8 +548,10 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           ...change("enqueue", reason, () => {
             const m = store.getMachine(name);
             if (!m) return `no machine ${name}`;
-            const job = unfinished(jobId);
-            if (typeof job === "string") return job;
+            // The job's row only: its summary would count the tasks of a large job for every entry.
+            const job = store.getJob(jobId);
+            if (!job) return `no job ${jobId}`;
+            if (job.cancelled) return `job ${jobId} is finished: cancelled`;
             if (job.held) return `job ${jobId} is held by its owner until they start it: you are told when they do`;
             if (m.cores === null) return `${name} has not been probed yet: its size is not known`;
             const wrong = mismatch(m, job);
@@ -525,11 +562,15 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
             const tooLarge = tasks < count ? store.countTooLarge(range) : 0;
             const { cores, memoryMb, gpus, diskMb } = size(m);
             const has = `${name} has ${cores} cores, ${memoryMb} MB of memory, ${gpus} GPUs and ${diskMb} MB of free disk`;
-            if (tasks === 0) return tooLarge ? `the queued tasks of job ${jobId} need more than ${has}` : `job ${jobId} has no queued tasks${firstIndex ?? lastIndex ? " in that range" : ""}`;
+            if (tasks === 0) {
+              if (tooLarge) return `the queued tasks of job ${jobId} need more than ${has}`;
+              const finished = unfinished(jobId);
+              return typeof finished === "string" ? finished : `job ${jobId} has no queued tasks${firstIndex ?? lastIndex ? " in that range" : ""}`;
+            }
             return { machine: name, jobId, tasks, ...(tooLarge ? { tooLarge, why: `${tooLarge} of its queued tasks need more than ${has}: they stay queued` } : {}) };
           }),
         }));
-        if (results.some((r) => r.ok)) queuesChanged();
+        if (results.some((r) => r.ok)) hooks.queuesChanged();
         return { ok: results.every((r) => r.ok), results };
       },
     }),
@@ -563,8 +604,8 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     cancel_job: tool({
       description: "Cancel a job for good and kill its running tasks. Only if a standalone session of its owner's, a message in the owner's sessions, the global note or the job's own intent calls for it, which you name. Not while a question of yours in the job's session, or in the session you name, waits for a reply, nor if someone has written there what this run was not given. But for the global note, you must have been shown all that was said in the job's session, and in the session you name: call query_job or query_session first if not.",
       inputSchema: z.object({ jobId: z.number().int(), because: z.union([ground, z.object({ intent: z.literal(true) })]), reason }),
-      execute: async ({ jobId, because, reason }) =>
-        change("cancel_job", reason, () => {
+      execute: async ({ jobId, because, reason }) => {
+        const result = change("cancel_job", reason, () => {
           const job = unfinished(jobId);
           if (typeof job === "string") return job;
           const refused = "intent" in because ? (job.intent.trim() ? null : `job ${jobId} has no intent`) : checkGround(because, job.user);
@@ -572,9 +613,13 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           // The global note is the admins' word, whatever the owner said; on the owner's word, all of it counts.
           const wait = unsettled(job.sessionId) ?? ("globalNote" in because ? null : unseen(job.sessionId)) ?? ("intent" in because ? null : groundUnsettled(because));
           if (wait) return wait;
-          const cancelled = store.cancelJob(jobId);
+          // As when its owner cancels it: the counts wake a later run, which can fill the room it leaves.
+          const cancelled = cancelJob(store, hooks.emit, jobId);
           return { jobId, because, cancelled };
-        }),
+        });
+        if (result.ok) hooks.killsWaiting();
+        return result;
+      },
     }),
     resolve_session: tool({
       description:

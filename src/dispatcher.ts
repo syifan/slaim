@@ -149,10 +149,16 @@ export class Dispatcher {
       const now = this.store.getTask(task.id);
       return now?.state === "running" && now.attempt === task.attempt;
     };
+    /** The machine as it was booked still takes tasks: not drained, put in error by a failed start, removed or replaced meanwhile. */
+    const takes = () => {
+      const now = this.store.getMachine(machine.name);
+      return now?.id === machine.id && now.status === "ready" && !now.draining;
+    };
     try {
       // A start can wait for a connection to its worker. If the task was
-      // cancelled by the time its turn comes, or the head is shutting down
-      // (the task could not fetch its inputs), nothing is sent.
+      // cancelled by the time its turn comes, the machine no longer takes
+      // tasks, or the head is shutting down (the task could not fetch its
+      // inputs), nothing is sent.
       const sent = await this.executor.startTask(
         targetOf(machine),
         {
@@ -169,10 +175,10 @@ export class Dispatcher {
             SLAIM_ARCH: machine.arch ?? "",
           },
         },
-        () => !this.paused && current(),
+        () => !this.paused && current() && takes(),
       );
       if (!sent) {
-        // Nothing ran. If the task is still on this attempt, it waits in the machine's queue again.
+        // Nothing ran. If the task is still on this attempt, it waits at the front of the machine's queue again.
         this.store.putBack(task);
         return;
       }

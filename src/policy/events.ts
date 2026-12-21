@@ -1,3 +1,4 @@
+import type { QueueChange, Store } from "../db.ts";
 import type { Redact } from "./redact.ts";
 
 /**
@@ -57,6 +58,27 @@ export const outlastsOff = (event: PolicyEvent): boolean =>
     "global_note_changed", "session_ended", "wakeup_due", "message_posted", "machine_note_changed",
     "tasks_queued", "tasks_finished", "tasks_lost", "machine_changed",
   ].includes(event.type);
+
+/**
+ * Cancels a job, for its owner or for the policy agent, and tells the agent
+ * in the same transaction how many of its tasks were cancelled where, as for
+ * tasks that ended: the room they leave may want filling. Returns those
+ * counts. Its running tasks are killed with the next poll of their machines.
+ */
+export function cancelJob(store: Store, emit: (event: PolicyEvent) => void, jobId: number): { machine: string | null; tasks: number }[] {
+  return store.transaction(() => {
+    const cancelled = store.cancelJob(jobId);
+    for (const { machine, tasks } of cancelled) emit({ type: "tasks_finished", jobId, machine, succeeded: 0, failed: 0, cancelled: tasks });
+    return cancelled;
+  });
+}
+
+/** Tells the agent of tasks that went back to the global queue from machines' queues: one event per job. */
+export function emitRequeued(emit: (event: PolicyEvent) => void, back: QueueChange[]): void {
+  for (const [jobId, changes] of Map.groupBy(back, (c) => c.jobId)) {
+    emit({ type: "tasks_queued", jobId, tasks: changes.reduce((n, c) => n + c.tasks, 0) });
+  }
+}
 
 /** The event with its free text redacted; what it is and whom it is about stay as they are. */
 export function redactEvent(event: PolicyEvent, redact: Redact): PolicyEvent {

@@ -45,6 +45,13 @@ function Preview({ task, file, live }: { task: Task; file: FileEntry; live: bool
   );
 }
 
+/** Where the task is, or ran; a finished task without a machine never started. */
+const machineOf = (task: Task): string => {
+  if (task.state === "queued") return "in the global queue";
+  if (task.state === "pending") return `in the queue of ${task.machine}`;
+  return task.machine ?? "never started";
+};
+
 function Details({ task, mayChange }: { task: Task; mayChange: boolean }) {
   // Reading from the worker costs an SSH round trip, so a running task's output is refreshed at the slow rate.
   const live = task.state === "running";
@@ -56,7 +63,7 @@ function Details({ task, mayChange }: { task: Task; mayChange: boolean }) {
     <Stack gap="md">
       <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="sm">
         <Fact label="State" value={<Group gap="xs"><StateChip state={task.state} label={task.state === "pending" ? `pending on ${task.machine}` : task.state} />{mayChange && <CancelTask task={task} />}</Group>} />
-        <Fact label="Machine" value={task.state === "pending" ? `in the queue of ${task.machine}` : task.machine ?? "in the global queue"} />
+        <Fact label="Machine" value={machineOf(task)} />
         <Fact label="Attempt" value={task.attempt} />
         <Fact label="Exit code" value={task.exitCode ?? "none"} />
         <Fact label="Declared" value={resources(task)} />

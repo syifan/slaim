@@ -67,8 +67,8 @@ Items under **Deferred** are agreed to be left out of the first version.
 
 ## Jobs and tasks
 
-- A **job** is one submission, e.g. a sweep of 10,000 simulations. Priority,
-  constraints, intent text and input files belong to the job.
+- A **job** is one submission, e.g. a sweep of 10,000 simulations.
+  Constraints, intent text and input files belong to the job.
 - A **task** is one execution of one program inside a job. Tasks are the unit
   of scheduling and execution.
 - A job lists **every task explicitly** in JSON or JSONL: one entry per task

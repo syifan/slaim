@@ -24,6 +24,12 @@ export interface TestCluster {
   /** Polls the workers and schedules, then waits until task starts have been delivered. */
   tick(): Promise<void>;
   /**
+   * Waits until the policy agent has nothing to do, the polls and the
+   * scheduling pass that its changes asked for have run, and the starts are
+   * delivered.
+   */
+  settle(): Promise<void>;
+  /**
    * Puts up to `count` (by default all) queued tasks of a job in a machine's
    * queue, as the policy agent does, and lets the dispatcher start what fits;
    * returns how many. Without the agent nothing else does.
@@ -125,6 +131,11 @@ export function testCluster(
     },
     async tick() {
       await slaim.monitor.requestTick();
+      await slaim.dispatcher.settled();
+    },
+    async settle() {
+      await slaim.policy.idle();
+      await slaim.monitor.settled();
       await slaim.dispatcher.settled();
     },
     enqueue(jobId, machine, count = 1_000_000) {

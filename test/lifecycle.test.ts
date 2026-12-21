@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { FakeExecutor } from "../src/executor/fake.ts";
-import { dir, job, tempDir, testCluster, type TestCluster } from "./helpers.ts";
+import { anySize, dir, job, newJob, tempDir, testCluster, type TestCluster } from "./helpers.ts";
 
 const states = async (c: ReturnType<typeof testCluster>, jobId: number) =>
   (await c.api("alice", "GET", `/api/jobs/${jobId}/tasks`)).body.map((t: any) => t.state);
@@ -299,6 +299,66 @@ describe("races", () => {
     expect(c.executor.task(dir("1-0"))).toBeUndefined();
     expect(c.slaim.store.getMachine("m1")!.status).toBe("ready");
     expect(c.slaim.store.getTask(1)!).toMatchObject({ state: "cancelled", startedAt: null });
+  });
+
+  it("sends no start that waited for a connection while an admin drained the machine; it waits first in the queue", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    const realStart = c.executor.startTask.bind(c.executor);
+    const connect: (() => void)[] = [];
+    c.executor.startTask = async (...args) => {
+      await new Promise<void>((r) => connect.push(r)); // all sessions to the worker are busy
+      return realStart(...args);
+    };
+    await c.api("alice", "POST", "/api/jobs", job(2));
+    c.enqueue(1, "m1", 1);
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    c.enqueue(2, "m1");
+    expect(connect).toHaveLength(2); // both booked in one pass
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain");
+    for (const r of connect.splice(0)) r();
+    await c.slaim.dispatcher.settled();
+    expect(c.executor.workers.get("m1")!.tasks.size).toBe(0);
+    // Back in the queue, ahead of what is put there later.
+    expect(await states(c, 1)).toEqual(["pending", "queued"]);
+    c.enqueue(1, "m1");
+    const queue = c.slaim.store.queueOrder("m1", 10).runs.map((r) => [r.jobId, r.firstIndex, r.lastIndex]);
+    // Runs of a job's tasks that follow each other: either job 2's put-back task first, or job 1's.
+    expect([[[2, 0, 0], [1, 0, 1]], [[1, 0, 0], [2, 0, 0], [1, 1, 1]]]).toContainEqual(queue);
+    expect(c.slaim.store.getMachine("m1")!.status).toBe("ready"); // nobody's fault
+
+    c.executor.startTask = realStart;
+    c.slaim.store.setParams({ slowStartTasks: 10 });
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain", { draining: false });
+    await c.slaim.dispatcher.settled();
+    expect(await states(c, 1)).toEqual(["running", "running"]);
+    expect(await states(c, 2)).toEqual(["running"]);
+  });
+
+  it("sends no further start to a machine that a failed start has put in error", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    const realStart = c.executor.startTask.bind(c.executor);
+    const connect: (() => void)[] = [];
+    let sent = 0;
+    c.executor.startTask = async (target, spec, stillWanted) => {
+      const first = connect.length === 0;
+      await new Promise<void>((r) => connect.push(r));
+      if (first) throw new Error("disk full");
+      const went = await realStart(target, spec, stillWanted);
+      if (went) sent++;
+      return went;
+    };
+    await c.api("alice", "POST", "/api/jobs", job(2));
+    c.enqueue(1, "m1");
+    expect(connect).toHaveLength(2);
+    connect[0]!();
+    await vi.waitFor(() => expect(c.slaim.store.getMachine("m1")!.status).toBe("error"));
+    connect[1]!();
+    await c.slaim.dispatcher.settled();
+    expect(sent).toBe(0);
+    expect(c.slaim.store.getTask(1)).toMatchObject({ state: "queued", machine: null }); // the failed start: for the agent to place anew
+    expect(c.slaim.store.getTask(2)).toMatchObject({ state: "pending", machine: "m1" }); // never sent: it waits in the queue
   });
 
   it("dates a measurement by when it was asked for, so a start answered meanwhile still counts", async () => {
@@ -785,6 +845,26 @@ describe("machines", () => {
     expect((await c.api("admin", "DELETE", "/api/admin/machines/m1")).status).toBe(200);
     expect((await c.api("admin", "GET", "/api/machines")).body).toEqual([]);
     expect((await c.api("alice", "GET", "/api/tasks/2")).body).toMatchObject({ state: "queued", machine: null });
+  });
+
+  it("tells the agent of the tasks that a removed machine's queue gives back, also of a job beyond those its state lists", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    const events: unknown[] = [];
+    c.slaim.policy.emit = (e) => void events.push(e);
+    // The oldest of 201 jobs, beyond the 200 newest that the agent's state lists.
+    for (let i = 0; i < 201; i++) c.slaim.store.createJob({ ...newJob(3), user: "alice" });
+    expect(c.slaim.store.listJobs({ state: "unfinished", limit: 200 }).map((j) => j.id)).not.toContain(1);
+    c.slaim.store.enqueue({ machine: "m1", jobId: 1, count: 3, fit: anySize });
+    c.slaim.store.enqueue({ machine: "m1", jobId: 201, count: 1, fit: anySize });
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain");
+    events.length = 0;
+    expect((await c.api("admin", "DELETE", "/api/admin/machines/m1")).status).toBe(200);
+    expect(events).toEqual([
+      { type: "tasks_queued", jobId: 1, tasks: 3 },
+      { type: "tasks_queued", jobId: 201, tasks: 1 },
+      { type: "machine_changed", machine: "m1", status: "removed" },
+    ]);
   });
 
   it("measures a machine when probing it, and gives a machine that is busy no tasks", async () => {

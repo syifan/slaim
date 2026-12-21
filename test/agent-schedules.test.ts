@@ -13,7 +13,7 @@ afterEach(() => void vi.useRealTimers());
 
 const shown = (model: MockLanguageModelV4, n: number) => JSON.stringify(model.doGenerateCalls.at(n)!.prompt);
 /** Waits until the agent has nothing to do and the starts that follow are delivered. */
-const settle = async (c: TestCluster) => (await c.slaim.policy.idle(), await c.slaim.dispatcher.settled());
+const settle = (c: TestCluster) => c.settle();
 /** A poll, and what follows from it. */
 const tick = async (c: TestCluster) => (await c.tick(), await settle(c));
 const submit = async (c: TestCluster, body: unknown, user = "alice") => {
@@ -354,26 +354,61 @@ describe("what the agent does with a job", () => {
     expect([places(c), c.slaim.store.pendingKills("m1")]).toEqual([["m1"], []]);
   });
 
-  it("cancel it with its tasks, whose machine takes others only once they are killed", async () => {
+  it("cancel it with its tasks, killed at once, whose machine takes others only once they are", async () => {
     const model = scripted(
       enqueue("m1", 1), say("1"), enqueue("m1", 2), say("2"),
       call(["cancel_job", { jobId: 1, because: { sessionId: 3 }, reason: "session 3" }]), say("Cancelled."),
-      say("Nothing to do."), // job 2's task finished
+      say("Nothing to do."), // told that job 1's task was cancelled on m1
     );
     const c = testCluster({ model });
     await c.addMachine("m1", { cores: 1 });
     await submit(c, job(1));
     await submit(c, job(1));
-    await ask(c, "cancel job 1"); // session 3: the jobs' are 1 and 2
-    expect([places(c), places(c, 2)]).toEqual([["cancelled"], ["pending on m1"]]);
-    expect(c.executor.task(dir("1-0"))!.status.state).toBe("running");
+    expect(places(c, 2)).toEqual(["pending on m1"]);
     const start = c.executor.startTask.bind(c.executor);
     c.executor.startTask = (...args) => {
       expect(c.executor.task(dir("1-0"))!.status.state).toBe("gone");
       return start(...args);
     };
-    await c.tick(); // one poll is enough
-    expect(places(c, 2)).toEqual(["m1"]);
+    await ask(c, "cancel job 1"); // session 3: the jobs' are 1 and 2; with the poll the cancel asks for, and the pass after it
+    expect([places(c), places(c, 2)]).toEqual([["cancelled"], ["m1"]]);
+    expect(c.executor.workers.get("m1")!.killed).toEqual([dir("1-0")]);
+  });
+
+  it("is shown how long its tasks took, by program, and how long a running one runs", async () => {
+    at("2027-03-01T06:00:00Z");
+    const model = scripted(enqueue("m1", 1), say("Queued."), call(["query_job", { jobId: 1 }]), say("Looked."));
+    const c = testCluster({ model });
+    await c.addMachine("m1");
+    wide(c);
+    await submit(c, job(3));
+    at("2027-03-01T06:03:00Z");
+    c.executor.finish(dir("1-0"), 0);
+    c.executor.finish(dir("2-0"), 0);
+    await tick(c); // the poll that sees them finished
+    const [{ durations, tasks }] = outputs(c, 2);
+    expect(durations).toEqual([{ program: "./sim --seed _", succeeded: 2, meanMs: 180_000, maxMs: 180_000 }]);
+    expect(tasks.map((t: any) => [t.index, t.state, t.durationMs ?? null, t.runningForMs ?? null])).toEqual([
+      [0, "succeeded", 180_000, null], [1, "succeeded", 180_000, null], [2, "running", null, 180_000],
+    ]);
+  });
+
+  it("cancel it on the last busy machine: the cancelled counts wake a run, which fills the room", async () => {
+    const model = scripted(
+      enqueue("m1", 1), say("1"), say("Job 2 waits: m1 is busy."),
+      call(["cancel_job", { jobId: 1, because: { sessionId: 3 }, reason: "session 3" }]), say("Cancelled."),
+      enqueue("m1", 2), say("m1 is free: job 2 goes there."),
+    );
+    const c = testCluster({ model });
+    await c.addMachine("m1", { cores: 1 });
+    await submit(c, job(1));
+    await submit(c, job(1), "bob");
+    expect([places(c), places(c, 2)]).toEqual([["m1"], ["queued"]]);
+    await ask(c, "cancel job 1"); // session 3; with the poll the cancel asks for (the kill), then a pass
+    const [woken] = await runs(c);
+    expect(woken.events).toEqual([{ type: "tasks_finished", jobId: 1, machine: "m1", succeeded: 0, failed: 0, cancelled: 1 }]);
+    expect(woken.changes).toMatchObject([{ action: "enqueue", detail: { machine: "m1", jobId: 2, tasks: 1 } }]);
+    expect([places(c), places(c, 2)]).toEqual([["cancelled"], ["m1"]]);
   });
 
   it.each([false, true])("are not made by a run during which the agent was turned off (and on again: %s)", async (restored) => {

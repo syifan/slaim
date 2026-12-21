@@ -64,11 +64,15 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     return [main, ...(backup.apiKey ? [backup] : [])].map((p) => (events, signal) =>
       runAgent(store, events, {
         model: model(p)!, provider: p.provider, modelName: modelName(p), maxSteps: main.maxSteps, redact, signal,
-        queuesChanged: () => dispatcher.schedule(),
+        hooks: {
+          emit: (e) => policy.emit(e),
+          queuesChanged: () => void monitor.requestSchedule(),
+          killsWaiting: () => void monitor.requestTick().catch((e) => console.error("monitor tick failed:", e)),
+        },
       }),
     );
   };
-  const policy = new PolicyEngine(store, runners, () => dispatcher.schedule(), { redact: (value) => currentRedactor()(value), retry: deps.agentRetry });
+  const policy = new PolicyEngine(store, runners, { redact: (value) => currentRedactor()(value), retry: deps.agentRetry });
   const monitor = new Monitor(store, executor, dispatcher, (e) => policy.emit(e), () => settings.get("monitor"));
   const closing = new AbortController();
   const auth = new Auth(store, config.auth, deps.fetch);

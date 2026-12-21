@@ -51,7 +51,6 @@ export class PolicyEngine {
 
   private store: Store;
   private agent: () => AgentRunner[];
-  private onChange: () => void;
   private redact: Redact;
   private retry: typeof RETRY;
 
@@ -60,13 +59,11 @@ export class PolicyEngine {
    *   first, or none if it is off. It is asked for every event and at the start of every run, so
    *   a change of its settings applies from the next run, and a run in progress finishes as it
    *   started; but turning the agent off stops it.
-   * @param onChange called after each run, since the agent may have changed the machines' queues.
    * @param options.redact takes the agent's API keys out of the events that are recorded.
    */
-  constructor(store: Store, agent: () => AgentRunner[], onChange: () => void, options: { redact: Redact; retry?: typeof RETRY | undefined }) {
+  constructor(store: Store, agent: () => AgentRunner[], options: { redact: Redact; retry?: typeof RETRY | undefined }) {
     this.store = store;
     this.agent = agent;
-    this.onChange = onChange;
     this.redact = options.redact;
     this.retry = options.retry ?? RETRY;
     this.wasOn = this.enabled;
@@ -173,9 +170,7 @@ export class PolicyEngine {
   private async run(attempt: (signal: AbortSignal) => Promise<boolean>): Promise<boolean> {
     this.attempt = new AbortController();
     try {
-      const ok = await attempt(this.attempt.signal);
-      this.onChange();
-      return ok;
+      return await attempt(this.attempt.signal);
     } catch (e) {
       console.error("policy agent run failed:", e);
       return false;

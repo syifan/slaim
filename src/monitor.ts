@@ -156,6 +156,22 @@ export class Monitor {
   }
 
   /**
+   * Asks for a scheduling pass as soon as the last one allows, e.g. after the
+   * policy agent changed a machine's queue. Requests until then share it, so a
+   * run that changes many queues costs one pass. Resolves when it has run.
+   */
+  requestSchedule(): Promise<void> {
+    return this.requestPass(0);
+  }
+
+  /** Resolves when no poll is under way and no scheduling pass is due: for tests and measurements. */
+  async settled(): Promise<void> {
+    while (this.due || this.polls.size > 0) {
+      await Promise.all([this.due?.done, ...[...this.polls.values()].map((p) => (p.next ?? p.current).catch(() => {}))]);
+    }
+  }
+
+  /**
    * The one way to make the monitor run a scheduling pass: after `delayMs`,
    * or later if the last pass was too recent. Requests until then share it.
    * Resolves when it has run.

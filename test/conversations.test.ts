@@ -17,7 +17,7 @@ afterEach(() => void vi.useRealTimers());
 const NEVER = { pausesMs: [1e9, 1e9], roundPauseMs: 1e9 };
 type Call = [tool: string, input: unknown];
 
-const settle = async (c: TestCluster) => (await c.slaim.policy.idle(), await c.slaim.dispatcher.settled());
+const settle = (c: TestCluster) => c.settle();
 /** Posts as a user on the website and waits for what the agent makes of it. */
 const post = async (c: TestCluster, path: string, body: unknown, user = "alice") => {
   const res = await c.api(user, "POST", path, body);

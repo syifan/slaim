@@ -5,7 +5,8 @@ import { Store } from "../src/db.ts";
 import { isCount, type PolicyEvent } from "../src/policy/events.ts";
 import { INTERRUPTED } from "../src/policy/agent.ts";
 import { PolicyEngine } from "../src/policy/engine.ts";
-import { dir, job, newJob, putGlobalNote, tempDir, testCluster } from "./helpers.ts";
+import { snapshot } from "../src/policy/tools.ts";
+import { anySize, dir, job, newJob, putGlobalNote, tempDir, testCluster } from "./helpers.ts";
 import { call, enqueue, say, scripted } from "./model.ts";
 
 /** What the model was shown in its n-th call, as text. */
@@ -48,7 +49,6 @@ describe("coalescing", () => {
     const batches: PolicyEvent[][] = [];
     let release!: () => void;
     let active = 0;
-    let changes = 0;
     const store = new Store(join(tempDir(), "slaim.db"));
     const engine = new PolicyEngine(
       store,
@@ -61,7 +61,6 @@ describe("coalescing", () => {
         active--;
         return true;
       }],
-      () => changes++,
       { redact: (x) => x },
     );
     const session = (sessionId: number): PolicyEvent => ({ type: "session_started", sessionId, messageId: sessionId, user: "a", text: "x" });
@@ -79,7 +78,6 @@ describe("coalescing", () => {
     await engine.idle();
 
     expect(batches.map((b) => b.map((e) => (e.type === "session_started" ? e.sessionId : e.type)))).toEqual([[1, 2], [3, "tasks_finished", "global_note_changed"]]);
-    expect(changes).toBe(2);
     engine.emit(session(4)); // idle again: a new run
     await engine.idle();
     expect(batches).toHaveLength(3);
@@ -96,6 +94,26 @@ describe("coalescing", () => {
     expect((await c.api("alice", "GET", `/api/sessions/${r.id}`)).body.status).toBe("open");
     expect((await c.api("alice", "GET", "/api/jobs/1")).body).toMatchObject({ state: "queued", taskCounts: { queued: 2 } });
     expect(c.executor.workers.get("m1")!.tasks.size).toBe(0);
+  });
+});
+
+describe("state", () => {
+  it("shows of a queue the jobs that waited longest and of a job the machines with most of its tasks, and counts the rest", async () => {
+    const c = testCluster();
+    const store = c.slaim.store;
+    for (let m = 1; m <= 7; m++) await c.addMachine(`m${m}`);
+    for (let j = 1; j <= 7; j++) store.createJob(newJob(28));
+    // Job j has 8 - m tasks in m's queue, so m1 has most; and the older the job, the longer its tasks wait.
+    for (let j = 1; j <= 7; j++) for (let m = 1; m <= 7; m++) store.enqueue({ machine: `m${m}`, jobId: j, count: 8 - m, fit: anySize });
+    const state = snapshot(store);
+    const m1 = state.machines.find((m) => m.name === "m1")!.queue as any;
+    expect(m1.tasks).toBe(49);
+    expect(m1.jobs.map((j: any) => j.jobId)).toEqual([1, 2, 3, 4, 5]);
+    expect(m1.otherJobs).toEqual({ count: 2, tasks: 14 });
+    const job1 = state.activeJobs.find((j) => j.id === 1)! as any;
+    expect(job1.pendingOn).toEqual({ m1: 7, m2: 6, m3: 5, m4: 4, m5: 3 });
+    expect(job1.pendingOnOtherMachines).toEqual({ count: 2, tasks: 3 });
+    expect(job1.taskCounts).toEqual({ pending: 28 });
   });
 });
 
@@ -130,8 +148,7 @@ describe("agent", () => {
     // bob's tasks go where the agent put them: not on m1.
     c.slaim.store.setParams({ slowStartTasks: 10 });
     await c.api("bob", "POST", "/api/jobs", job(3));
-    await c.slaim.policy.idle();
-    await c.slaim.dispatcher.settled();
+    await c.settle();
     expect(shown(model, 2)).toContain("m1 is yours for two days"); // the lasting session
     expect((await c.api("bob", "GET", "/api/tasks?state=running")).body.map((t: any) => t.machine)).toEqual(["m2"]);
     expect((await c.api("bob", "GET", "/api/jobs/1")).body).toMatchObject({ taskCounts: { running: 1, pending: 2 }, pendingOn: [{ machine: "m2", tasks: 2 }] });
@@ -183,8 +200,7 @@ describe("agent", () => {
     await c.addMachine("m1", { cores: 1 });
     c.slaim.store.setParams({ slowStartTasks: 10 });
     await c.api("alice", "POST", "/api/jobs", { ...job(2), tasks: [{ command: "./a 1" }, { command: "./a 2" }] });
-    await c.slaim.policy.idle();
-    await c.slaim.dispatcher.settled();
+    await c.settle();
     await c.api("bob", "POST", "/api/jobs", { ...job(1), intent: "urgent, paper deadline Friday", tasks: [{ command: "./b" }] });
     await c.slaim.policy.idle();
     expect(shown(model, 2)).toContain("urgent, paper deadline Friday");
@@ -274,7 +290,7 @@ describe("agent", () => {
     store.cancelJob(6);
     store.setParams({ slowStartTasks: 10 });
     await putGlobalNote(c, "fill the machines");
-    await c.slaim.policy.idle();
+    await c.settle();
 
     const results = (n: number) => (model.doGenerateCalls[n]!.prompt.at(-1)!.content[0] as any).output.value.results;
     const has = "x86 has 4 cores, 16000 MB of memory, 1 GPUs and 100000 MB of free disk";
@@ -390,8 +406,7 @@ describe("agent", () => {
     await c.addMachine("m1");
     c.slaim.store.setParams({ slowStartTasks: 10 });
     await c.api("alice", "POST", "/api/jobs", job(3));
-    await c.slaim.policy.idle();
-    await c.slaim.dispatcher.settled();
+    await c.settle();
     c.executor.finish(dir("1-0"), 2);
     c.executor.finish(dir("2-0"), 0);
     c.executor.finish(dir("3-0"), 0);

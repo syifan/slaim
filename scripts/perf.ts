@@ -16,6 +16,7 @@ import { createSlaim } from "../src/app.ts";
 import { parseConfig } from "../src/config.ts";
 import { schedulerInput } from "../src/dispatcher.ts";
 import { FakeExecutor } from "../src/executor/fake.ts";
+import { agentTools, concernedWith } from "../src/policy/tools.ts";
 import { fingerprint, schedule } from "../src/scheduler.ts";
 import { machineViews } from "../src/views.ts";
 import { seed } from "./seed.ts";
@@ -26,7 +27,8 @@ const TARGET_MS = 200;
 const dataDir = mkdtempSync(join(tmpdir(), "slaim-perf-"));
 const raw = { auth: { admins: ["admin"], devMode: true } };
 writeFileSync(join(dataDir, "config.json"), JSON.stringify(raw));
-const slaim = createSlaim(parseConfig(raw), { dataDir, executor: new FakeExecutor(), headPublicKey: "ssh-ed25519 AAAAPERF perf" });
+const executor = new FakeExecutor();
+const slaim = createSlaim(parseConfig(raw), { dataDir, executor, headPublicKey: "ssh-ed25519 AAAAPERF perf" });
 
 let t = performance.now();
 const seeded = seed(slaim.store);
@@ -140,9 +142,47 @@ const [moved, enqueueMs] = time(() => slaim.store.enqueue({ machine: "epyc-002",
 const [, reorderMs] = time(() => slaim.store.reorder({ jobId: big, to: "front" }));
 const [, queuesMs] = time(() => slaim.store.queues());
 const [back, dequeueMs] = time(() => slaim.store.dequeue({ jobId: big }));
+const [, durationsMs] = time(() => slaim.store.taskDurations(big, 10));
 console.log(
   `Queue operations on job #${big}: enqueue ${moved.toLocaleString()} tasks ${enqueueMs.toFixed(0)} ms, reorder to the front ${reorderMs.toFixed(0)} ms, ` +
-    `all queues ${queuesMs.toFixed(0)} ms, dequeue all ${back.reduce((n, c) => n + c.tasks, 0).toLocaleString()} from ${back.length} machines ${dequeueMs.toFixed(0)} ms.`,
+    `all queues ${queuesMs.toFixed(0)} ms, dequeue all ${back.reduce((n, c) => n + c.tasks, 0).toLocaleString()} from ${back.length} machines ${dequeueMs.toFixed(0)} ms; ` +
+    `how long its tasks took, by program (query_job) ${durationsMs.toFixed(0)} ms.`,
+);
+
+// The agent's enqueue tool itself, 200 entries on the big job; then the one
+// scheduling pass it asks for, which starts what fits on workers that answer,
+// and page calls sent as the tool returns, which wait for that pass.
+for (const m of slaim.store.listMachines()) executor.addWorker(m.host, { cores: m.cores ?? 1, memoryMb: m.memoryMb ?? 1 });
+const ready = slaim.store.listMachines().filter((m) => m.status === "ready" && !m.draining && m.labels.includes("epyc")).map((m) => m.name);
+const entries = Array.from({ length: 200 }, (_, i) => ({ machine: ready[i % ready.length]!, jobId: big, count: 100 }));
+const runId = slaim.store.startAgentRun({ eventIds: [], provider: "perf", model: "perf", instructions: "", prompt: "" });
+let passAsked = 0;
+const hooks = { emit: () => {}, queuesChanged: () => void (passAsked++, slaim.monitor.requestSchedule()), killsWaiting: () => {} };
+const tools = agentTools(slaim.store, runId, (x) => x, new AbortController().signal, concernedWith(), hooks);
+const dispatch = slaim.dispatcher.schedule.bind(slaim.dispatcher);
+let passMs = 0;
+slaim.dispatcher.schedule = () => {
+  const start = performance.now();
+  dispatch();
+  passMs += performance.now() - start;
+};
+const runningBefore = slaim.store.countTasks({ state: "running" });
+t = performance.now();
+const enqueued = (await tools.enqueue.execute!({ entries, reason: "perf" }, { toolCallId: "perf", messages: [], context: {} })) as { results: { tasks?: number }[] };
+const toolMs = performance.now() - t;
+const during = ["/api/machines", `/api/jobs/${big}`, "/api/cluster/summary", "/api/jobs?state=unfinished&limit=25"].map(async (path) => {
+  const start = performance.now();
+  const res = await slaim.app.request(path, { headers: { authorization: `Bearer ${token}` } });
+  await res.arrayBuffer();
+  return `${path} ${(performance.now() - start).toFixed(0)} ms`;
+});
+await slaim.monitor.settled();
+const pageTimes = await Promise.all(during);
+await slaim.dispatcher.settled();
+console.log(
+  `Enqueue tool, ${entries.length} entries on job #${big} (${enqueued.results.reduce((n, r) => n + (r.tasks ?? 0), 0).toLocaleString()} tasks): ${toolMs.toFixed(0)} ms; ` +
+    `${passAsked} pass requested, which took ${passMs.toFixed(0)} ms and started ${(slaim.store.countTasks({ state: "running" }) - runningBefore).toLocaleString()} tasks. ` +
+    `Page calls sent as the tool returned: ${pageTimes.join(", ")}.`,
 );
 
 slaim.store.close();

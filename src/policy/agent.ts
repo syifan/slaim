@@ -3,7 +3,7 @@ import { UNFINISHED_STATES, type AgentEvent, type AgentLogEntry, type AgentToolC
 import { isCount, type PolicyEvent } from "./events.ts";
 import { modelError } from "./model.ts";
 import type { Redact } from "./redact.ts";
-import { LEFT_OUT, agentTools, concernedWith, noteKey, stepEnded, localTime, sessionState, snapshot, type Concerned } from "./tools.ts";
+import { LEFT_OUT, agentTools, concernedWith, noteKey, stepEnded, localTime, sessionState, snapshot, type AgentHooks, type Concerned } from "./tools.ts";
 
 const INSTRUCTIONS = `
 You are the policy agent of slaim, a job scheduler for a small team that shares a few machines.
@@ -34,7 +34,7 @@ scheduled.
 - Keep every machine supplied: whenever you are woken, top up the queues of the machines that
   would otherwise run dry before tasks finish there again, which wakes you. Beyond that keep queues
   short: a task that is not in a queue yet you can still send anywhere. Judge by how long the tasks
-  take (query_job shows finished ones), not by how many they are. Put tasks of one job on many
+  take (query_job shows how long they took), not by how many they are. Put tasks of one job on many
   machines in one enqueue call.
 - Put tasks only where they can run: enqueue refuses a machine that has not the OS, architecture,
   labels or size a job's tasks need, and says why; choose another one then. A job its owner holds
@@ -81,7 +81,9 @@ scheduled.
   the changes with schedule_wakeup, a repeating one for what recurs, e.g. every day at 22:00 and at
   06:00; when one fires, apply the change it is for.
 - If unfinishedJobsNotListed is not 0, page through all unfinished jobs with list_jobs before
-  you apply or undo a rule that may concern them.
+  you apply or undo a rule that may concern them. Of a machine's queue the state shows the jobs
+  that waited longest and counts the others (otherJobs), of a job the machines with most of its
+  tasks (pendingOnOtherMachines counts the rest): query_machine shows a whole queue.
 - When a rule ends, undo what was set for it, and cancel its wake-ups. Another rule may still need
   the same.
 - Name the session, message, note or intent in each reason, e.g. "session 3" or "message 12".
@@ -241,8 +243,8 @@ export interface AgentOptions {
   redact: Redact;
   /** Stops the run; the reason is the run's error. */
   signal: AbortSignal;
-  /** Called when the agent has changed a machine's queue: the dispatcher starts what fits at once. */
-  queuesChanged?: () => void;
+  /** What the tools set going outside the database. */
+  hooks: AgentHooks;
 }
 
 /**
@@ -251,13 +253,13 @@ export interface AgentOptions {
  * Returns whether it succeeded; only then are the events handled.
  */
 export async function runAgent(store: Store, events: AgentEvent[], options: AgentOptions): Promise<boolean> {
-  const { model, provider, modelName, maxSteps, redact, signal, queuesChanged } = options;
+  const { model, provider, modelName, maxSteps, redact, signal, hooks } = options;
   const about = concerned(store, events);
   // The model gets what is recorded: a key someone pasted into a session must not reach the other provider.
   const given = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events, about)) };
   const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: redact(provider), model: redact(modelName), ...given });
 
-  const tools = agentTools(store, runId, redact, signal, about, queuesChanged);
+  const tools = agentTools(store, runId, redact, signal, about, hooks);
   let steps = 0;
   let unrecorded: unknown;
   // Also for a model that does not heed the signal: whatever it answers later, the tools refuse and no step is recorded.

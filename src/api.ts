@@ -19,6 +19,7 @@ import { instructions } from "./instructions.ts";
 import { joinScript } from "./join.ts";
 import type { Monitor } from "./monitor.ts";
 import type { PolicyEngine } from "./policy/engine.ts";
+import { cancelJob, emitRequeued } from "./policy/events.ts";
 import { testModel } from "./policy/model.ts";
 import type { Redact } from "./policy/redact.ts";
 import { fingerprint, learntMemory } from "./scheduler.ts";
@@ -407,11 +408,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   });
   app.post("/api/jobs/:id/cancel", async (c) => {
     const job = ownJob(c);
-    store.transaction(() => {
-      for (const { machine, tasks } of store.cancelJob(job.id)) {
-        policy.emit({ type: "tasks_finished", jobId: job.id, machine, succeeded: 0, failed: 0, cancelled: tasks });
-      }
-    });
+    cancelJob(store, (e) => policy.emit(e), job.id);
     // Carries out the kills right away rather than with the next periodic
     // polls, and gives the freed resources to other tasks.
     void monitor.requestTick().catch((e) => console.error(e));
@@ -876,7 +873,8 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       });
     }
     store.transaction(() => {
-      store.deleteMachine(m.name);
+      // Its pending tasks are back in the global queue, for the agent to place anew.
+      emitRequeued((e) => policy.emit(e), store.deleteMachine(m.name));
       policy.emit({ type: "machine_changed", machine: m.name, status: "removed" });
     });
     return c.json({ ok: true });
