@@ -94,9 +94,11 @@ describe("job submission", () => {
     expect((await c.api("alice", "GET", "/api/tasks?state=running")).body).toHaveLength(3);
     // Logins are case-insensitive in filters too.
     expect(await ids("?user=ALICE")).toEqual([1]);
-    await c.api("bob", "POST", "/api/requests", { text: "anything" });
-    expect((await c.api("alice", "GET", "/api/requests?user=Bob")).body).toHaveLength(1);
-    expect((await c.api("alice", "GET", "/api/requests?user=alice")).body).toHaveLength(0);
+    await c.api("bob", "POST", "/api/sessions", { text: "anything" });
+    expect((await c.api("alice", "GET", "/api/sessions?user=Bob")).body).toMatchObject([{ id: 3, user: "bob", jobId: null, status: "open" }, { id: 2, jobId: 2, status: null }]); // also its job's
+    expect((await c.api("alice", "GET", "/api/sessions?user=Bob&kind=standalone")).body.map((s: any) => s.id)).toEqual([3]);
+    expect((await c.api("alice", "GET", "/api/sessions?user=alice&kind=standalone")).body).toHaveLength(0);
+    expect((await c.api("alice", "GET", "/api/sessions?kind=job")).body.map((s: any) => s.id)).toEqual([2, 1]);
     expect((await c.api("alice", "GET", "/api/jobs/99")).status).toBe(404);
     expect((await c.api("alice", "GET", "/api/tasks/99")).status).toBe(404);
     expect((await c.api("alice", "GET", "/api/nothing")).status).toBe(404);
@@ -220,18 +222,53 @@ describe("admin and public pages", () => {
     const res = await c.slaim.app.request("/llms.txt");
     expect(res.headers.get("content-type")).toContain("text/plain");
     const text = await res.text();
-    for (const needle of ["http://head.test/api/jobs", "SLAIM_JOB_TOKEN", "/api/requests", "/files/stdout", "/api/tokens"]) {
+    for (const needle of ["http://head.test/api/jobs", "SLAIM_JOB_TOKEN", "/api/sessions", "/api/messages", "/api/note", "/files/stdout", "/api/tokens"]) {
       expect(text).toContain(needle);
     }
   });
 
-  it("lets admins manage policies and scheduler parameters", async () => {
+  it("gives only JSON that parses in its instructions for agents", async () => {
+    const text = await (await testCluster().slaim.app.request("/llms.txt")).text();
+    // Each object that opens with a key, as in a body to send or an answer: up to its closing brace, strings skipped.
+    const objects: string[] = [];
+    for (let i = text.indexOf('{"'); i !== -1; i = text.indexOf('{"', i + 1)) {
+      let depth = 0;
+      let j = i;
+      for (let inString = false; j < text.length; j++) {
+        const ch = text[j];
+        if (inString) {
+          if (ch === "\\") j++;
+          else if (ch === '"') inString = false;
+        } else if (ch === '"') inString = true;
+        else if (ch === "{") depth++;
+        else if (ch === "}" && --depth === 0) break;
+      }
+      objects.push(text.slice(i, j + 1));
+      i = j;
+    }
+    expect(objects.length).toBeGreaterThan(10);
+    for (const object of objects) expect(() => JSON.parse(object), object).not.toThrow();
+  });
+
+  it("lets admins write the global note, which everybody reads, and scheduler parameters", async () => {
     const c = testCluster();
-    expect((await c.api("alice", "POST", "/api/admin/policies", { text: "x" })).status).toBe(403);
-    const { body: p } = await c.api("admin", "POST", "/api/admin/policies", { text: "use the x86 machines first" });
-    expect((await c.api("admin", "GET", "/api/admin/policies")).body).toMatchObject([{ id: p.id, text: "use the x86 machines first", author: "admin" }]);
-    expect((await c.api("admin", "DELETE", `/api/admin/policies/${p.id}`)).status).toBe(200);
-    expect((await c.api("admin", "GET", "/api/admin/policies")).body).toEqual([]);
+    expect((await c.api("alice", "GET", "/api/note")).body).toEqual({ note: "" });
+    expect((await c.api("alice", "PUT", "/api/admin/note", { note: "x", expected: "" })).status).toBe(403);
+    expect((await c.api("admin", "PUT", "/api/admin/note", { note: " use the x86 machines first\n", expected: "" })).body).toEqual({ note: "use the x86 machines first" });
+    expect((await c.api("alice", "GET", "/api/note")).body).toEqual({ note: "use the x86 machines first" });
+    // An edit that began before a newer one is refused, and changes nothing.
+    const stale = await c.api("admin", "PUT", "/api/admin/note", { note: "use any machine", expected: "" });
+    expect([stale.status, stale.body.error]).toEqual([409, expect.stringContaining("changed meanwhile")]);
+    expect(c.slaim.store.getGlobalNote()).toBe("use the x86 machines first");
+    expect((await c.api("admin", "PUT", "/api/admin/note", { note: "", expected: "use the x86 machines first" })).body).toEqual({ note: "" });
+    expect((await c.api("admin", "PUT", "/api/admin/note", { note: "x".repeat(8001), expected: "" })).status).toBe(400);
+    // Without the note it replaces, nothing is overwritten blindly.
+    expect((await c.api("admin", "PUT", "/api/admin/note", { note: "use any machine" })).status).toBe(400);
+    expect((await c.api("alice", "GET", "/api/note")).body).toEqual({ note: "" });
+    expect((await c.api("admin", "GET", "/api/admin/audit")).body.filter((e: any) => e.key === "globalNote.note")).toMatchObject([
+      { user: "admin", oldValue: '"use the x86 machines first"', newValue: '""' },
+      { user: "admin", oldValue: '""', newValue: '"use the x86 machines first"' },
+    ]);
 
     expect((await c.api("admin", "PUT", "/api/admin/params", { slowStartTasks: 5 })).body).toMatchObject({ slowStartTasks: 5, memoryMargin: 1.2 });
     expect((await c.api("alice", "GET", "/api/params")).body.slowStartTasks).toBe(5);

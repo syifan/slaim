@@ -10,6 +10,7 @@ import { SegmentBar } from "../components/marks.tsx";
 import { TONE_COLOR } from "../theme.ts";
 import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable, type Column } from "../components/DataTable.tsx";
+import { NoteEditor } from "../components/NoteEditor.tsx";
 import { count, memory, num, size, when } from "../format.ts";
 import { useQueryParams } from "../useQueryParams.ts";
 
@@ -117,29 +118,19 @@ function SshSettings({ machine: m, onClose }: { machine: Machine; onClose: () =>
 }
 
 /** What the policy agent and everybody should know about a machine, in plain words. */
-function NoteEditor({ machine: m, onClose }: { machine: Machine; onClose: () => void }) {
-  const [note, setNote] = useState(m.note);
-  // The note as it was when the editor opened: saving fails if it has changed since.
-  const [expected] = useState(m.note);
-  const save = useAction({
-    run: () => api<Machine>("PUT", `${ADMIN}/${m.name}/note`, { note: note.trim(), expected }),
-    success: `Note on ${m.name} saved`,
-    invalidates: [MACHINES, "/api/admin/audit"],
-    onError: () => true, // shown in the editor, which keeps the draft
-  });
-  return (
-    <Modal opened onClose={onClose} title={`Note on ${m.name}`}>
-      <form onSubmit={(e) => (e.preventDefault(), save.mutate(undefined, { onSuccess: onClose }))}>
-        <Stack gap="sm" align="flex-start">
-          <Text size="sm">The policy agent keeps to it as it does to the policies, and every user sees it.</Text>
-          <Textarea w="100%" label="Note" placeholder="e.g. Only usable from 8 pm to 8 am" autosize minRows={3} maxLength={4000} value={note} readOnly={save.isPending} onChange={(e) => setNote(e.currentTarget.value)} />
-          {save.error && <Notice tone="bad" title="Not saved">{save.error.message}</Notice>}
-          <Button type="submit" loading={save.isPending}>Save</Button>
-        </Stack>
-      </form>
-    </Modal>
-  );
-}
+const MachineNote = ({ machine: m, onClose }: { machine: Machine; onClose: () => void }) => (
+  <NoteEditor
+    title={`Note on ${m.name}`}
+    intro="The policy agent keeps to it as it does to the global note, and every user sees it."
+    note={m.note}
+    path={`${ADMIN}/${m.name}/note`}
+    success={`Note on ${m.name} saved`}
+    invalidates={[MACHINES, "/api/admin/audit"]}
+    placeholder="e.g. Only usable from 8 pm to 8 am"
+    maxLength={4000}
+    onClose={onClose}
+  />
+);
 
 /** The buttons an admin has for one machine. */
 function MachineActions({ machine: m }: { machine: Machine }) {
@@ -171,7 +162,7 @@ function MachineActions({ machine: m }: { machine: Machine }) {
   return (
     <>
       {editingSsh && <SshSettings machine={m} onClose={() => setEditingSsh(false)} />}
-      {editingNote && <NoteEditor machine={m} onClose={() => setEditingNote(false)} />}
+      {editingNote && <MachineNote machine={m} onClose={() => setEditingNote(false)} />}
       <Menu position="bottom-end" withinPortal>
         <Menu.Target>
           <ActionIcon variant="subtle" size="sm" aria-label={`Actions for ${m.name}`} loading={busy}>

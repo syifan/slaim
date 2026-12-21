@@ -35,7 +35,7 @@ function serve(routes: Record<string, () => Response> = {}) {
     if (section) return json(Object.assign(settings, { [section]: { ...settings[section], ...body } }));
     if (key === "GET /api/admin/settings") return json(settings);
     if (key === "GET /api/admin/users") return json([{ login: "admin", isAdmin: true, quotaCores: null, createdAt: 1 }]);
-    if (key === "GET /api/admin/policies") return json([]);
+    if (key === "GET /api/note") return json({ note: "" });
     return json({ error: "not found" }, 404);
   });
   setToken("secret");
@@ -294,4 +294,24 @@ test("the first note on any machine, coming in while an editor is open, keeps th
   await queryClient.refetchQueries();
   expect(await screen.findByText("not before 8 pm")).toBeTruthy();
   expect((within(screen.getByRole("dialog")).getByLabelText("Note") as HTMLTextAreaElement).value).toBe("weekends only");
+});
+
+test("an admin edits the global note; a draft from before a newer change is not saved over it, and stays", async () => {
+  let note = "alice goes first this week";
+  const writes = serve({
+    "GET /api/note": () => json({ note }),
+    "PUT /api/admin/note": () => json({ error: "the global note was changed meanwhile, by another admin or the policy agent: look at it again" }, 409),
+  });
+  renderApp(<Admin />, "/admin");
+  await openTab("Policy agent");
+  expect(await screen.findByText("alice goes first this week")).toBeTruthy();
+  await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  await userEvent.type(dialog.getByLabelText("Note"), ", bob next");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  expect(await dialog.findByText(/was changed meanwhile/)).toBeTruthy();
+  expect(dialog.getByText(/copy your draft, then close and open the editor again/)).toBeTruthy();
+  expect((dialog.getByLabelText("Note") as HTMLTextAreaElement).value).toBe("alice goes first this week, bob next");
+  expect(writes.at(-1)).toEqual({ path: "PUT /api/admin/note", body: { note: "alice goes first this week, bob next", expected: "alice goes first this week" } });
+  note = "";
 });

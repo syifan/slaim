@@ -76,7 +76,7 @@ export class PolicyEngine {
   }
 
   get status(): AgentStatus {
-    // Once nothing waits any more, e.g. as a request was withdrawn, nothing fails either.
+    // Once nothing waits any more, e.g. as a session was withdrawn, nothing fails either.
     const failing = this.enabled && this.running ? this.store.agentFailures(INTERRUPTED, TURNED_OFF) : null;
     return { enabled: this.enabled, failing: failing && { ...failing, nextAttemptAt: this.pause?.until ?? null } };
   }
@@ -126,11 +126,11 @@ export class PolicyEngine {
     return this.running && !this.pause ? new Promise((resolve) => this.whenIdle.push(resolve)) : Promise.resolve();
   }
 
-  /** Hands over what the agent has to answer, whatever became of its events: open requests, some from while it was off, but not those that await a reply; and undecided jobs. */
+  /** Hands over what the agent has to answer, whatever became of its events: open standalone sessions, some from while it was off, but not those that await a reply; and undecided jobs. */
   private handOver(): void {
     this.store.transaction(() => {
-      for (const j of this.store.undecidedJobs()) this.emit({ type: "job_submitted", jobId: j.id, user: j.user, intent: j.intent });
-      for (const r of this.store.openRequests()) if (!r.awaitingReply) this.emit({ type: "request_submitted", requestId: r.id, user: r.user, text: r.text });
+      for (const j of this.store.undecidedJobs()) this.emit(this.store.jobSubmitted(j));
+      for (const s of this.store.openSessions()) if (!s.awaitingReply) this.emit(this.store.sessionStarted(s));
     });
   }
 

@@ -10,7 +10,7 @@ members submit work through AI agents.
   an [llms.txt](src/instructions.ts) that tells a user's agent how to submit
   jobs, upload inputs and fetch outputs.
 - **Two layers of scheduling.** An LLM policy agent reads what people want
-  in their own words (admin policies, requests such as "do not run my jobs
+  in their own words (the admins' global note, sessions such as "do not run my jobs
   on marin-5 between 8 am and 10 pm", the intents of jobs) and decides which
   jobs may start, when and on which machines. A deterministic scheduler then
   places their tasks (priorities, a resource ledger per worker, memory
@@ -127,14 +127,14 @@ good, the page then offers to force the removal
 
 Each machine has a preference (default 0); a task goes to the fitting machine
 with the highest preference, then by name. Admins set it on the Machines page,
-and the policy agent sets it for policies such as "use the x86 machines
+and the policy agent sets it for words such as "use the x86 machines
 before the arm64 ones".
 
 A machine can have a **note**, in plain language: "Note" in its menu on the
 Machines page. Every user sees it there, and the policy agent keeps to it as to
-a policy: write there what holds for this machine only, e.g. "someone works
+the global note: write there what holds for this machine only, e.g. "someone works
 at it during the day, use it only from 8 pm to 8 am". If an admin says such a
-thing in a request or a message, the agent may write it into the note itself.
+thing in a session, the agent may write it into the note itself.
 For times at which nobody's tasks may start on a machine the agent **pauses**
 it, and resumes it later; the Machines page shows that and why. Tasks that run
 when such a time begins are not stopped.
@@ -168,42 +168,58 @@ only after the agent has released the job, however long that takes. Every
 submission thus costs a run of the model, or a share of one, as what arrives
 during a run is handled together in the next. The agent may also hold a job,
 limit the machines its tasks may start on, set its priority, reserve machines
-and set quotas. It cancels a job only if a request of the job's owner, a
-message, a policy or the job's own intent calls for it, which it names. slaim
-checks that this exists, that a request is the job owner's and still counts, that
-a message was written by a user about the owner's own jobs or requests, and
-that in the job's conversation and in the one it names, no question of the
+and set quotas. It cancels a job only if a session of the job's owner, a
+message, the global note or the job's own intent calls for it, which it names. slaim
+checks that this exists, that a session is the job owner's own and still counts, that
+a message was written in a session of the owner's, and
+that in the job's session and in the one it names, no question of the
 agent's waits for a reply and there is no message that the run was not given,
 e.g. as it came while the agent was thinking: a later run is given it and decides.
-Unless a policy is the ground, the run must also have been shown all that was
-said about the job and in the conversation it names, as a later message may
+Unless the global note is the ground, the run must also have been shown all that was
+said in the job's session and in the one it names, as a later message may
 have changed it. Whether the text calls for cancelling is the model's
 judgment. Its decisions and their reasons are on the job's page.
 
-Each job and each request has a **conversation**. It opens with the job's intent
-or the request's text; after that its owner, admins and the agent can write,
-on the job's or request's page or over the API, also from the owner's own
-agent. A message wakes the policy agent. One to a request that is done or
+Everything that people and the agent say to each other is said in a
+**session**. Every job has one, opened by its intent; besides, a user (or the
+user's agent, or an admin) can start one for anything else: "Start session" on
+the Policy agent page, or `POST /api/sessions`. A session's first message is
+what it was started with. After that its user, admins and the agent can write,
+on the job's or the session's page or over the API, also from the user's own
+agent. A message wakes the policy agent. The agent answers a session that was
+started on its own: done, declined or lasting. A message to one that is done or
 declined opens it again; a lasting one stays in force while the agent looks at
-it again. The agent may ask something back: the job or request
-is then marked as waiting for a reply, its owner finds it at the top of the
+it again. A job's session gets no answer and goes on while the job is
+unfinished. The agent may ask something back: the session
+is then marked as waiting for a reply, its user finds it at the top of the
 Policy agent page. Until the reply the agent writes nothing more there, does
-not answer the request, and cancels nothing because of that conversation. The
+not answer the session, and cancels nothing because of it. The
 run that asked may still do what can be undone, e.g. limit a job's machines; the
 reply wakes another run. slaim sends no e-mail: one has to look, or have one's agent wait for
 messages (`GET /api/messages`). After 20 messages sent with personal API
 tokens since the last one from a login session, i.e. on the website, a
-conversation takes no more from such tokens until someone writes there on the
+session takes no more from such tokens until someone writes there on the
 website; the agent's messages neither count nor reset it. That keeps two agents
 from talking for ever; it does not prove that a human wrote.
 
-A request can stay in force ("lasting"): the agent then sees it in every run
+A session can stay in force ("lasting"): the agent then sees it in every run
 until it ends, at a given time or because its user or an admin withdraws it
-on the Policy agent page. The agent itself ends it only for a policy, or for a
-later request of the same user or a message about that user's jobs or requests.
-slaim checks these as for cancelling, also the request's own conversation (but a
-policy need not wait for a reply), and that the agent did not already have the
-message when it answered the request.
+on the Policy agent page. The agent itself ends it only for the global note, or for a
+later session of the same user or a message in one of that user's sessions.
+slaim checks these as for cancelling, also the session's own messages (but the
+global note need not wait for a reply), and that the agent did not already have the
+message when it answered the session.
+
+The admins' word about the whole cluster is the **global note**, one free
+text: Admin > Policy agent. Every user sees it on the Policy agent page, and
+every run of the agent is given it. Editing it on the website keeps the draft
+if someone else changed the note meanwhile. Over the API, `PUT /api/admin/note`
+and a machine's `PUT /api/admin/machines/<name>/note` take the note they
+replace as `expected` (`""` for none), refuse a request without it (400) and
+answer 409 if the note is no longer that one, so nothing is overwritten
+blindly. The agent, too, replaces only a note as this run was shown it. If an admin says such a thing in
+a session, the agent may write it into the global note itself. What concerns
+one machine belongs in that machine's note instead.
 
 For rules that depend on the time, the agent
 schedules its own wake-ups; they are listed there too. It takes times as
@@ -215,13 +231,13 @@ down, tasks of jobs that were already released may still start under the old
 settings until the agent has answered, which takes longer while its provider
 fails. Such tasks then run to their end.
 
-Without a key, jobs start at once, and requests and policies get no answer.
+Without a key, jobs start at once, and sessions get no answer.
 Turning the agent off also suspends its holds, machine limits and pauses, as nobody
 could lift them; they apply again when it is turned on, and jobs that still
 wait for a first decision are handed to it again.
 
-What wakes the agent (a new job, a request, a message, the end of a request, a
-changed policy, a note changed by an admin, a wake-up, a job's first failure, ...) waits in the database until a run that was given it succeeds, also across a
+What wakes the agent (a new job, a new session, a message, the end of a session, a
+global note or a machine's note changed by an admin, a wake-up, a job's first failure, ...) waits in the database until a run that was given it succeeds, also across a
 restart of the head. A run has no time limit. One that fails is tried again:
 three attempts, 10 s and 1 min apart, then three with the backup provider if
 Admin > Policy agent has one (with its own provider, model, base URL and
@@ -233,10 +249,10 @@ the Policy agent page says so, since when and why.
 
 New jobs wait as long as attempts fail. If the same error comes back for ever
 because of a text, e.g. one the provider refuses, take that text out of the
-way: withdraw the request, remove the policy, change the machine's note or cancel
-the job; for a message, withdraw or cancel what it is about. Where that is no
-longer possible, as the job is finished or the request answered, the text is
-left out after one failed attempt. The next attempt goes without it; the text of a withdrawn request is given to one more
+way: withdraw the session, change the global note or the machine's note, or cancel
+the job; for a message, withdraw its session or cancel its job. Where that is no
+longer possible, as the job is finished or the session answered, the text is
+left out after one failed attempt. The next attempt goes without it; the text of a withdrawn session is given to one more
 if the agent has something to undo for it. A copy that the agent made, e.g. in
 a wake-up's note or the reason of a hold or a pause, can outlive its source. Turning the
 agent off is then the way out, as it is if its model is gone for good.
@@ -248,13 +264,16 @@ error. The definitions of the tools the model was offered are not in it. All
 users can read the record on the Policy agent page. A job's page links to
 the runs that were woken by an event about the job or changed something
 about it; a run that only looked at the job is not among them. Everyone can
-thus read the admins' policies and the list of users with their quotas,
+thus read the global note and the list of users with their quotas,
 which the prompt contains. A run blanks out the providers' API keys, those
 configured when it started and those configured at the moment something is
-recorded or sent to the model; what is already recorded or already in the
-conversation stays as it is. The text of a request or a policy itself also
-stays as its author wrote it, where requests and policies are listed. Any
-other secret that somebody writes into free text (an intent, a request, a message, a
+recorded or sent to the model, in its prompt and record and in the notes and
+messages that the agent writes; what is already recorded or already in the
+conversation stays as it is. Nothing else is blanked: what people write (an
+intent, a message, the global note, a machine's note) is stored as they wrote
+it and shown so on the website and over the API, and the audit log keeps an
+admin's edits of the notes as written. Any
+other secret that somebody writes into free text (an intent, a message, a note, a
 command) can be read in the record by every user. The record is kept for
 good: expect up to some 300 kB per run for 200 machines and 200 unfinished
 jobs, and more if the agent asks for the state several times.
@@ -294,7 +313,8 @@ The data directory holds:
 | `staging/` | Uploads in progress. |
 
 There are no database migrations yet. A version that changes the schema
-(the latest change, from version 3 to 4, adds conversations and machines' notes)
+(the latest change, from version 4 to 5, puts all conversations into sessions and
+replaces the admins' policies with the global note)
 refuses to start on a `slaim.db` of another version, and leaves the file as
 it is: start it with a new data directory.
 
@@ -306,13 +326,13 @@ The Admin page, for admins only:
 | --- | --- |
 | Users | Who may log in, who is an admin, core quotas. |
 | Scheduler | Slow start, memory margin, load factor. The policy agent may tune these too. |
-| Policy agent | Policies in plain language; the agent's provider, model, base URL, API key and maximum steps per run; a backup provider. |
+| Policy agent | The global note in plain language; the agent's provider, model, base URL, API key and maximum steps per run; a backup provider. |
 | Monitor | Poll interval (default 10 s), failed polls before a worker is unreachable and its tasks are requeued (3), minutes between probes of a machine in the `error` state (5), minutes a job waits before the agent is told (60). |
 | SSH defaults | SSH user (`slaim`) and work directory (`slaim`, relative to that user's home) of newly added machines, and extra arguments for every `ssh` call. |
-| Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings, monitor settings, SSH defaults, and a machine's SSH settings and note. Changes of users and policies are not recorded, nor the agent's: its changes of notes are in its runs. |
+| Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings, monitor settings, SSH defaults, the global note, and a machine's SSH settings and note. Changes of users are not recorded, nor the agent's: its changes of notes are in its runs. |
 
 The policy agent cannot change these settings, apart from the scheduler
-parameters.
+parameters and, on an admin's word, the global note.
 
 ## How tasks run
 

@@ -3,13 +3,14 @@ import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client.ts";
 import { POLL, useAction, useApiQuery } from "../api/hooks.ts";
-import type { AuditEntry, Policy, ProviderSettings, SchedulerParams, Settings, User } from "../api/types.ts";
+import type { AuditEntry, ProviderSettings, SchedulerParams, Settings, User } from "../api/types.ts";
 import { Notice, NumberField, Page, QueryError, Section, StateChip } from "../components/bits.tsx";
 import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable } from "../components/DataTable.tsx";
+import { NoteEditor } from "../components/NoteEditor.tsx";
 import { when } from "../format.ts";
 
-const POLICIES = "/api/admin/policies";
+const NOTE = "/api/note";
 const USERS = "/api/admin/users";
 const PARAMS = "/api/params";
 const SETTINGS = "/api/admin/settings";
@@ -27,54 +28,28 @@ const useSaveSettings = (section: keyof Settings, success: string) =>
     invalidates: SETTINGS_CHANGED,
   });
 
-function Policies() {
-  const policies = useApiQuery<Policy[]>(POLICIES, { poll: POLL.slow });
-  const [text, setText] = useState("");
-  const add = useAction({ run: (policy: string) => api("POST", POLICIES, { text: policy }), success: "Policy added", invalidates: [POLICIES] });
-  const remove = useAction({ run: (policy: Policy) => api("DELETE", `${POLICIES}/${policy.id}`), success: "Policy deleted", invalidates: [POLICIES] });
-
+/** What the admins say about the whole cluster: the policy agent is given it in every run, and may edit it on an admin's word. */
+function GlobalNote() {
+  const note = useApiQuery<{ note: string }>(NOTE, { poll: POLL.slow });
+  const [editing, setEditing] = useState(false);
   return (
-    <Section title="Policies" hint="Scheduling policy in plain language. The policy agent applies it by setting priorities, reservations, quotas and slow-start parameters.">
-      <DataTable
-        rows={policies.data}
-        error={policies.error} updatedAt={policies.dataUpdatedAt}
-        rowKey={(p) => p.id}
-        empty="No policies."
-        columns={[
-          { header: "Policy", title: true, cell: (p) => <span style={{ whiteSpace: "pre-wrap" }}>{p.text}</span> },
-          { header: "By", cell: (p) => p.author },
-          { header: "Added", nowrap: true, cell: (p) => when(p.createdAt) },
-          {
-            header: "",
-            cell: (p) => (
-              <Button
-                variant="default"
-                size="sm"
-                onClick={() =>
-                  confirmDestructive({ title: "Delete policy", message: `The agent stops applying: "${p.text}"`, confirmLabel: "Delete", onConfirm: () => remove.mutate(p) })
-                }
-              >
-                Delete
-              </Button>
-            ),
-          },
-        ]}
-      />
-      <form onSubmit={(e) => (e.preventDefault(), add.mutate(text.trim(), { onSuccess: () => setText("") }))}>
-        <Stack gap="xs" align="flex-start">
-          <Textarea
-            w="100%"
-            aria-label="New policy"
-            placeholder="e.g. alice has higher priority this week"
-            autosize
-            minRows={2}
-            maxLength={4000}
-            value={text}
-            onChange={(e) => setText(e.currentTarget.value)}
-          />
-          <Button type="submit" disabled={!text.trim()} loading={add.isPending}>Add policy</Button>
-        </Stack>
-      </form>
+    <Section title="Global note" hint="The admins' word about the whole cluster, in plain language, e.g. who goes first this week or which machines are kept for what. Every user sees it, and the policy agent keeps to it in every run. The agent may also edit it when an admin asks it to.">
+      <QueryError error={note.error} updatedAt={note.dataUpdatedAt} />
+      {note.data && <div className="message">{note.data.note || <Text c="dimmed" size="sm">No global note.</Text>}</div>}
+      {note.data && <Button variant="default" onClick={() => setEditing(true)}>Edit</Button>}
+      {editing && note.data && (
+        <NoteEditor
+          title="Global note"
+          intro="The policy agent keeps to it in every run, and every user sees it."
+          note={note.data.note}
+          path="/api/admin/note"
+          success="Global note saved"
+          invalidates={[NOTE, AUDIT]}
+          placeholder="e.g. alice's jobs go first this week"
+          maxLength={8000}
+          onClose={() => setEditing(false)}
+        />
+      )}
     </Section>
   );
 }
@@ -185,9 +160,9 @@ const PROVIDERS = {
   agent: {
     label: "Model",
     on: "The agent is on.",
-    off: "The agent is off: it has no API key. Requests stay open until it has one.",
+    off: "The agent is off: it has no API key. Sessions wait for an answer until it has one.",
     removed: "API key removed: the policy agent starts no more runs",
-    removing: "The policy agent starts no more runs: requests, intents and policies get no answer until a key is set again. A run in progress is stopped. The agent's holds and machine limits stop applying at once, and jobs that wait because of them, or for the agent, may start. Putting the key back does not undo that.",
+    removing: "The policy agent starts no more runs: sessions and intents get no answer until a key is set again. A run in progress is stopped. The agent's holds and machine limits stop applying at once, and jobs that wait because of them, or for the agent, may start. Putting the key back does not undo that.",
   },
   agentBackup: {
     label: "Backup model",
@@ -375,7 +350,7 @@ function SshDefaults() {
 function AuditLog() {
   const entries = useApiQuery<AuditEntry[]>(AUDIT, { poll: POLL.slow });
   return (
-    <Section title="Audit log" hint="Changes admins made to the scheduler parameters, to the policy agent's model settings, to the monitor and SSH defaults, and to a machine's SSH settings and note, newest first. Changes of users and policies are not recorded here.">
+    <Section title="Audit log" hint="Changes admins made to the scheduler parameters, to the policy agent's model settings, to the monitor and SSH defaults, to the global note, and to a machine's SSH settings and note, newest first, with notes as they were written. Changes of users are not recorded here, nor the policy agent's: those are in its runs.">
       <DataTable
         rows={entries.data}
         error={entries.error} updatedAt={entries.dataUpdatedAt}
@@ -395,7 +370,7 @@ function AuditLog() {
 const TABS = [
   { value: "users", label: "Users", content: <Users /> },
   { value: "scheduler", label: "Scheduler", content: <Params /> },
-  { value: "agent", label: "Policy agent", content: <><Policies /><Agent /></> },
+  { value: "agent", label: "Policy agent", content: <><GlobalNote /><Agent /></> },
   { value: "monitor", label: "Monitor", content: <Monitor /> },
   { value: "ssh", label: "SSH defaults", content: <SshDefaults /> },
   { value: "audit", label: "Audit log", content: <AuditLog /> },

@@ -2,9 +2,9 @@
 
 slaim is a lightweight cluster job scheduler for teams whose members mostly
 submit work through AI agents. It schedules programs onto a set of bare-metal
-machines over SSH, and uses an LLM policy agent to turn natural-language
-requests ("this is urgent", "I need machine X exclusively for two days") and
-admin policies into scheduling decisions.
+machines over SSH, and uses an LLM policy agent to turn what people say in
+natural language ("this is urgent", "I need machine X exclusively for two days")
+and the admins' global note into scheduling decisions.
 
 Items under **Deferred** are agreed to be left out of the first version.
 
@@ -12,10 +12,11 @@ Items under **Deferred** are agreed to be left out of the first version.
 
 - **Users** are members of a team. They submit and query work through their
   own agents, which call slaim's REST API. They and slaim's policy agent can
-  write to each other about a job or a request; slaim sends nothing by itself:
+  write to each other in sessions, one per job and one for anything else a user
+  starts; slaim sends nothing by itself:
   users and their agents look at the API and the website.
 - **Admins** (one or more) manage the cluster and write scheduling policy in
-  natural language, e.g. "use the x86 machines before the arm64 ones" or
+  natural language, in the global note or in sessions, e.g. "use the x86 machines before the arm64 ones" or
   "user alice has higher priority this week".
 - Identity is GitHub login through the **OAuth Device Flow** (as in
   `gh auth login`): the website shows a code, the user enters it at
@@ -176,7 +177,7 @@ Two layers.
 
 ### Policy agent
 
-- Natural language is the source of truth: admin policies, requests and job
+- Natural language is the source of truth: the global note, sessions and job
   intents stay in their authors' words, and there is no schema for rules. An
   LLM agent reads them with the cluster's state and decides which jobs may
   start, when and on which machines. The scheduler only executes. The agent
@@ -188,48 +189,65 @@ Two layers.
   reported as a long wait.
 - For a job it may also set the machines that tasks may start on, and the
   priority. Holds and machine limits do not affect running tasks. Cancelling
-  kills them, and must name as its ground a request of the job's owner, a
-  message, an admin policy or the job's intent. The code checks that the ground
-  exists, that a request is the owner's and still counts, that a message was
-  written by a user about the owner's own jobs or requests, and that in
-  the job's and the ground's conversations no question of the agent's waits for
+  kills them, and must name as its ground a session of the job's owner, a
+  message, the global note or the job's intent. The code checks that the ground
+  exists, that a session is the owner's own and still counts, that a message was
+  written in one of the owner's sessions, that the global note has not changed
+  during the run, and that in
+  the job's and the ground's sessions no question of the agent's waits for
   a reply and there is no user's message that the run was not given, be it that it
   came during the run or that its event waits for a later one. The run that is
-  given it decides. Unless a policy is the ground, the run must also have been
-  shown all that was said about the job and in the ground's conversation, in its
+  given it decides. Unless the global note is the ground, the run must also have been
+  shown all that was said in the job's and the ground's sessions, in its
   prompt or by asking for it, as a later message may change an intent or a
-  request. The same holds for ending a lasting request. Whether its text calls for cancelling is the agent's judgment. After any cancel, the machine takes new
+  session. The same holds for ending a lasting session. Whether its text calls for cancelling is the agent's judgment. After any cancel, the machine takes new
   tasks once the termination signal has been delivered; a process that ignores
   it may overlap with its replacement until it is killed 5 s later. Further tools: machine
   reservations (exclusive use for a time window), user quotas, slow-start
   settings. It has no shell or file-system access.
-- **Lasting requests**: the agent may answer a request by keeping it in
+- **Sessions**: everything people and the agent say to each other is said in
+  a session, all of them kept alike. Every job has one, opened by its intent;
+  users, their agents and admins can start others for anything not tied to
+  one job (e.g. "I need marin-3 exclusively for two days"). A session's first
+  message is what it was started with. Its user, admins and the agent can
+  write at any time while the job is unfinished or the session not over. It
+  makes no difference whether a person writes on the website or an agent with
+  an API token, whose name is shown. A session of its own has a status and the
+  agent's answer: open, done, declined, lasting (in force), ended or
+  withdrawn. A message to one that is done or declined opens it again; a
+  lasting one stays in force while the agent looks at it again. A job's session
+  gets no answer and has no status of its own. The agent can ask
+  a question; until the reply it writes nothing more there, does not answer the
+  session, and cancels nothing because of it. The run that asked
+  may still do what can be undone; the reply wakes another run.
+  A client can wait for new messages, of a session or of all of a user's, with a
+  request that stays open for up to a minute. After 20 messages sent with
+  personal API tokens since the last one from a login session (the website),
+  the session takes no more from such tokens until someone writes there from
+  one. The agent's messages neither count nor reset it.
+- **Lasting sessions**: the agent may answer a session by keeping it in
   force, with an optional end. It is then part of every run until it ends:
   at that time, when its user or an admin withdraws it, or when the agent
-  ends it for a policy, or for a later request of the same user or a message
-  about that user's jobs or requests. A message must not be one the agent already
-  had when it answered the request. The same must hold as for cancelling, of the
-  request's own conversation and the ground's; only a policy need not wait for a
-  reply. The agent is
-  woken to undo what it had set because of it. Policies take precedence over
-  requests.
-- **Conversations**: a job's intent and a request's text each open a
-  conversation, in which the owner, admins and the agent can write at any time
-  while the job is unfinished or the request not over. A message to a
-  request that is done or declined opens it again; a lasting one stays in force
-  while the agent looks at it again. It makes no difference whether a person writes on the
-  website or an agent with an API token, whose name is shown. The agent can ask
-  a question; until the reply it writes nothing more there, does not answer the
-  request, and cancels nothing because of that conversation. The run that asked
-  may still do what can be undone; the reply wakes another run.
-  A client can wait for new messages with a request that stays open for up to
-  a minute. After 20 messages sent with personal API tokens since the last
-  one from a login session (the website), the conversation takes no more from
-  such tokens until someone writes there from one. The agent's messages neither
-  count nor reset it.
+  ends it for the global note, or for a later session of the same user or a
+  message in one of that user's sessions. A message must not be one the agent
+  already had when it answered the session. The same must hold as for
+  cancelling, of the session's own messages and the ground's; only the global
+  note need not wait for a reply. The agent is woken to undo what it had set
+  because of it. The global note takes precedence over sessions.
+- **The global note**: one free text in which admins say what holds for the
+  whole cluster. Every user can read it and every run is given it. Admins edit
+  it in the admin console; an edit made after someone else changed it is
+  refused and the draft kept. Over the API, an edit of the global note or of a
+  machine's note must name the note it replaces, or it is refused. The agent may change it itself only on the word
+  of an admin, which it names and the code checks (a message an admin wrote,
+  or a standalone session an admin started that still counts), and only in
+  place of the text the run was shown. Admins' edits are in the audit log, the agent's in its
+  runs.
 - **Notes on machines**: admins describe a machine in their own words; the
-  agent keeps to it as to a policy. It may change a note itself only on the
-  word of an admin, which it names and the code checks.
+  agent keeps to it as to the global note. What concerns one machine goes in
+  its note, what holds for the whole cluster in the global note. It may change
+  a note itself only on the word of an admin, which it names and the code
+  checks.
 - **Pausing a machine**: the agent can keep new tasks of everybody from
   starting there until it resumes it. Running tasks finish. This is apart from
   an admin's draining.
@@ -241,14 +259,13 @@ Two layers.
   end.
 - While the agent is off, jobs start at once, and its holds, machine
   limits and pauses are suspended until it is on again.
-- Users submit natural-language requests that are not tied to one job (e.g.
-  "I need marin-3 exclusively for two days") through a dedicated API
-  endpoint. Each request's status and the agent's reasoning are queryable.
+- Each session's status, its messages and the agent's reasoning are
+  queryable through the API.
 - Every change the agent makes is logged with a reason and shown on the
   website.
 - It is **event-triggered**, not periodic. A rule-based filter decides which
-  events wake it: new job or request, a message, end of a lasting request, an admin's
-  change of a policy or of a machine's note, a wake-up, task failure, reservation expiry, long-waiting jobs. Ordinary task completion
+  events wake it: new job or session, a message, end of a lasting session, an admin's
+  change of the global note or of a machine's note, a wake-up, task failure, reservation expiry, long-waiting jobs. Ordinary task completion
   does not wake it.
 - Events are coalesced: at most one agent run at a time; events arriving
   during a run are batched into the next run. They wait in the database until
@@ -261,10 +278,13 @@ Two layers.
   instructions and prompt), each step (text, tool calls, results, tokens) and
   what it changed is kept without limit and readable by every user. A run
   blanks out the agent's API keys, those configured when it started and those
-  configured at the moment something is recorded or sent. Job tokens are never
-  part of what the agent is given, so they are not in the record. Secrets that
-  somebody writes into free text (an intent, a request, a command) can be
-  read there by every user.
+  configured at the moment something is recorded or sent, also in the notes
+  and messages the agent writes. Job tokens are never
+  part of what the agent is given, so they are not in the record. Nothing else
+  is blanked: what people write (an intent, a message, the global note, a
+  machine's note) is stored and shown as written, and the audit log keeps an
+  admin's edits of the notes so. Secrets that somebody writes into free text
+  (an intent, a message, a note, a command) can be read by every user.
 - Model: OpenAI `gpt-6.2-sol` by default; provider, model, base URL and API
   key are set in the admin console. The key is write-only there (only its
   last four characters are shown, if it has at least 12) and is never read from the environment.
@@ -314,19 +334,19 @@ Two layers.
     paused it.
   - A **Go to** box: a job, a task or a machine by its id or name.
 - A **policy agent log**: every run, with all that is on record about it, and
-  whether the agent is failing; the requests in force, with a way to withdraw
-  them, and the agent's pending wake-ups. First comes what waits for the
-  reader's own reply. Each request has a page with its conversation. A job's page shows whether the agent
+  whether the agent is failing; the global note; the sessions in force, with a
+  way to withdraw them, and the agent's pending wake-ups. First comes what
+  waits for the reader's own reply. Each session has a page with its messages. A job's page shows whether the agent
   holds it, since when and why, and the machines it is limited to, its
-  conversation, and links to the runs about it.
+  session, and links to the runs about it.
 - An **admin console**, for admins only, with a tab per area: users;
-  scheduler parameters; the policy agent (natural-language policies, and its
+  scheduler parameters; the policy agent (the global note, and its
   model and API key, with a connection test); the monitor (poll interval,
   failed polls before a worker is unreachable, long-wait and re-probe times);
   SSH defaults (user and work directory of new machines, extra ssh
   arguments); and an **audit log** of the changes to the scheduler parameters, the
-  agent's model settings, the monitor, the SSH defaults and a machine's SSH
-  settings and note (not of users and policies): who, when,
+  agent's model settings, the monitor, the SSH defaults, the global note and a
+  machine's SSH settings and note (not of users): who, when,
   which setting, old and new value (secrets masked).
 
 ## Implementation

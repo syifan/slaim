@@ -4,7 +4,7 @@ import { Link } from "wouter";
 import { withQuery } from "../api/client.ts";
 import { POLL, useApiQuery } from "../api/hooks.ts";
 import type { Attention, ClusterSummary, Machine, UsageSample, UserUsage } from "../api/types.ts";
-import { requestPath } from "../components/agent.tsx";
+import { sessionPath } from "../components/agent.tsx";
 import { QueryError } from "../components/bits.tsx";
 import { StackedArea, type Series } from "../components/charts.tsx";
 import { DataTable } from "../components/DataTable.tsx";
@@ -99,10 +99,10 @@ function agentAction(a: Extract<Attention, { kind: "agent" }>): React.ReactNode 
       if (a.action === "cancel_job") return <>Policy agent cancelled {job}</>;
       return <>Policy agent lets {job} start on {Array.isArray(d.machines) ? names(d.machines) : "any machine"}</>;
     }
-    case "resolve_request":
-      return <>Policy agent answered <Link href={requestPath(Number(d.requestId))}>request #{String(d.requestId)}</Link></>;
-    case "end_request":
-      return <>Policy agent ended <Link href={requestPath(Number(d.requestId))}>request #{String(d.requestId)}</Link></>;
+    case "resolve_session":
+      return <>Policy agent answered <Link href={sessionPath(Number(d.sessionId))}>session #{String(d.sessionId)}</Link></>;
+    case "end_session":
+      return <>Policy agent ended <Link href={sessionPath(Number(d.sessionId))}>session #{String(d.sessionId)}</Link></>;
     case "schedule_wakeup":
     case "cancel_wakeup":
       return `Policy agent ${a.action === "schedule_wakeup" ? "scheduled" : "cancelled"} a wake-up`;
@@ -114,6 +114,8 @@ function agentAction(a: Extract<Attention, { kind: "agent" }>): React.ReactNode 
       return `Policy agent cancelled reservation ${String(d.reservationId)}`;
     case "set_machine_note":
       return `Policy agent changed the note on ${String(d.machine)}`;
+    case "set_global_note":
+      return "Policy agent changed the global note";
     case "pause_machine":
     case "resume_machine":
       return `Policy agent ${a.action === "pause_machine" ? "paused" : "resumed"} ${String(d.machine)}`;

@@ -101,3 +101,16 @@ export const job = (n: number, overrides: Record<string, unknown> = {}) => ({
   tasks: Array.from({ length: n }, (_, i) => ({ command: `./sim --seed ${i}` })),
   ...overrides,
 });
+
+/** Sets the global note as the website does: in place of the one there now. */
+export async function putGlobalNote(c: TestCluster, note: string, user = "admin") {
+  const { note: expected } = (await c.api(user, "GET", "/api/note")).body;
+  return c.api(user, "PUT", "/api/admin/note", { note, expected });
+}
+
+/** Sets a machine's note as the website does: in place of the one there now. */
+export async function putMachineNote(c: TestCluster, machine: string, note: unknown, user = "admin") {
+  const machines: { name: string; note: string }[] = (await c.api(user, "GET", "/api/machines")).body;
+  const expected = machines.find((m) => m.name === machine)?.note ?? "";
+  return c.api(user, "PUT", `/api/admin/machines/${machine}/note`, { note, expected });
+}

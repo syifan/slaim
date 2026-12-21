@@ -393,8 +393,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
         </div>
         <div>
           <Conversation
-            about={{ job: j.id }}
-            opening={{ author: j.user, at: j.createdAt, text: j.intent }}
+            sessionId={j.sessionId}
             awaitingReply={j.awaitingReply}
             mayWrite={mayChange}
             closed={unfinished ? null : "This job is finished. For anything else, ask on the Policy agent page."}

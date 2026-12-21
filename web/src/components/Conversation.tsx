@@ -1,4 +1,4 @@
-/** What a user and the policy agent say to each other about one job or one request. */
+/** What a user and the policy agent say to each other in a session: one job's, or a standalone one. */
 import { Button, Stack, Text, Textarea } from "@mantine/core";
 import { useState } from "react";
 import { Link } from "wouter";
@@ -9,13 +9,11 @@ import { when } from "../format.ts";
 import { runPath } from "./agent.tsx";
 import { Notice, QueryError, Section, StateChip } from "./bits.tsx";
 
-/** Marks a job or request whose conversation ends with a question of the agent. */
+/** Marks a job or session that ends with a question of the agent. */
 export const AwaitsReply = () => <StateChip state="awaiting" label="waits for a reply" />;
 
 interface ConversationProps {
-  about: { job: number } | { request: number };
-  /** The job's intent or the request's text, which its user wrote. */
-  opening: { author: string; at: number; text: string };
+  sessionId: number;
   awaitingReply: boolean;
   /** Whether the reader may write here: its user and admins. */
   mayWrite: boolean;
@@ -23,26 +21,19 @@ interface ConversationProps {
   closed: string | null;
 }
 
-export function Conversation({ about, opening, awaitingReply, mayWrite, closed }: ConversationProps) {
-  const messages = useApiQuery<Message[]>(withQuery("/api/messages", { ...about, limit: 10_000 }));
+export function Conversation({ sessionId, awaitingReply, mayWrite, closed }: ConversationProps) {
+  const messages = useApiQuery<Message[]>(withQuery("/api/messages", { session: sessionId, limit: 10_000 }));
   const [text, setText] = useState("");
-  const path = "job" in about ? `/api/jobs/${about.job}` : `/api/requests/${about.request}`;
   const send = useAction({
-    run: (message: string) => api<Message>("POST", `${path}/messages`, { text: message }),
+    run: (message: string) => api<Message>("POST", `/api/sessions/${sessionId}/messages`, { text: message }),
     success: "Message sent",
-    invalidates: ["/api/messages", "job" in about ? "/api/jobs" : "/api/requests"],
+    invalidates: ["/api/messages", "/api/sessions", "/api/jobs"],
     onError: () => true, // shown below, next to what was not sent
   });
 
   return (
     <Section title="Conversation" hint="With the policy agent. Every user can read it.">
       <div className="rule-list" id="conversation">
-        {opening.text && (
-          <div>
-            <div className="muted">{opening.author}, {when(opening.at)}</div>
-            <div className="message">{opening.text}</div>
-          </div>
-        )}
         {messages.data?.map((m, i) => (
           <div key={m.id}>
             <div className="muted">

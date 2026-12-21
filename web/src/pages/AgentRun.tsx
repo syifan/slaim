@@ -26,7 +26,7 @@ function Long({ name, text, open: initially = text.length <= 400 }: { name: stri
 }
 
 /** What an event tells beyond its name. */
-const eventText = (e: PolicyEvent): ReactNode => (e.type === "request_submitted" ? e.text : e.type === "job_submitted" ? e.intent : e.type === "task_finished" ? `Task ${e.taskId}, exit ${e.exitCode}` : e.type === "wakeup_due" ? e.note : null);
+const eventText = (e: PolicyEvent): ReactNode => (e.type === "session_started" ? e.text : e.type === "job_submitted" ? e.intent : e.type === "task_finished" ? `Task ${e.taskId}, exit ${e.exitCode}` : e.type === "wakeup_due" ? e.note : null);
 
 const ToolCall = ({ call }: { call: AgentToolCall }) => (
   <Stack gap={4} pl="sm" style={{ borderLeft: "2px solid var(--s-line)" }}>
