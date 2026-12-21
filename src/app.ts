@@ -12,6 +12,7 @@ import { PolicyEngine, type AgentRunner, type RETRY } from "./policy/engine.ts";
 import { agentModel, modelName } from "./policy/model.ts";
 import { redactor, type Redact } from "./policy/redact.ts";
 import { Settings, type ProviderSettings } from "./settings.ts";
+import { machineUse } from "./views.ts";
 
 export interface Dependencies {
   /** Holds config.json, the database, the head's SSH key and the users' files. It must exist. */
@@ -76,11 +77,11 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
   const monitor = new Monitor(store, executor, dispatcher, (e) => policy.emit(e), () => settings.get("monitor"));
   const closing = new AbortController();
   const auth = new Auth(store, config.auth, deps.fetch);
-  // The cluster's use is recorded every few minutes, for the history on the Cluster page.
+  // The use of the cluster and of each machine is recorded every few minutes, for the charts over time.
   let sampler: NodeJS.Timeout | null = null;
   const sample = () => {
     try {
-      store.sampleUsage();
+      store.sampleUsage(machineUse(store));
     } catch (e) {
       console.error("recording the cluster's use failed:", e);
     }

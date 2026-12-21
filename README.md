@@ -118,14 +118,14 @@ The head probes it and marks it ready.
 
 A machine gets the SSH user and work directory that are the defaults at that
 moment (Admin > SSH defaults), unless you give it its own. To change them
-later, use "SSH" on the Machines page. That works only while the machine is
+later, use "SSH settings" on the machine's page. That works only while the machine is
 idle: drain it and wait for its tasks. The machine is then probed with the new
 values; files of earlier tasks stay where they were written.
 
 The head uses the system `ssh`, so host aliases from the head account's
 `~/.ssh/config` and Tailscale names work as machine addresses.
 
-To remove a machine: drain it on the Machines page, wait for its tasks, remove it.
+To remove a machine: drain it on its page, wait for its tasks, remove it.
 slaim refuses while it still has cancelled or requeued tasks to kill there
 (it does so when it next reaches the machine); for a machine that is gone for
 good, the page then offers to force the removal
@@ -139,11 +139,17 @@ the machine (another OS, architecture or labels than the job asks for, or
 more cores, memory or GPUs than the machine has; free disk changes, so a task
 that needs more than is free waits until it is). The queues have
 no size limit: the agent keeps each machine supplied, and every task that
-ends wakes it. The Machines page shows each queue: its tasks, the cores they
+ends wakes it. A machine's page shows its queue: its tasks, the cores they
 declare, and how long the oldest has waited.
 
-A machine can have a **note**, in plain language: "Note" in its menu on the
-Machines page. Every user sees it there, and the policy agent keeps to it as to
+The Machines page shows all machines side by side, each with its cores and
+memory over the last six hours: what slaim scheduled there and what the whole
+machine measured, other processes included. A machine's page shows the last
+day. The head records these every 5 minutes and keeps them for 7 days
+(`GET /api/machines/history`).
+
+A machine can have a **note**, in plain language: "Note" in the menu on the
+machine's page. Every user sees it there, and the policy agent keeps to it as to
 the global note: write there what holds for this machine only, e.g. "someone works
 at it during the day, use it only from 8 pm to 8 am". If an admin says such a
 thing in a session, the agent may write it into the note itself.
@@ -151,7 +157,7 @@ For times at which nobody's tasks may start on a machine the agent takes the
 tasks out of its queue, by a wake-up it schedules for that time, and puts
 them back later. Tasks that run when such a time begins are not stopped.
 
-**Draining** a machine (Machines page) makes it start nothing more from its
+**Draining** a machine (on its page) makes it start nothing more from its
 queue; what runs there finishes. Its pending tasks stay in the queue until
 the agent takes them back to the global queue. A machine that becomes
 unreachable keeps its queue too; its running tasks go back to the global
@@ -161,7 +167,7 @@ A machine gets tasks only while it is `ready`, which takes a successful probe
 (the probe also measures its load and free memory). If a task cannot be
 started on a machine (for example its disk is full), the machine goes into
 the `error` state with the message shown on the website; the head probes it
-again every few minutes (Admin > Monitor), and "Probe" on the Machines page does so
+again every few minutes (Admin > Monitor), and "Probe" on the machine's page does so
 at once. A machine that stops answering is `unreachable`; when it answers
 again it is probed before it is used.
 

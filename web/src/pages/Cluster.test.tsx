@@ -36,7 +36,7 @@ test("the cluster page shows how busy it is, who uses it, and links what needs a
   expect(screen.queryByText("GPUs")).toBeNull(); // a cluster without GPUs does not mention them
 
   const attention = screen.getByRole("heading", { name: "Needs attention" }).closest("section")!;
-  expect(within(attention).getByRole("link", { name: "epyc-3" }).getAttribute("href")).toBe("/machines?q=epyc-3");
+  expect(within(attention).getByRole("link", { name: "epyc-3" }).getAttribute("href")).toBe("/machines/epyc-3");
   expect(within(attention).getByRole("link", { name: "Job #9" }).getAttribute("href")).toBe("/jobs/9?tasks=failed");
   expect(within(attention).getByText(/has 12 failed tasks in the last day/)).toBeTruthy();
 

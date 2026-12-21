@@ -88,5 +88,5 @@ test.each(["42", "t12"])("a machine named %s can be picked", async (name) => {
   renderApp(<><GoTo /><Where /></>, "/");
   await userEvent.type(screen.getByPlaceholderText("Go to job, task or machine…"), name);
   await userEvent.click(await screen.findByText(`Machine ${name}`));
-  expect(screen.getByRole("status").textContent).toBe(`/machines?q=${name}`);
+  expect(screen.getByRole("status").textContent).toBe(`/machines/${name}?`);
 });

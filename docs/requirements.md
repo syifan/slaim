@@ -376,9 +376,15 @@ only to hardware safety.
     current rate, failures grouped by exit code and last line of stderr,
     the machines it runs on, in which machines' queues its pending tasks
     are, and a paged, filtered table of its tasks ("pending on m1").
-  - **Machines**: a dense, sortable table of every machine's resources
-    (cores, memory, disk, GPUs) and use, its note, and its queue: pending
-    tasks, the cores they declare, and how long the oldest has waited.
+  - **Machines**: small multiples, one small tile per machine, about three
+    in a row on a phone: its state, and its cores and memory over the last
+    6 hours, scheduled and measured, against what slaim may use. Sorted by
+    name, status, cores, memory or queue; filtered by name or label.
+  - **Machine**: one machine's cores and memory over the last 24 hours,
+    scheduled and measured (sampled with the cluster's use, every 5 minutes,
+    kept 7 days); its GPUs, disk, system, labels, address and note; its
+    queue: pending tasks, the cores they declare, and how long the oldest
+    has waited; and, for admins, what can be done with it.
   - A **Go to** box: a job, a task or a machine by its id or name.
 - A **policy agent log**: every run, with all that is on record about it, and
   whether the agent is failing; the global note; the sessions in force, with a

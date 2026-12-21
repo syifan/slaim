@@ -161,7 +161,7 @@ test("a refusal that arrives after its login is gone opens no dialog for the nex
     }
   });
   setToken("token-alice");
-  renderWholeApp(<App />, "/machines");
+  renderWholeApp(<App />, "/machines/marin-1");
   await userEvent.click(await screen.findByRole("button", { name: "Actions for marin-1" }));
   await userEvent.click(await screen.findByRole("menuitem", { name: "Remove" }));
   await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Remove" }));

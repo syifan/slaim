@@ -514,10 +514,18 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   const machineView = (m: Machine) => machineViews(store).find((v) => v.name === m.name)!;
   app.get("/api/machines", (c) => c.json(machineViews(store)));
   app.get("/api/cluster/summary", (c) => c.json(clusterSummary(store)));
+  const historyQuery = z.object({ hours: z.coerce.number().positive().max(24 * 7).default(24) });
   /** The cluster's use every few minutes over the last `hours` (default 24, at most a week). */
   app.get("/api/cluster/history", (c) => {
-    const { hours } = query(c, z.object({ hours: z.coerce.number().positive().max(24 * 7).default(24) }));
+    const { hours } = query(c, historyQuery);
     return c.json(store.usageHistory(Date.now() - hours * 3_600_000));
+  });
+  /** The same of each machine, or of the one named. */
+  app.get("/api/machines/history", (c) => {
+    const { hours, machine: name } = query(c, historyQuery.extend({ machine: z.string().min(1).optional() }));
+    const one = name === undefined ? undefined : store.getMachine(name);
+    if (name !== undefined && !one) throw new HTTPException(404, { message: "no such machine" });
+    return c.json(store.machineHistory(Date.now() - hours * 3_600_000, one?.id));
   });
   app.get("/api/params", (c) => c.json(store.getParams()));
 

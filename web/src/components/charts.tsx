@@ -1,10 +1,12 @@
 /**
- * The two charts of the at-scale pages, as plain SVG: cores in use over a
- * day, stacked by user, and a job's finished tasks per interval. Each shows
- * the values under the pointer in a line above it.
+ * The charts of the at-scale pages, as plain SVG: cores in use over a day,
+ * stacked by user; a job's finished tasks per interval; and a machine's cores
+ * or memory over time. Each shows the values under the pointer in a line
+ * above it, except the small plots of many machines side by side.
  */
 import { useState, type ReactNode } from "react";
 import { clock, cores, count, duration } from "../format.ts";
+import { TONE_COLOR } from "../theme.ts";
 
 const W = 760;
 const LEFT = 44;
@@ -131,6 +133,125 @@ export function StackedArea({ times, series, line, lineLabel, capacity, empty, f
       </svg>
       <div className="keys" role="group" aria-label="Users in the chart">
         {series.map((s) => <span key={s.key}><i className="swatch" style={{ background: s.color }} />{s.label}</span>)}
+      </div>
+    </div>
+  );
+}
+
+/** A value, and the time it stands for. */
+export interface Step {
+  from: number;
+  to: number;
+  value: number;
+}
+
+/**
+ * Samples as runs of steps. A sample's value stands for the time since the
+ * sample before it, so the latest one reaches the right end of a chart; the
+ * first of a run stands for one interval between samples. A run ends where a
+ * value is missing or no samples were taken.
+ */
+export function stepsOf(times: number[], values: (number | null)[], sampleMs: number): Step[][] {
+  const runs: Step[][] = [];
+  for (const run of runsOf(times, sampleMs)) {
+    let steps: Step[] = [];
+    run.forEach((i, k) => {
+      const value = values[i] ?? null;
+      if (value === null) {
+        steps = [];
+        return;
+      }
+      if (steps.length === 0) runs.push(steps);
+      steps.push({ from: k ? times[run[k - 1]!]! : times[i]! - sampleMs, to: times[i]!, value });
+    });
+  }
+  return runs;
+}
+
+/** What a machine has of one thing, cores or memory, and its use over time. */
+export interface CapacityData {
+  times: number[];
+  /** What slaim scheduled, and what the machine measured, at each time; null: nothing known. */
+  scheduled: (number | null)[];
+  measured: (number | null)[];
+  /** The full height. */
+  total: number;
+  /** The window shown; `to` is now. */
+  from: number;
+  to: number;
+  /** How often samples are taken. */
+  sampleMs: number;
+}
+
+/** The colors of the two marks below: the same as of a machine's bars. */
+const SCHEDULED = TONE_COLOR.active;
+const MEASURED = TONE_COLOR.neutral;
+
+/**
+ * Cores or memory over time as a share of what the machine has: measured as
+ * an area, scheduled as a line over it. What is above the total is cut off.
+ * As wide as its place; without text, so that it can be stretched.
+ */
+export function CapacityPlot({ times, scheduled, measured, total, from, to, sampleMs, height, label, children, ...svg }: CapacityData & {
+  height: number;
+  /** For screen readers; without one the plot is hidden from them. */
+  label?: string;
+  /** Marks under the data, in the same coordinates: 0 to 1000 across, pixels down. */
+  children?: ReactNode;
+} & Pick<React.SVGProps<SVGSVGElement>, "onPointerDown" | "onPointerMove" | "onPointerLeave">) {
+  const x = (t: number) => Math.round(((Math.min(Math.max(t, from), to) - from) / (to - from)) * 10_000) / 10;
+  // The line keeps its width at the top and at the bottom.
+  const y = (v: number) => Math.round((height - 1 - Math.min(v / total, 1) * (height - 2)) * 10) / 10;
+  const top = (run: Step[]) => run.map((s, k) => `${k ? "V" : `M${x(s.from)},`}${y(s.value)}H${x(s.to)}`).join("");
+  const runs = (values: (number | null)[]) => (total > 0 ? stepsOf(times, values, sampleMs).map((run) => run.filter((s) => s.to > from)).filter((run) => run.length) : []);
+  return (
+    <svg className="plot" viewBox={`0 0 1000 ${height}`} preserveAspectRatio="none" height={height} {...(label ? { role: "img", "aria-label": label } : { "aria-hidden": true })} {...svg}>
+      {children}
+      <path data-mark="measured" d={runs(measured).map((run) => `${top(run)}V${height}H${x(run[0]!.from)}Z`).join("")} fill={MEASURED} />
+      <path data-mark="scheduled" d={runs(scheduled).map(top).join("")} fill="none" stroke={SCHEDULED} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+    </svg>
+  );
+}
+
+/** What the two marks of a capacity plot are. */
+export const CapacityKey = () => (
+  <>
+    <span><i className="swatch line" style={{ background: SCHEDULED }} />scheduled</span>
+    <span><i className="swatch" style={{ background: MEASURED }} />measured</span>
+  </>
+);
+
+/** A capacity plot with its axes, and the values at the pointer, or the latest, in a line above it. */
+export function CapacityChart({ label, format, read, ...data }: CapacityData & {
+  label: string;
+  /** Writes an amount on the axis. */
+  format: (n: number) => string;
+  /** Writes what was scheduled and measured at one time. */
+  read: (scheduled: number | null, measured: number | null) => string;
+}) {
+  const { times, scheduled, measured, total, from, to, sampleMs } = data;
+  // The time of the sample under the pointer, as in StackedArea.
+  const [hoverAt, setHoverAt] = useState<number | null>(null);
+  const H = 120;
+  const onPointer = (e: React.PointerEvent<SVGSVGElement>) => {
+    const box = e.currentTarget.getBoundingClientRect();
+    const t = from + ((e.clientX - box.left) / box.width) * (to - from);
+    const step = stepsOf(times, times, sampleMs).flat().find((s) => t > s.from && t <= s.to);
+    setHoverAt(step ? step.value : null);
+  };
+  const hover = hoverAt === null ? -1 : times.indexOf(hoverAt);
+  const i = hover >= 0 ? hover : times.length - 1;
+  const at = ((times[i]! - from) / (to - from)) * 1000;
+  return (
+    <div>
+      <Readout>At {clock(times[i]!)}: {read(scheduled[i] ?? null, measured[i] ?? null)}</Readout>
+      <div className="capacity-chart">
+        <div aria-hidden>{[total, total / 2, 0].map((v) => <span key={v}>{format(v)}</span>)}</div>
+        <CapacityPlot {...data} height={H} label={label} onPointerDown={onPointer} onPointerMove={onPointer} onPointerLeave={() => setHoverAt(null)}>
+          <line className="grid" x1={0} x2={1000} y1={H / 2} y2={H / 2} vectorEffect="non-scaling-stroke" />
+          {hover >= 0 && <line x1={at} x2={at} y1={0} y2={H} stroke="var(--s-text)" strokeWidth={1} vectorEffect="non-scaling-stroke" />}
+        </CapacityPlot>
+        <div aria-hidden>{[1, 0.5, 0].map((f) => <span key={f}>{f ? `${duration((to - from) * f)} ago` : "now"}</span>)}</div>
       </div>
     </div>
   );

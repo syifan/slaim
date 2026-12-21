@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { FAILURE_GROUPS, USAGE_KEEP_MS, USAGE_SAMPLE_MS, commandKey, lastLine, type NewJob, type NewTask } from "../src/db.ts";
+import { machineUse } from "../src/views.ts";
 import { anySize, dir, job, startOn, testCluster as baseCluster } from "./helpers.ts";
 
 /** A test cluster that starts all tasks of a new command at once, without the slow start. */
@@ -412,12 +413,12 @@ describe("cluster summary and history", () => {
     await c.slaim.dispatcher.settled();
     const store = c.slaim.store;
     const t0 = Date.now() - USAGE_KEEP_MS - 2 * USAGE_SAMPLE_MS;
-    store.sampleUsage(t0);
-    store.sampleUsage(t0 + 1000); // too soon: skipped
-    store.sampleUsage(t0 + USAGE_SAMPLE_MS);
+    store.sampleUsage([], t0);
+    store.sampleUsage([], t0 + 1000); // too soon: skipped
+    store.sampleUsage([], t0 + USAGE_SAMPLE_MS);
     expect(store.usageHistory(0)).toHaveLength(2);
 
-    store.sampleUsage(Date.now());
+    store.sampleUsage([]);
     const history = store.usageHistory(0);
     expect(history).toHaveLength(1); // the two old ones are gone
     expect(history[0]).toMatchObject({ running: 4, waiting: 2, cores: { alice: 4 } });
@@ -425,6 +426,50 @@ describe("cluster summary and history", () => {
     const served = await c.api("alice", "GET", "/api/cluster/history?hours=1");
     expect(served.body).toEqual(history);
     expect((await c.api("alice", "GET", "/api/cluster/history?hours=1000")).status).toBe(400);
+  });
+
+  it("samples each machine with the cluster and serves what it held and measured, for all or for one", async () => {
+    const c = testCluster();
+    const store = c.slaim.store;
+    await c.addMachine("m1", { cores: 4, memoryMb: 16_000 });
+    await c.addMachine("m2", { cores: 8, memoryMb: 32_000 });
+    Object.assign(c.executor.workers.get("m1")!, { load1: 3.456, freeMemoryMb: 6000.4 });
+    await c.api("alice", "POST", "/api/jobs", job(3));
+    c.enqueue(1, "m1");
+    await c.tick();
+    const now = Date.now();
+    const sample = (at: number) => store.sampleUsage(machineUse(store), at);
+    sample(now - USAGE_KEEP_MS - 3 * USAGE_SAMPLE_MS);
+    sample(now - 2 * USAGE_SAMPLE_MS);
+    expect(store.machineHistory(0).at).toEqual([now - 2 * USAGE_SAMPLE_MS]); // the old one went with the cluster's
+
+    // m2 stops answering: what it measured last is not recorded as its use then.
+    c.executor.workers.get("m2")!.reachable = false;
+    await c.tick();
+    await c.tick();
+    expect(store.getMachine("m2")!.status).toBe("unreachable");
+    sample(now - USAGE_SAMPLE_MS);
+    await c.addMachine("m3");
+    sample(now);
+
+    const at = [now - 2 * USAGE_SAMPLE_MS, now - USAGE_SAMPLE_MS, now];
+    const history = (await c.api("alice", "GET", "/api/machines/history?hours=1")).body;
+    expect(history.at).toEqual(at);
+    expect(history.machines.m1).toEqual({ usedCores: [3, 3, 3], scheduledMemoryMb: [3000, 3000, 3000], load1: [3.46, 3.46, 3.46], memoryInUseMb: [10_000, 10_000, 10_000] });
+    expect(history.machines.m2).toEqual({ usedCores: [0, 0, 0], scheduledMemoryMb: [0, 0, 0], load1: [0, null, null], memoryInUseMb: [0, null, null] });
+    expect(history.machines.m3.usedCores).toEqual([null, null, 0]); // not there yet
+
+    const one = await c.api("alice", "GET", "/api/machines/history?machine=m3");
+    expect(one.body).toEqual({ at: [now], machines: { m3: { usedCores: [0], scheduledMemoryMb: [0], load1: [0], memoryInUseMb: [0] } } });
+    expect((await c.api("alice", "GET", "/api/machines/history?machine=m9")).status).toBe(404);
+    expect((await c.api("alice", "GET", "/api/machines/history?hours=1000")).status).toBe(400);
+
+    // A machine's samples go with it: one registered later under its name starts without any.
+    await c.api("admin", "POST", "/api/admin/machines/m3/drain", { draining: true });
+    expect((await c.api("admin", "DELETE", "/api/admin/machines/m3")).status).toBe(200);
+    await c.addMachine("m3");
+    expect(store.machineHistory(0, store.getMachine("m3")!.id)).toEqual({ at: [], machines: {} });
+    expect(store.usageHistory(0)).toHaveLength(3);
   });
 });
 

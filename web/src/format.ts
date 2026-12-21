@@ -68,5 +68,13 @@ export function clock(ms: number, now = Date.now()): string {
 /** Memory in the largest fitting unit: 512 MB, 3.2 GB, 41.2 TB. */
 export const memory = (mb: number): string => (mb >= 1024 ** 2 ? `${Math.round((mb / 1024 ** 2) * 10) / 10} TB` : size(mb));
 
+/** Memory out of a total, with the unit once if both have the same: "20.8 / 23.3 GB", "725.2 GB / 1 TB". */
+export function memoryShare(part: number, total: number): string {
+  const whole = memory(total);
+  const unit = whole.slice(whole.indexOf(" "));
+  const some = memory(part);
+  return `${some.endsWith(unit) ? some.slice(0, -unit.length) : some} / ${whole}`;
+}
+
 /** "1 task", "2 tasks". */
 export const plural = (n: number, one: string, many = `${one}s`): string => `${count(n)} ${n === 1 ? one : many}`;

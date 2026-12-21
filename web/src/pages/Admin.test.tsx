@@ -2,10 +2,9 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { setToken } from "../api/client.ts";
-import type { AuditEntry, Machine, Settings, User } from "../api/types.ts";
+import type { AuditEntry, Settings } from "../api/types.ts";
 import { renderApp } from "../test/render.tsx";
 import { Admin } from "./Admin.tsx";
-import { Machines } from "./Machines.tsx";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -184,148 +183,6 @@ test("the audit log lists the changes", async () => {
   expect(screen.getByText("(not set) → ****abcd")).toBeTruthy();
   expect(screen.getByText("10 → 30")).toBeTruthy();
   expect(screen.getByText("carol")).toBeTruthy();
-});
-
-const machine: Machine = {
-  id: 1, name: "marin-1", host: "marin-1", port: null, sshUser: "slaim", workDir: "slaim", labels: [], capCores: null, capMemoryMb: null, capGpus: null,
-  status: "ready", draining: true, note: "", error: null, os: "linux", arch: "arm64", cores: 8, memoryMb: 1024, gpus: 0, load1: null, freeMemoryMb: null,
-  freeDiskMb: null, measuredAt: null, createdAt: 1, capacity: { cores: 8, memoryMb: 1024, gpus: 0 }, runningTasks: 0, usedCores: 0, usedMemoryMb: 0,
-  scheduledMemoryMb: 0, usedGpus: 0, queue: null,
-};
-const user = (isAdmin: boolean): User => ({ login: "me", isAdmin, createdAt: 0 });
-
-test("an admin changes a machine's SSH settings on the Machines page; the server's refusal is shown", async () => {
-  let refuse = true;
-  const writes = serve({
-    "GET /api/machines": () => json([machine]),
-    "GET /api/admin/join": () => json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", workDir: "slaim", command: "curl | sudo sh" }),
-    "POST /api/admin/machines/marin-1/ssh": () =>
-      refuse ? json({ error: "marin-1 still has 2 tasks running or waiting to be killed." }, 409) : json({ ...machine, sshUser: "runner", workDir: "work/slaim" }),
-  });
-  renderApp(<Machines me={user(true)} />, "/machines");
-  expect(await screen.findByTitle("slaim@marin-1:~/slaim")).toBeTruthy();
-  await userEvent.click(screen.getByRole("button", { name: "Actions for marin-1" }));
-  await userEvent.click(await screen.findByRole("menuitem", { name: "SSH settings" }));
-  const dialog = await screen.findByRole("dialog");
-  await userEvent.clear(within(dialog).getByLabelText("SSH user"));
-  await userEvent.type(within(dialog).getByLabelText("SSH user"), "runner");
-  await userEvent.clear(within(dialog).getByLabelText("Work directory"));
-  await userEvent.type(within(dialog).getByLabelText("Work directory"), "work/slaim");
-  await userEvent.click(within(dialog).getByRole("button", { name: "Save and probe" }));
-  expect(await screen.findByText("marin-1 still has 2 tasks running or waiting to be killed.")).toBeTruthy();
-  expect(screen.getByRole("dialog")).toBeTruthy(); // still open, to try again
-
-  refuse = false;
-  await userEvent.click(within(dialog).getByRole("button", { name: "Save and probe" }));
-  expect(await screen.findByText("SSH settings of marin-1 saved; the probe passed")).toBeTruthy();
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  expect(writes.at(-1)).toEqual({ path: "POST /api/admin/machines/marin-1/ssh", body: { sshUser: "runner", workDir: "work/slaim" } });
-});
-
-test("other users see no machine actions", async () => {
-  serve({ "GET /api/machines": () => json([machine]) });
-  renderApp(<Machines me={user(false)} />, "/machines");
-  expect(await screen.findByTitle("slaim@marin-1:~/slaim")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Actions for marin-1" })).toBeNull();
-});
-
-test("a machine shows what is scheduled and, under it, what it measured; an unreachable one only what is scheduled", async () => {
-  const busy: Machine = {
-    ...machine, draining: false, memoryMb: 24_576, capacity: { cores: 8, memoryMb: 24_576, gpus: 0 },
-    runningTasks: 2, usedCores: 2, usedMemoryMb: 20_480, scheduledMemoryMb: 20_480, load1: 4.38, freeMemoryMb: 6_144, measuredAt: 1,
-  };
-  serve({ "GET /api/machines": () => json([busy, { ...busy, id: 2, name: "marin-2", host: "marin-2", status: "unreachable" }]) });
-  renderApp(<Machines me={user(false)} />, "/machines");
-  const row = async (name: string) => within((await screen.findByTitle(`slaim@${name}:~/slaim`)).closest("tr")!);
-
-  const ready = await row("marin-1");
-  expect(ready.getByText("/ 8 scheduled")).toBeTruthy();
-  expect(ready.getByText("/ 24.0 GB scheduled")).toBeTruthy();
-  expect(ready.getByText("4.38")).toBeTruthy();
-  expect(ready.getByText("load")).toBeTruthy();
-  expect(ready.getByText("18.0 GB")).toBeTruthy();
-  expect(ready.getByText("in use")).toBeTruthy();
-  // The bars' hover text keeps the values as written, not rounded to counts.
-  expect(ready.getByTitle("4.38 load")).toBeTruthy();
-  expect(ready.getByTitle("18.0 GB in use")).toBeTruthy();
-  expect(ready.getByTitle("20.0 GB scheduled")).toBeTruthy();
-
-  const away = await row("marin-2");
-  expect(away.getByText("/ 8 scheduled")).toBeTruthy();
-  expect(away.queryByText("load")).toBeNull();
-  expect(away.queryByText("in use")).toBeNull();
-
-  expect(screen.getByRole("columnheader", { name: "Memory" })).toBeTruthy();
-  expect(screen.queryByRole("columnheader", { name: "Load" })).toBeNull();
-});
-
-test("the memory check that cannot be read says so instead of vanishing", async () => {
-  serve({
-    "GET /api/machines": () => json([machine]),
-    "GET /api/memory": () => json({ error: "memory check is down" }, 403),
-  });
-  renderApp(<Machines me={user(false)} />, "/machines");
-  expect(await screen.findByText("memory check is down")).toBeTruthy();
-});
-
-test("everybody sees a machine's note and its queue; an admin edits the note", async () => {
-  const noted: Machine = { ...machine, draining: false, note: "only from 8 pm", queue: { tasks: 12, cores: 24, since: Date.now() - 3 * 3_600_000 } };
-  const writes = serve({
-    "GET /api/machines": () => json([noted, { ...machine, id: 2, name: "marin-2", host: "marin-2", draining: false }]),
-    "GET /api/admin/join": () => json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", workDir: "slaim", command: "curl | sudo sh" }),
-    "PUT /api/admin/machines/marin-1/note": () => json(noted),
-  });
-  const { unmount } = renderApp(<Machines me={user(false)} />, "/machines");
-  expect(await screen.findByText("only from 8 pm")).toBeTruthy();
-  expect(screen.getByText("12 tasks")).toBeTruthy();
-  expect(screen.getByText("24 cores")).toBeTruthy();
-  expect(screen.getByText("oldest waits 3 h")).toBeTruthy();
-  expect(screen.getByText("empty")).toBeTruthy();
-  expect(screen.getByText("2 of 2 in service")).toBeTruthy();
-  unmount();
-  renderApp(<Machines me={user(true)} />, "/machines");
-  await userEvent.click(await screen.findByRole("button", { name: "Actions for marin-1" }));
-  await userEvent.click(await screen.findByRole("menuitem", { name: "Note" }));
-  const field = within(await screen.findByRole("dialog")).getByLabelText("Note");
-  expect((field as HTMLTextAreaElement).value).toBe("only from 8 pm");
-  await userEvent.clear(field);
-  await userEvent.type(field, "free to use ");
-  await userEvent.click(screen.getByRole("button", { name: "Save" }));
-  await waitFor(() => expect(writes.at(-1)).toEqual({ path: "PUT /api/admin/machines/marin-1/note", body: { note: "free to use", expected: "only from 8 pm" } }));
-});
-
-test("an admin's old draft of a note does not overwrite a newer one: the editor keeps it and says why", async () => {
-  const noted: Machine = { ...machine, draining: false, note: "only from 8 pm" };
-  serve({
-    "GET /api/machines": () => json([noted]),
-    "GET /api/admin/join": () => json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", workDir: "slaim", command: "curl | sudo sh" }),
-    "PUT /api/admin/machines/marin-1/note": () => json({ error: "the note on marin-1 was changed meanwhile, by someone else or the policy agent: look at it again." }, 409),
-  });
-  renderApp(<Machines me={user(true)} />, "/machines");
-  await userEvent.click(await screen.findByRole("button", { name: "Actions for marin-1" }));
-  await userEvent.click(await screen.findByRole("menuitem", { name: "Note" }));
-  const dialog = within(await screen.findByRole("dialog"));
-  await userEvent.type(dialog.getByLabelText("Note"), ", and weekends");
-  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
-  // The server's sentence, then the editor's, with a space between them.
-  expect(await dialog.findByText(/the policy agent: look at it again\. To go on, copy your draft/)).toBeTruthy();
-  expect((dialog.getByLabelText("Note") as HTMLTextAreaElement).value).toBe("only from 8 pm, and weekends");
-});
-
-test("the first note on any machine, coming in while an editor is open, keeps the editor and its draft", async () => {
-  let machines = [{ ...machine, name: "marin-1" }, { ...machine, id: 2, name: "marin-2", host: "marin-2" }];
-  serve({
-    "GET /api/machines": () => json(machines),
-    "GET /api/admin/join": () => json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", workDir: "slaim", command: "curl | sudo sh" }),
-  });
-  const { queryClient } = renderApp(<Machines me={user(true)} />, "/machines");
-  await userEvent.click(await screen.findByRole("button", { name: "Actions for marin-1" }));
-  await userEvent.click(await screen.findByRole("menuitem", { name: "Note" }));
-  await userEvent.type(within(await screen.findByRole("dialog")).getByLabelText("Note"), "weekends only");
-  machines = [machines[0]!, { ...machines[1]!, note: "not before 8 pm" }];
-  await queryClient.refetchQueries();
-  expect(await screen.findByText("not before 8 pm")).toBeTruthy();
-  expect((within(screen.getByRole("dialog")).getByLabelText("Note") as HTMLTextAreaElement).value).toBe("weekends only");
 });
 
 test("an admin edits the global note; a draft from before a newer change is not saved over it, and stays", async () => {

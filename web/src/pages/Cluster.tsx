@@ -2,20 +2,19 @@ import { Stack, Tooltip } from "@mantine/core";
 import { useContext, useState } from "react";
 import { Link } from "wouter";
 import { withQuery } from "../api/client.ts";
-import { POLL, useApiQuery } from "../api/hooks.ts";
+import { POLL, SAMPLE_MS, useApiQuery } from "../api/hooks.ts";
 import type { Attention, ClusterSummary, Machine, UsageSample, UserUsage } from "../api/types.ts";
 import { sessionPath } from "../components/agent.tsx";
 import { QueryError } from "../components/bits.tsx";
 import { StackedArea, type Series } from "../components/charts.tsx";
 import { DataTable } from "../components/DataTable.tsx";
+import { machinePath } from "../components/machine.tsx";
 import { Kpi, SegmentBar, colorOfUser, USER_COLOR_COUNT, UserColors, UserName, userSlotsLike, type UserSlots } from "../components/marks.tsx";
 import { ago, clock, cores, count, duration, memory, plural, resourceRange } from "../format.ts";
 
 /** The summary and the machines change with every poll of the workers, every 10 s by default. */
 const REFRESH = 10_000;
 const DAY = 24 * 3_600_000;
-/** How often the head records the cluster's use (USAGE_SAMPLE_MS on the server). */
-const SAMPLE_MS = 5 * 60_000;
 const percent = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
 
 /** How busy a machine is, as a step of the heat ramp; null for one that takes no tasks. */
@@ -59,7 +58,7 @@ function Heatmap({ machines }: { machines: Machine[] }) {
               return (
                 <Tooltip key={m.name} label={`${m.name}: ${what}${m.note ? `. Note: ${m.note}` : ""}`} multiline maw={360} withinPortal openDelay={100}>
                   <Link
-                    href={withQuery("/machines", { q: m.name })}
+                    href={machinePath(m.name)}
                     aria-label={`${m.name}: ${what}`}
                     data-state={state === "idle" ? undefined : state}
                     style={{ background: `var(--s-heat-${Math.max(step, 1)})` }}
@@ -122,7 +121,7 @@ function AttentionItem({ item, machines }: { item: Attention; machines: Machine[
     const gpus = down.reduce((n, m) => n + (m.gpus ?? 0), 0);
     detail = (
       <>
-        {item.machines.map((m, i) => <span key={m.name}>{i ? ", " : ""}<Link href={withQuery("/machines", { q: m.name })}>{m.name}</Link></span>).slice(0, 6)}
+        {item.machines.map((m, i) => <span key={m.name}>{i ? ", " : ""}<Link href={machinePath(m.name)}>{m.name}</Link></span>).slice(0, 6)}
         {item.machines.length > 6 && ` and ${item.machines.length - 6} more`}.
         {downCores > 0 && ` ${cores(downCores)} cores${gpus ? ` and ${count(gpus)} GPUs` : ""} out of service.`}
         {lost.some((m) => m.status === "unreachable") && " Their running tasks are queued again for the policy agent to place; tasks in their queues wait there."}

@@ -159,6 +159,26 @@ a {
 .heat-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--s-muted); margin-top: 6px; }
 .heat-legend i { width: 16px; height: 10px; border-radius: 2px; display: inline-block; }
 
+/* One small tile per machine: its name, then its cores and its memory, each a line of text over a plot. */
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 16px 12px; align-items: start; }
+.tile { display: block; min-width: 0; color: var(--s-text); font-size: 11px; line-height: 1.35; text-decoration: none; white-space: nowrap; }
+.tile .state { display: block; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.tile .state::before { display: inline-block; margin-right: 6px; }
+.tile:hover .state { text-decoration: underline; }
+.tile:focus-visible { outline: 2px solid var(--s-run); outline-offset: 4px; border-radius: 2px; }
+.tile .plot { margin: 1px 0 4px; }
+
+/* A machine's cores or memory over time; the text around the larger one stays readable at any width. */
+.plot { display: block; width: 100%; background: var(--s-wash); border-radius: 2px; }
+.plot .grid { stroke: var(--s-line); }
+.capacity-chart { display: grid; grid-template-columns: 60px minmax(0, 1fr); gap: 4px 8px; font-size: 11px; line-height: 1; color: var(--s-muted); }
+.capacity-chart > div { display: flex; justify-content: space-between; }
+.capacity-chart > div:first-child { flex-direction: column; text-align: right; }
+.capacity-chart > div:last-child { grid-column: 2; }
+/* A finger drawn across it reads the values; up and down it still scrolls the page. */
+.capacity-chart .plot { touch-action: pan-y; }
+.swatch.line { height: 2px; border-radius: 0; vertical-align: 3px; }
+
 /* Charts: thin text and grid lines in the theme's colors. */
 .chart text { font-size: 11px; fill: var(--s-muted); font-family: inherit; }
 .chart .grid { stroke: var(--s-line); }
@@ -196,8 +216,6 @@ table.dense th.r, table.dense td.r { text-align: right; }
 table.dense td.nowrap { white-space: nowrap; }
 table.dense td.ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 0; }
 table.dense td.ellipsis a { font-weight: 600; text-decoration: none; }
-/* Sentences in a cell: not squeezed to a word per line by the other columns. */
-table.dense .cell-text { min-width: 190px; }
 table.dense td.title { overflow-wrap: anywhere; min-width: 120px; }
 table.dense tr.clickable-row:hover td { background: var(--s-wash); }
 table.dense th button { all: unset; cursor: pointer; }
