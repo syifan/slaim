@@ -111,7 +111,8 @@ export interface Job {
   id: number;
   user: string;
   name: string;
-  intent: string;
+  /** Its conversation with the policy agent, which its intent opens. */
+  sessionId: number;
   priority: number;
   os: string | null;
   arch: string | null;
@@ -138,7 +139,9 @@ export interface Job {
   taskResources: ResourceRange | null;
   /** Held by the job's running tasks. */
   coresInUse: number;
-  /** In its conversation, besides its intent. */
+  /** What its owner said about it first, usually when submitting it: its session's `text`. */
+  intent: string;
+  /** In its session, the intent among them. */
   messages: number;
   /** The last of them is a question of the policy agent, and its owner can still answer. */
   awaitingReply: boolean;
@@ -304,14 +307,22 @@ export interface SchedulerParams {
   loadToleranceCores: number;
 }
 
-export interface AgentRequest {
+export type SessionStatus = "open" | "done" | "declined" | "lasting" | "ended" | "withdrawn";
+
+/** A conversation with the policy agent: every job's, and standalone ones that users start to ask for something. */
+export interface Session {
   id: number;
+  /** Who started it; of a job's, the job's owner. */
   user: string;
+  /** The job it belongs to; null for a standalone one. */
+  jobId: number | null;
+  /** Its first message, if its user wrote it: what a standalone one was started with, or a job's intent. Empty if not. */
   text: string;
-  /** `lasting`: in force, until it is `ended` or `withdrawn`. */
-  status: "open" | "done" | "declined" | "lasting" | "ended" | "withdrawn";
-  /** The agent's answer. */
+  /** Of a standalone one; null for a job's. `lasting`: in force, until it is `ended` or `withdrawn`. */
+  status: SessionStatus | null;
+  /** The agent's answer to a standalone one. */
   resolution: string | null;
+  /** The run that answered it. */
   runId: number | null;
   createdAt: number;
   resolvedAt: number | null;
@@ -319,17 +330,16 @@ export interface AgentRequest {
   endsAt: number | null;
   endedAt: number | null;
   endReason: string | null;
-  /** In its conversation, besides its text. */
+  /** All of them, the first among them. */
   messages: number;
   /** The last of them is a question of the policy agent, and its user can still answer. */
   awaitingReply: boolean;
 }
 
-/** Something said about a job or a request after its opening words, which are the job's intent or the request's text. */
+/** Something said in a session, also its first words. */
 export interface Message {
   id: number;
-  requestId: number | null;
-  jobId: number | null;
+  sessionId: number;
   /** Null: the policy agent. */
   author: string | null;
   /** The name of the API token it was sent with; null if it was written on the website, or by the agent. */
@@ -365,15 +375,14 @@ export interface AgentChange {
 
 /** What wakes the agent. */
 export type PolicyEvent =
-  | { type: "request_submitted"; requestId: number; user: string; text: string }
-  | { type: "job_submitted"; jobId: number; user: string; intent: string }
-  | { type: "policy_changed" }
+  | { type: "session_started"; sessionId: number; messageId: number; user: string; text: string }
+  | { type: "job_submitted"; jobId: number; sessionId: number; messageId?: number; user: string; intent: string }
+  | { type: "global_note_changed" }
   | { type: "task_finished"; taskId: number; jobId: number; exitCode: number; firstFailureOfJob: boolean }
   | { type: "reservation_expired"; reservationId: number; machine: string; user: string }
   | { type: "job_waiting_long"; jobId: number }
-  | { type: "request_ended"; requestId: number; user: string }
-  | { type: "message_posted"; messageId: number; user: string; requestId: number }
-  | { type: "message_posted"; messageId: number; user: string; jobId: number }
+  | { type: "session_ended"; sessionId: number; user: string }
+  | { type: "message_posted"; messageId: number; user: string; sessionId: number; jobId?: number }
   | { type: "machine_note_changed"; machine: string }
   | { type: "wakeup_due"; wakeupId: number; at: number; note: string };
 
@@ -434,13 +443,6 @@ export interface AgentStatus {
     /** Null while an attempt is under way. */
     nextAttemptAt: number | null;
   } | null;
-}
-
-export interface Policy {
-  id: number;
-  text: string;
-  author: string;
-  createdAt: number;
 }
 
 /** What an admin needs to add a machine; `sshUser` and `workDir` are the defaults a new machine gets. */

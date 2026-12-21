@@ -12,7 +12,7 @@ import type { LanguageModel } from "ai";
 import { z } from "zod";
 import { newSecret, type Auth } from "./auth.ts";
 import { GITHUB_LOGIN, type Config } from "./config.ts";
-import { JOB_FILTER_STATES, REQUEST_STATES, UNFINISHED_STATES, contentHash, jobDir, runDir, userKey, type Job, type Machine, type NewTask, type Store, type Subject, type User } from "./db.ts";
+import { JOB_FILTER_STATES, SESSION_STATES, UNFINISHED_STATES, contentHash, jobDir, runDir, userKey, type Job, type Machine, type NewTask, type Session, type Store, type User } from "./db.ts";
 import { targetOf, usageInput, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
@@ -49,7 +49,7 @@ export interface ApiContext {
 /** `tokenName`: of the API token that the call came with; null for the website's. */
 type Env = { Variables: { user: User; tokenName: string | null } };
 
-/** After this many messages sent with API tokens in a row, a conversation goes on only once someone writes on the website: two agents must not talk for ever. */
+/** After this many messages sent with API tokens in a row, a session goes on only once someone writes on the website: two agents must not talk for ever. */
 export const TOKEN_MESSAGES = 20;
 
 /** How often a request that waits for messages looks for them. */
@@ -201,17 +201,16 @@ const taskQuery = z.object({
   offset: z.coerce.number().int().min(0).default(0),
 });
 
-/** The filters of the policy agent's runs: those that concern a job, a user or a request. */
+/** The filters of the policy agent's runs: those that concern a job, a user or a session. */
 const runQuery = z.object({
   job: z.coerce.number().int().optional(),
   user: z.string().min(1).optional(),
-  request: z.coerce.number().int().optional(),
+  session: z.coerce.number().int().optional(),
   offset: z.coerce.number().int().min(0).default(0),
 });
 
 const messageQuery = z.object({
-  job: z.coerce.number().int().optional(),
-  request: z.coerce.number().int().optional(),
+  session: z.coerce.number().int().optional(),
   user: z.string().min(1).optional(),
   after: z.coerce.number().int().min(0).default(0),
   /** Seconds. */
@@ -219,6 +218,8 @@ const messageQuery = z.object({
 });
 
 const textSchema = z.object({ text: z.string().min(1).max(4000) });
+/** `expected`: the note as the editor showed it, so that an old draft does not overwrite a newer note. */
+const noteSchema = (max: number) => z.strictObject({ note: z.string().trim().max(max), expected: z.string().optional() });
 
 const query = <T>(c: Context, schema: z.ZodType<T>): T => parse(schema, c.req.query());
 
@@ -329,7 +330,8 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       const jobId = store.createJob({
         user,
         name: j.name,
-        intent: j.intent,
+        intent: j.intent.trim(),
+        tokenName: c.get("tokenName"),
         priority: j.priority,
         os: j.constraints.os ?? null,
         arch: j.constraints.arch ?? null,
@@ -340,7 +342,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
         defaultResources: j.resources,
         tasks: newTasks(j.tasks, j.resources),
       });
-      policy.emit({ type: "job_submitted", jobId, user, intent: j.intent });
+      policy.emit(store.jobSubmitted(store.getJob(jobId)!));
       return jobId;
     });
     dispatcher.schedule();
@@ -407,32 +409,6 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     // polls, and gives the freed resources to other tasks.
     void monitor.requestTick().catch((e) => console.error(e));
     return c.json(store.getJobSummary(id(c)));
-  });
-
-  /** Adds a message of the caller's to a conversation and wakes the policy agent. To be called in a transaction. */
-  const say = (c: Context<Env>, about: Subject, owner: string, text: string) => {
-    const token = c.get("tokenName");
-    if (token !== null && store.tokenMessages(about) >= TOKEN_MESSAGES) {
-      const page = "jobId" in about ? `jobs/${about.jobId}` : `agent/requests/${about.requestId}`;
-      throw new HTTPException(409, {
-        message: `${TOKEN_MESSAGES} messages here were sent with personal API tokens since the last one from a login session (the agent's messages do not count): write on the website, then they are taken again: ${config.publicUrl}/${page}`,
-      });
-    }
-    const message = store.addMessage(about, { author: c.get("user").login, token, text });
-    policy.emit({ type: "message_posted", messageId: message.id, user: owner, ...about });
-    return message;
-  };
-  app.post("/api/jobs/:id/messages", async (c) => {
-    const job = ownJob(c);
-    const { text } = parse(textSchema, await json(c));
-    const message = store.transaction(() => {
-      const { state } = store.getJobSummary(job.id)!;
-      if (!UNFINISHED_STATES.includes(state)) {
-        throw new HTTPException(409, { message: `the job is finished (${state}): nothing can be changed about it any more. For anything else, submit a request: POST /api/requests` });
-      }
-      return say(c, { jobId: job.id }, job.user, text);
-    });
-    return c.json(message, 201);
   });
 
   app.put("/api/jobs/:id/inputs/*", async (c) => {
@@ -559,54 +535,79 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     );
   });
 
-  // ---- natural-language requests and the policy agent
+  // ---- sessions with the policy agent
 
-  app.post("/api/requests", async (c) => {
+  /** Only a session's user and admins may write in it or end it. */
+  const ownSession = (c: Context<Env>): Session => {
+    const user = c.get("user");
+    const session = store.getSession(id(c));
+    if (!session) throw new HTTPException(404, { message: "no such session" });
+    if (userKey(session.user) !== userKey(user.login) && !user.isAdmin) throw new HTTPException(403, { message: "not your session" });
+    return session;
+  };
+  /** Where a session is on the website. */
+  const sessionPage = (s: Pick<Session, "id" | "jobId">) => `${config.publicUrl}/${s.jobId === null ? `agent/sessions/${s.id}` : `jobs/${s.jobId}`}`;
+
+  /** A standalone one, which the caller's first message opens. */
+  app.post("/api/sessions", async (c) => {
     const { text } = parse(textSchema, await json(c));
     const user = c.get("user").login;
-    const requestId = store.transaction(() => {
-      const requestId = store.addRequest(user, text);
-      policy.emit({ type: "request_submitted", requestId, user, text });
-      return requestId;
+    const sessionId = store.transaction(() => {
+      const { sessionId } = store.startSession(user, { text, token: c.get("tokenName") });
+      policy.emit(store.sessionStarted({ id: sessionId, user }));
+      return sessionId;
     });
-    return c.json(store.getRequest(requestId), 201);
+    return c.json(store.getSession(sessionId), 201);
   });
-  app.get("/api/requests", (c) => {
-    const filter = query(c, z.object({ user: z.string().optional(), status: z.enum(REQUEST_STATES).optional(), awaitingReply: onlyTrue }));
-    return c.json(store.listRequests({ ...filter, limit: limit(c, 100) }));
+  /** Newest first; by default all, jobs' too. */
+  app.get("/api/sessions", (c) => {
+    const filter = query(
+      c,
+      z.object({
+        user: z.string().optional(),
+        kind: z.enum(["standalone", "job"]).optional(),
+        status: z.enum(SESSION_STATES).optional(),
+        awaitingReply: onlyTrue,
+      }),
+    );
+    return c.json(store.listSessions({ ...filter, limit: limit(c, 100) }));
   });
-  app.get("/api/requests/:id", (c) => {
-    const request = store.getRequest(id(c));
-    if (!request) throw new HTTPException(404, { message: "no such request" });
-    // The agent's reasoning: what it changed in the runs that were given the request, and its summary.
-    return c.json({ ...request, ...store.agentAnswer(request.id) });
+  app.get("/api/sessions/:id", (c) => {
+    const session = store.getSession(id(c));
+    if (!session) throw new HTTPException(404, { message: "no such session" });
+    // The agent's reasoning: what it changed in the runs that were given events about the session, and its summary.
+    return c.json({ ...session, ...store.agentAnswer(session.id) });
   });
-  /** Only a request's user and admins may write about it or end it. */
-  const ownRequest = (c: Context<Env>) => {
-    const user = c.get("user");
-    const request = store.getRequest(id(c));
-    if (!request) throw new HTTPException(404, { message: "no such request" });
-    if (userKey(request.user) !== userKey(user.login) && !user.isAdmin) throw new HTTPException(403, { message: "not your request" });
-    return request;
-  };
-  /** A message to an answered request opens it again. */
-  app.post("/api/requests/:id/messages", async (c) => {
+  /** A message in an answered standalone session opens it again. */
+  app.post("/api/sessions/:id/messages", async (c) => {
     const { text } = parse(textSchema, await json(c));
     const message = store.transaction(() => {
-      const request = ownRequest(c);
-      if (request.status === "ended" || request.status === "withdrawn") {
-        throw new HTTPException(409, { message: `the request is over (${request.status}): submit a new one` });
+      const session = ownSession(c);
+      if (session.jobId !== null) {
+        const { state } = store.getJobSummary(session.jobId)!;
+        if (!UNFINISHED_STATES.includes(state)) {
+          throw new HTTPException(409, { message: `job ${session.jobId} is finished (${state}): nothing can be changed about it any more. For anything else, start a session: POST /api/sessions` });
+        }
+      } else if (session.status === "ended" || session.status === "withdrawn") {
+        throw new HTTPException(409, { message: `the session is over (${session.status}): start a new one` });
       }
-      const message = say(c, { requestId: request.id }, request.user, text);
-      store.reopenRequest(request.id);
+      const token = c.get("tokenName");
+      if (token !== null && store.tokenMessages(session.id) >= TOKEN_MESSAGES) {
+        throw new HTTPException(409, {
+          message: `${TOKEN_MESSAGES} messages here were sent with personal API tokens since the last one from a login session (the agent's messages do not count): write on the website, then they are taken again: ${sessionPage(session)}`,
+        });
+      }
+      const message = store.addMessage(session.id, { author: c.get("user").login, token, text });
+      policy.emit({ type: "message_posted", messageId: message.id, user: session.user, sessionId: session.id, ...(session.jobId !== null && { jobId: session.jobId }) });
+      store.reopenSession(session.id);
       return message;
     });
     return c.json(message, 201);
   });
   /**
-   * Messages of all conversations, oldest first. With `wait`, if there are
-   * none yet, the answer comes as soon as there is one, or is an empty list
-   * after that many seconds.
+   * Messages of all sessions, oldest first. With `wait`, if there are none
+   * yet, the answer comes as soon as there is one, or is an empty list after
+   * that many seconds.
    */
   app.get("/api/messages", async (c) => {
     const { wait, ...filter } = query(c, messageQuery);
@@ -623,19 +624,22 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     if (ctx.closing.aborted) c.header("connection", "close");
     return c.json(messages);
   });
-  /** Ends a lasting request, or takes an open one back. */
-  app.post("/api/requests/:id/withdraw", (c) => {
+  /** Ends a lasting standalone session, or takes an open one back. */
+  app.post("/api/sessions/:id/withdraw", (c) => {
     const user = c.get("user");
-    const request = ownRequest(c);
+    const session = ownSession(c);
     store.transaction(() => {
-      if (!store.endRequest(request.id, "withdrawn", `withdrawn by ${user.login}`)) {
-        throw new HTTPException(409, { message: `the request is ${request.status}: only an open or a lasting one can be withdrawn` });
+      if (session.jobId !== null) throw new HTTPException(409, { message: `the session is job ${session.jobId}'s: cancel the job instead` });
+      if (!store.endSession(session.id, "withdrawn", `withdrawn by ${user.login}`)) {
+        throw new HTTPException(409, { message: `the session is ${session.status}: only an open or a lasting one can be withdrawn` });
       }
-      // An open request that the agent has not acted on leaves nothing to undo.
-      if (request.status === "lasting" || store.mayHaveActedOn(request.id)) policy.emit({ type: "request_ended", requestId: request.id, user: request.user });
+      // An open session that the agent has not acted on leaves nothing to undo.
+      if (session.status === "lasting" || store.mayHaveActedOn(session.id)) policy.emit({ type: "session_ended", sessionId: session.id, user: session.user });
     });
-    return c.json(store.getRequest(request.id));
+    return c.json(store.getSession(session.id));
   });
+  /** What the admins say about the whole cluster; everybody may read it. */
+  app.get("/api/note", (c) => c.json({ note: store.getGlobalNote() }));
   /** The times at which the agent will be woken, the next one first. */
   app.get("/api/agent/wakeups", (c) => c.json(store.pendingWakeups()));
   app.get("/api/agent/status", (c) => c.json(policy.status));
@@ -654,22 +658,20 @@ export function createApi(ctx: ApiContext): Hono<Env> {
 
   // ---- admin
 
-  app.get("/api/admin/policies", (c) => c.json(store.listPolicies()));
-  app.post("/api/admin/policies", async (c) => {
-    const { text } = parse(textSchema, await json(c));
-    const policyId = store.transaction(() => {
-      const policyId = store.addPolicy(text, c.get("user").login);
-      policy.emit({ type: "policy_changed" });
-      return policyId;
-    });
-    return c.json({ id: policyId }, 201);
-  });
-  app.delete("/api/admin/policies/:id", (c) => {
+  /** The global note, which the policy agent is given in every run. */
+  app.put("/api/admin/note", async (c) => {
+    const { note, expected } = parse(noteSchema(8000), await json(c));
     store.transaction(() => {
-      if (!store.deletePolicy(id(c))) throw new HTTPException(404, { message: "no such policy" });
-      policy.emit({ type: "policy_changed" });
+      const before = store.getGlobalNote();
+      if (expected !== undefined && expected !== before) {
+        throw new HTTPException(409, { message: "the global note was changed meanwhile, by someone else or the policy agent: look at it again" });
+      }
+      if (note === before) return;
+      store.setGlobalNote(note);
+      auditChanges(store, c.get("user").login, "globalNote", { note: before }, { note });
+      policy.emit({ type: "global_note_changed" });
     });
-    return c.json({ ok: true });
+    return c.json({ note: store.getGlobalNote() });
   });
 
   app.put("/api/admin/params", async (c) => {
@@ -798,8 +800,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   });
   /** What the policy agent and everybody should know about the machine, in plain words; may be empty. */
   app.put("/api/admin/machines/:name/note", async (c) => {
-    // `expected`: the note as the editor showed it, so that an old draft does not overwrite a newer note.
-    const { note, expected } = parse(z.strictObject({ note: z.string().trim().max(4000), expected: z.string().optional() }), await json(c));
+    const { note, expected } = parse(noteSchema(4000), await json(c));
     store.transaction(() => {
       const m = machine(c);
       if (expected !== undefined && expected !== m.note) {

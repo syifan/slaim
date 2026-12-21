@@ -121,7 +121,7 @@ const TONES: Record<string, Tone> = {
   paused: "warning",
   unreachable: "bad",
   error: "bad",
-  // requests
+  // sessions
   open: "active",
   done: "good",
   declined: "warning",

@@ -78,10 +78,11 @@ A task's command is a shell command line; this job needs no input files:
   deadline Friday", "do not use marin-5 between 8 am and 10 pm" or "not
   before Monday". Write it as your user would say it, with
   the time zone if it is not the cluster's. Leave it out if
-  there is nothing to say. It opens the job's conversation: the policy agent may
-  ask something back, and you can add to it later (section 7). For a wish
-  about more than this job see section 6.
-  Put no secrets into an intent, a request, a message or a command: the agent's runs are
+  there is nothing to say. It is the first message of the job's session, its
+  conversation with the policy agent: the agent may ask something back, and you
+  can add to it later (section 7). For a wish about more than this job see
+  section 6.
+  Put no secrets into an intent, a message or a command: the agent's runs are
   on record, and every user can read them there.
 - \`hold: true\` keeps the job from starting until you call
   \`POST /api/jobs/<id>/start\`. Use it when you upload input files (section 3).
@@ -196,7 +197,7 @@ have only standard tools: sh, curl, tar and the like.
 ## 4. Watch a job
 
 - \`GET /api/jobs/<id>\`: \`state\` (held, pending, running, idle, succeeded,
-  failed, cancelled), \`taskCounts\` by task state, \`taskResources\` (the
+  failed, cancelled), \`sessionId\` (its session, section 7), \`taskCounts\` by task state, \`taskResources\` (the
   \`min\` and \`max\` any task declares; null without tasks), \`coresInUse\`
   and \`acceptsTasks\` (see "Adding tasks later").
   \`agentHold\` is null unless the policy agent keeps the job's waiting tasks
@@ -208,7 +209,7 @@ have only standard tools: sh, curl, tar and the like.
   (\`GET /api/agent/status\` says whether it is \`failing\`), new jobs wait.
   \`machines\` lists the machines the agent allows, null for any, and
   \`machinesReason\` says why. \`awaitingReply\` is true while the agent
-  waits for an answer to a question about the job (section 7).
+  waits for an answer to a question in the job's session (section 7).
 - \`GET /api/jobs/<id>/summary\`: counts by task state, finished tasks per
   10 minutes, an estimate of the time left, and failures grouped by exit code
   and the last line of stderr: the 20 largest groups, each with a \`key\`,
@@ -261,56 +262,64 @@ This also works while the task is running.
 
 For wishes that are not about one job, e.g. "I need machine marin-3 to
 myself for two days" or "until Friday, do not run my jobs on marin-5 between
-8 am and 10 pm", submit a request. (What is about one unfinished job you can
-also write in its conversation, section 7.)
+8 am and 10 pm", start a session with the policy agent. (What is about one
+unfinished job you can also write in the job's session, section 7.)
 
-    curl -X POST ${url}/api/requests \\
+    curl -X POST ${url}/api/sessions \\
       -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
       -d '{"text": "I need marin-3 exclusively until Friday 18:00 UTC for benchmarking"}'
 
-The policy agent reads it and may hold, release, cancel or limit your jobs to
+The text is the session's first message. The policy agent reads it and may hold, release, cancel or limit your jobs to
 some machines, change priorities, reserve a machine or set quotas. Say until
 when a wish holds, if it ends; times are read in the cluster's time zone
 unless you name another. They are not exact: tasks may still start for a while
-after the time at which they should not, and then run to their end. \`GET /api/requests/<id>\` shows \`status\` (open,
+after the time at which they should not, and then run to their end. \`GET /api/sessions/<id>\` shows \`status\` (open,
 done, declined, lasting, ended, withdrawn), \`resolution\` (the agent's answer) and \`agentChanges\` (what it
-changed, each with a reason). \`lasting\` means that the request stays in force,
+changed, each with a reason). \`lasting\` means that what you asked for stays in force,
 also for jobs you submit later, until \`endsAt\` or, if that is null, until
 you take it back:
 
-    curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" ${url}/api/requests/<id>/withdraw
+    curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" ${url}/api/sessions/<id>/withdraw
 
-That also works for an open request, and takes effect at once. What the agent
-had set because of the request it reviews in its next run: that may take a
-while, or until the agent is on again. \`GET /api/requests?user=<login>&status=lasting\` lists what is
+That also works for an open session, and takes effect at once. What the agent
+had set because of the session it reviews in its next run: that may take a
+while, or until the agent is on again. \`GET /api/sessions?user=<login>&status=lasting\` lists what is
 in force. While the agent's model cannot be reached
-(\`GET /api/agent/status\` says whether it is \`failing\`), requests wait and are
-answered later; do not send them again. If \`GET /api/info\` says
-\`"agentEnabled": false\`, nobody will answer requests or messages until the
-agent is on. Put no secrets into a request or a message: every user can read it.
+(\`GET /api/agent/status\` says whether it is \`failing\`), sessions wait and are
+answered later; do not start them again. If \`GET /api/info\` says
+\`"agentEnabled": false\`, nobody will answer until the
+agent is on. Put no secrets into a message: every user can read it.
+
+The admins' word about the whole cluster is in the global note,
+\`GET /api/note\`; the policy agent keeps to it in every run.
 
 ## 7. Talk with the policy agent
 
-Every job and every request has a conversation. Its opening words are the job's
-\`intent\` or the request's \`text\`, which the list of messages does not
-repeat. Say more at any time, e.g. "this is urgent now" or "let it wait until
-tonight":
+A session is a conversation with the policy agent: every job has one, its
+\`sessionId\`, which its \`intent\` opens, and those you start yourself
+(section 6) are standalone. Say more at any time, e.g. "this is urgent now" or
+"let it wait until tonight":
 
-    curl -X POST ${url}/api/jobs/<id>/messages \\
+    curl -X POST ${url}/api/sessions/<sessionId>/messages \\
       -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
       -d '{"text": "this is urgent now"}'
 
-and the same at \`/api/requests/<id>/messages\`. Status 409 has two causes; the
-\`error\` says which. Either the job is finished or the request over: submit a new
-request. Or 20 messages there were sent with personal API tokens since the last
-one from a login session: ask your user to go on on the website. A message to a request
+Status 409 has two causes; the
+\`error\` says which. Either the session's job is finished or the standalone session over: start a new
+session. Or 20 messages there were sent with personal API tokens since the last
+one from a login session: ask your user to go on on the website. A message in a standalone session
 that was done or declined opens it again.
 
-\`GET /api/messages\` lists messages, oldest first: \`id\`, \`jobId\` or
-\`requestId\`, \`author\` (null for slaim's policy agent), \`token\` (the name
+\`GET /api/sessions/<id>\` is one session: \`jobId\` (null for a standalone one),
+\`text\` (its first message, if its user wrote it), \`status\` (null for a job's), \`messages\`
+and \`awaitingReply\`. \`GET /api/sessions\` lists them, newest first, jobs' ones too; filters:
+\`user=<login>\`, \`kind=standalone\` or \`kind=job\`, \`status=<status>\`, \`awaitingReply=true\`.
+
+\`GET /api/messages\` lists messages, oldest first: \`id\`, \`sessionId\`,
+\`author\` (null for slaim's policy agent), \`token\` (the name
 of the API token it was sent with, if any), \`text\`, \`question\` and
-\`at\`. Filters: \`job=<id>\`, \`request=<id>\`, \`user=<login>\` (all
-conversations about that user's jobs and requests), \`after=<message id>\`.
+\`at\`. Filters: \`session=<id>\`, \`user=<login>\` (all of that user's sessions),
+\`after=<message id>\`.
 With \`wait=<seconds>\`, up to 60, the answer comes as soon as there is a
 matching message, or is an empty list when the time is up.
 
@@ -332,19 +341,18 @@ Handle what it printed, then start it again with \`SEEN\` set to the last id.
 
 - \`question: true\` says that a message is a question, not that it is still
   open: someone may have replied on the website. Before you reply, get
-  \`/api/jobs/<id>\` or \`/api/requests/<id>\`. Reply only if its
+  \`/api/sessions/<sessionId>\`. Reply only if its
   \`awaitingReply\` is true, and only to the latest question there. A reply to a
-  settled question would open a finished request again.
+  settled question would open a finished session again.
 - Answer an open question if you know the answer; if not, ask your user, and do
   not guess. The agent says what it does until then.
-  \`GET /api/jobs?user=<login>&awaitingReply=true&limit=1000\` and
-  \`GET /api/requests?user=<login>&awaitingReply=true&limit=1000\` list what waits
-  for you, newest first; without \`limit\` (at most 10000) they return up to 100.
+  \`GET /api/sessions?user=<login>&awaitingReply=true&limit=1000\` lists what waits
+  for you, newest first; without \`limit\` (at most 10000) it returns up to 100.
 - Other messages need no answer. Send no thanks or confirmations: each message
   costs a run of the agent.
 - After 20 messages sent with personal API tokens since the last one written from
-  a login session, i.e. on the website, a conversation takes no more from such
-  tokens (status 409); the policy agent's replies do not count and do not reset
+  a login session, i.e. on the website, a session takes no more from such
+  tokens (status 409); the policy agent's messages do not count and do not reset
   it. Ask your user to go on at the address in the error.
 
 ## Other endpoints
@@ -356,7 +364,7 @@ Handle what it printed, then start it again with \`SEEN\` set to the last id.
 - \`GET /api/tasks?state=running\`: tasks across all jobs, newest first
 - \`GET /api/agent/runs?job=<jobId>\`: the policy agent's runs that were woken
   by an event about the job or changed something about it, newest first;
-  also \`?request=<id>\` and \`?user=<login>\`.
+  also \`?session=<id>\` and \`?user=<login>\`.
   \`GET /api/agent/runs/<id>\`: one run in full, with what the agent was given,
   each step and every change. Any user can read them
 - \`GET /api/cluster/summary\`: capacity and use, per-user use, and what

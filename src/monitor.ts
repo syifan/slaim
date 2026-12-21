@@ -192,7 +192,7 @@ export class Monitor {
       }
     });
     this.store.transaction(() => {
-      for (const r of this.store.expireRequests(Date.now())) this.emit({ type: "request_ended", requestId: r.id, user: r.user });
+      for (const s of this.store.expireSessions(Date.now())) this.emit({ type: "session_ended", sessionId: s.id, user: s.user });
     });
     this.store.transaction(() => {
       for (const w of this.store.fireWakeups(Date.now())) this.emit({ type: "wakeup_due", wakeupId: w.id, at: w.at, note: w.note });

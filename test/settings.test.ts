@@ -156,28 +156,28 @@ describe("the policy agent's API key", () => {
     expect((await put({ provider: "openai", apiKey: null })).status).toBe(200); // or the key is removed with the change
   });
 
-  it("answers the requests that came in while the agent was off, once a key is set", async () => {
+  it("answers the sessions that came in while the agent was off, once a key is set", async () => {
     const model = new MockLanguageModelV4({
       doGenerate: [
-        { ...answer, content: [{ type: "tool-call" as const, toolCallId: "c", toolName: "resolve_request", input: JSON.stringify({ requestId: 1, status: "declined", reason: "cannot do that" }) }], finishReason: { unified: "tool-calls" as const, raw: undefined } },
+        { ...answer, content: [{ type: "tool-call" as const, toolCallId: "c", toolName: "resolve_session", input: JSON.stringify({ sessionId: 1, status: "declined", reason: "cannot do that" }) }], finishReason: { unified: "tool-calls" as const, raw: undefined } },
         answer,
       ],
     });
     const c = testCluster({ agentModel: (agent) => (agent.apiKey ? model : null) });
-    await c.api("alice", "POST", "/api/requests", { text: "while the agent was off" });
+    await c.api("alice", "POST", "/api/sessions", { text: "while the agent was off" });
     await c.slaim.policy.idle();
     expect(model.doGenerateCalls).toHaveLength(0);
-    expect((await c.api("alice", "GET", "/api/requests/1")).body.status).toBe("open");
+    expect((await c.api("alice", "GET", "/api/sessions/1")).body.status).toBe("open");
 
     await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: KEY });
     await c.slaim.policy.idle();
-    expect((await c.api("alice", "GET", "/api/requests/1")).body).toMatchObject({ status: "declined", resolution: "cannot do that" });
+    expect((await c.api("alice", "GET", "/api/sessions/1")).body).toMatchObject({ status: "declined", resolution: "cannot do that" });
   });
 
-  it("applies from the next run: a run in progress finishes, and its requests get no second run", async () => {
-    const resolve = (requestId: number) => ({
+  it("applies from the next run: a run in progress finishes, and its sessions get no second run", async () => {
+    const resolve = (sessionId: number) => ({
       ...answer,
-      content: [{ type: "tool-call" as const, toolCallId: "c", toolName: "resolve_request", input: JSON.stringify({ requestId, status: "done", reason: "ok" }) }],
+      content: [{ type: "tool-call" as const, toolCallId: "c", toolName: "resolve_session", input: JSON.stringify({ sessionId, status: "done", reason: "ok" }) }],
       finishReason: { unified: "tool-calls" as const, raw: undefined },
     });
     let release!: () => void;
@@ -192,30 +192,30 @@ describe("the policy agent's API key", () => {
     const c = testCluster({ agentModel: (agent) => (agent.apiKey ? model : null) });
     const key = (apiKey: string | null) => c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey });
     await key(KEY);
-    await c.api("alice", "POST", "/api/requests", { text: "first" });
+    await c.api("alice", "POST", "/api/sessions", { text: "first" });
     await new Promise((r) => setTimeout(r, 10));
     expect(model.doGenerateCalls).toHaveLength(1); // the run is under way
 
     // Only turning the agent off would stop it.
     await key("sk-another-0123456789");
     await c.api("admin", "PUT", `${SETTINGS}/agent`, { maxSteps: 7 });
-    await c.api("alice", "POST", "/api/requests", { text: "second" });
+    await c.api("alice", "POST", "/api/sessions", { text: "second" });
     release();
     await c.slaim.policy.idle();
 
-    // The run in progress finished; one more run answered the other request.
-    expect((await c.api("alice", "GET", "/api/requests/1")).body.status).toBe("done");
-    expect((await c.api("alice", "GET", "/api/requests/2")).body.status).toBe("done");
+    // The run in progress finished; one more run answered the other session.
+    expect((await c.api("alice", "GET", "/api/sessions/1")).body.status).toBe("done");
+    expect((await c.api("alice", "GET", "/api/sessions/2")).body.status).toBe("done");
     const runs = c.slaim.store.listAgentRuns({ limit: 10 }).reverse();
-    expect(runs.map((r) => (r.events as { requestId: number }[]).map((e) => e.requestId))).toEqual([[1], [2]]);
+    expect(runs.map((r) => (r.events as { sessionId: number }[]).map((e) => e.sessionId))).toEqual([[1], [2]]);
     expect(runs.every((r) => r.error === null)).toBe(true);
     expect(model.doGenerateCalls).toHaveLength(4);
   });
 
-  it("hands a queued request to the next run once, however often the agent was turned off and on meanwhile", async () => {
-    const resolve = (...requestIds: number[]) => ({
+  it("hands a queued session to the next run once, however often the agent was turned off and on meanwhile", async () => {
+    const resolve = (...sessionIds: number[]) => ({
       ...answer,
-      content: requestIds.map((requestId) => ({ type: "tool-call" as const, toolCallId: `c${requestId}`, toolName: "resolve_request", input: JSON.stringify({ requestId, status: "done", reason: "ok" }) })),
+      content: sessionIds.map((sessionId) => ({ type: "tool-call" as const, toolCallId: `c${sessionId}`, toolName: "resolve_session", input: JSON.stringify({ sessionId, status: "done", reason: "ok" }) })),
       finishReason: { unified: "tool-calls" as const, raw: undefined },
     });
     let release!: () => void;
@@ -230,17 +230,17 @@ describe("the policy agent's API key", () => {
     const c = testCluster({ agentModel: (agent) => (agent.apiKey ? model : null) });
     const key = (apiKey: string | null) => c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey });
     await key(KEY);
-    await c.api("alice", "POST", "/api/requests", { text: "first" });
-    await new Promise((r) => setTimeout(r, 10)); // the run on request 1 is held
-    await c.api("alice", "POST", "/api/requests", { text: "second" }); // queued behind it
+    await c.api("alice", "POST", "/api/sessions", { text: "first" });
+    await new Promise((r) => setTimeout(r, 10)); // the run on session 1 is held
+    await c.api("alice", "POST", "/api/sessions", { text: "second" }); // queued behind it
     await key(null);
-    await key(KEY); // both open requests are handed over again
+    await key(KEY); // both open sessions are handed over again
     release();
     await c.slaim.policy.idle();
 
     const runs = c.slaim.store.listAgentRuns({ limit: 10 }).reverse();
-    expect(runs.map((r) => (r.events as { requestId: number }[]).map((e) => e.requestId))).toEqual([[1], [1, 2]]); // the first was stopped
-    expect(JSON.stringify(model.doGenerateCalls[1]!.prompt).match(/"type\\":\\"request_submitted\\"/g)).toHaveLength(2);
+    expect(runs.map((r) => (r.events as { sessionId: number }[]).map((e) => e.sessionId))).toEqual([[1], [1, 2]]); // the first was stopped
+    expect(JSON.stringify(model.doGenerateCalls[1]!.prompt).match(/"type\\":\\"session_started\\"/g)).toHaveLength(2);
     expect(runs[1]!.error).toBeNull();
   });
 
@@ -305,12 +305,12 @@ describe("where the policy agent's key can end up", () => {
     expect(tested.error).toContain('Incorrect API key provided: [API key]. You sent "Bearer [API key]".');
     expect(tested.error.length).toBeLessThan(600); // and it is kept short
 
-    await c.api("alice", "POST", "/api/requests", { text: "anything" });
+    await c.api("alice", "POST", "/api/sessions", { text: "anything" });
     await c.slaim.policy.idle();
     const [run] = c.slaim.store.listAgentRuns({ limit: 10 });
     expect(run!.error).toContain("Incorrect API key provided: [API key]");
     // Any user can read the runs.
-    const seen = JSON.stringify([tested, run, (await c.api("alice", "GET", "/api/agent/runs")).body, (await c.api("alice", "GET", "/api/requests/1")).body, logged.map(String)]);
+    const seen = JSON.stringify([tested, run, (await c.api("alice", "GET", "/api/agent/runs")).body, (await c.api("alice", "GET", "/api/sessions/1")).body, logged.map(String)]);
     expect(seen).not.toContain(KEY);
   });
 

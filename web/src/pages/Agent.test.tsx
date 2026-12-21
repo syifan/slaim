@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { Route } from "wouter";
-import type { AgentRequest, AgentRun, AgentRunDetail, AgentStatus } from "../api/types.ts";
+import type { AgentRun, AgentRunDetail, AgentStatus, Session } from "../api/types.ts";
 import { fakeFetch, renderApp } from "../test/render.tsx";
 import { Agent } from "./Agent.tsx";
 import { AgentRunPage } from "./AgentRun.tsx";
@@ -10,19 +10,19 @@ import { JobDetail } from "./JobDetail.tsx";
 
 const run = (id: number, change: Partial<AgentRun> = {}): AgentRun => ({
   id, startedAt: 1_800_000_000_000, finishedAt: 1_800_000_042_000, attempt: 1, provider: "openai", model: "some-model",
-  events: [{ type: "job_submitted", jobId: 7, user: "alice", intent: "paper deadline" }],
+  events: [{ type: "job_submitted", jobId: 7, sessionId: 70, messageId: 1, user: "alice", intent: "paper deadline" }],
   summary: `Summary of ${id}`, error: null, inputTokens: 41_200, outputTokens: 310, changes: [], ...change,
 });
 const detail = (change: Partial<AgentRunDetail> = {}): AgentRunDetail => ({ ...run(3), instructions: "You are the policy agent", prompt: `## Events ${"x".repeat(5000)}`, steps: [], ...change });
 const alice = { login: "alice", isAdmin: false, quotaCores: null, createdAt: 0 };
 const well: AgentStatus = { enabled: true, failing: null };
-const noQuestions = { "GET /api/requests?user=alice&awaitingReply=true&limit=1000": { body: [] as AgentRequest[] }, "GET /api/jobs?user=alice&awaitingReply=true&limit=1000": { body: [] as unknown[] } };
+const noQuestions = { "GET /api/sessions?user=alice&awaitingReply=true&limit=1000": { body: [] as Session[] }, "GET /api/note": { body: { note: "" } } };
 
 test("the page lists the runs, each linked to its own page, and says nothing of failures when there are none", async () => {
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: well },
-    "GET /api/requests?limit=50": { body: [] },
-    "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    "GET /api/sessions?kind=standalone&limit=50": { body: [] },
+    "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
     ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [run(3, { attempt: 2, summary: null, error: "provider down" }), run(2)], total: 45 },
@@ -39,8 +39,8 @@ test("the page lists the runs, each linked to its own page, and says nothing of 
 test("the runs about one job can be opened by address, and all shown again", async () => {
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: well },
-    "GET /api/requests?limit=50": { body: [] },
-    "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    "GET /api/sessions?kind=standalone&limit=50": { body: [] },
+    "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
     ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?job=7&limit=20": { body: [run(3)] },
@@ -57,8 +57,8 @@ test("the runs about one job can be opened by address, and all shown again", asy
 test("a failing agent is reported, with since when and the next attempt", async () => {
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: { enabled: true, failing: { since: 1_800_000_000_000, attempts: 4, error: "401 wrong key", nextAttemptAt: 1_800_000_600_000 } } satisfies AgentStatus },
-    "GET /api/requests?limit=50": { body: [] },
-    "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    "GET /api/sessions?kind=standalone&limit=50": { body: [] },
+    "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
     ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [] },
@@ -108,8 +108,8 @@ const failing = { body: { enabled: true, failing: { since: 1, attempts: 2, error
 test("whether the agent is failing is not passed over when it cannot be read; what was known stays", async () => {
   const routes: Parameters<typeof fakeFetch>[0] = {
     "GET /api/agent/status": failed,
-    "GET /api/requests?limit=50": { body: [] },
-    "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    "GET /api/sessions?kind=standalone&limit=50": { body: [] },
+    "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
     ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [] },
@@ -132,8 +132,8 @@ test("the agent's own status decides whether it is on; what the rest of the site
   const asked = new Promise<void>((r) => (answer = r));
   const routes = fakeFetch({
     "GET /api/agent/status": failing,
-    "GET /api/requests?limit=50": { body: [] },
-    "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    "GET /api/sessions?kind=standalone&limit=50": { body: [] },
+    "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
     ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [] },
@@ -151,7 +151,7 @@ test("the agent's own status decides whether it is on; what the rest of the site
 });
 
 const one = { cores: 1, memoryMb: 512, gpus: 0, diskMb: 0 };
-const jobRoute = { body: { id: 7, user: "me", name: "sweep", state: "pending", intent: "", priority: 0, taskResources: { min: one, max: one }, coresInUse: 0, os: null, arch: null, labels: [], held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, createdAt: 1, taskCounts: { pending: 1 } } };
+const jobRoute = { body: { id: 7, user: "me", name: "sweep", sessionId: 70, state: "pending", intent: "", priority: 0, taskResources: { min: one, max: one }, coresInUse: 0, os: null, arch: null, labels: [], held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, createdAt: 1, taskCounts: { pending: 1 } } };
 const openJob = () => renderApp(<JobDetail id="7" me={{ login: "me", isAdmin: false, quotaCores: null, createdAt: 0 }} />, "/jobs/7");
 const agentSection = async () => within((await screen.findByRole("heading", { name: "Policy agent" })).closest("section") as HTMLElement);
 
@@ -192,65 +192,68 @@ test("a job that waits for the agent says so, since when, and that the agent is 
 });
 
 test("a job the agent holds shows the reason, and the decisions behind it", async () => {
-  const held = { body: { ...jobRoute.body, agentHold: { state: "held", since: 1_800_000_000_000, reason: "request 3 of alice" } } };
-  const change = { id: 1, runId: 3, at: 1, action: "hold_job", detail: { jobId: 7 }, reason: "because of request 3" };
+  const held = { body: { ...jobRoute.body, agentHold: { state: "held", since: 1_800_000_000_000, reason: "session 3 of alice" } } };
+  const change = { id: 1, runId: 3, at: 1, action: "hold_job", detail: { jobId: 7 }, reason: "because of session 3" };
   const other = { ...change, id: 2, detail: { jobId: 8 }, reason: "another job" };
   vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs/7": held, "GET /api/agent/runs?job=7&limit=5": { body: [run(3, { changes: [change, other] })] }, "GET /api/agent/status": { body: well } }));
   openJob();
   expect(await screen.findByText(/^Held by the policy agent since/)).toBeTruthy();
-  expect(screen.getByText("request 3 of alice")).toBeTruthy();
+  expect(screen.getByText("session 3 of alice")).toBeTruthy();
   expect(screen.getByText("Tasks that run already go on.")).toBeTruthy();
-  expect(await screen.findByText("hold job: because of request 3")).toBeTruthy();
+  expect(await screen.findByText("hold job: because of session 3")).toBeTruthy();
   expect(screen.queryByText(/another job/)).toBeNull();
 });
 
-const request = (id: number, user: string, over: Partial<AgentRequest> = {}): AgentRequest =>
-  ({ id, user, text: `wish ${id}`, status: "lasting", resolution: "kept", runId: 1, createdAt: 1, resolvedAt: 1, endsAt: null, endedAt: null, endReason: null, messages: 0, awaitingReply: false, ...over });
+const session = (id: number, user: string, over: Partial<Session> = {}): Session =>
+  ({ id, user, jobId: null, text: `wish ${id}`, status: "lasting", resolution: "kept", runId: 1, createdAt: 1, resolvedAt: 1, endsAt: null, endedAt: null, endReason: null, messages: 1, awaitingReply: false, ...over });
 
-test("requests in force can be withdrawn, after asking: one's own, and by admins all", async () => {
+test("sessions in force can be withdrawn, after asking: one's own, and by admins all", async () => {
   const withdrawn = vi.fn();
   const routes = fakeFetch({
     "GET /api/agent/status": { body: well },
-    "GET /api/requests?limit=50": { body: [request(3, "alice", { status: "open", resolution: null })] },
-    "GET /api/requests?status=lasting&limit=1000": { body: [request(1, "Alice"), request(2, "bob", { endsAt: 1_800_000_000_000 })] },
+    "GET /api/sessions?kind=standalone&limit=50": { body: [session(3, "alice", { status: "open", resolution: null })] },
+    "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [session(1, "Alice"), session(2, "bob", { endsAt: 1_800_000_000_000 })] },
     ...noQuestions,
-    "GET /api/agent/wakeups": { body: [{ id: 1, at: 1_800_000_000_000, note: "m1 is free again", reason: "request 1", status: "pending", runId: 4, createdAt: 1 }] },
+    "GET /api/agent/wakeups": { body: [{ id: 1, at: 1_800_000_000_000, note: "m1 is free again", reason: "session 1", status: "pending", runId: 4, createdAt: 1 }] },
     "GET /api/agent/runs?limit=20": { body: [] },
-    "POST /api/requests/1/withdraw": { body: request(1, "alice", { status: "withdrawn" }) },
+    "POST /api/sessions/1/withdraw": { body: session(1, "alice", { status: "withdrawn" }) },
   });
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => (init?.method === "POST" && withdrawn(String(input)), routes(input, init)));
   const { unmount } = renderApp(<Agent me={alice} agentEnabled />, "/agent");
   expect(await screen.findByText("m1 is free again")).toBeTruthy();
-  expect(await screen.findByRole("button", { name: "Withdraw request 3" })).toBeTruthy(); // still open
-  expect(screen.queryByRole("button", { name: "Withdraw request 2" })).toBeNull();
-  await userEvent.click(screen.getByRole("button", { name: "Withdraw request 1" }));
+  expect(await screen.findByRole("button", { name: "Withdraw session 3" })).toBeTruthy(); // still open
+  expect(screen.queryByRole("button", { name: "Withdraw session 2" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Withdraw session 1" }));
   expect(withdrawn).not.toHaveBeenCalled();
   await userEvent.click(await screen.findByRole("button", { name: "Withdraw" }));
-  await waitFor(() => expect(withdrawn).toHaveBeenCalledWith("/api/requests/1/withdraw"));
+  await waitFor(() => expect(withdrawn).toHaveBeenCalledWith("/api/sessions/1/withdraw"));
   unmount();
   renderApp(<Agent me={{ ...alice, login: "root", isAdmin: true }} agentEnabled />, "/agent");
-  expect(await screen.findByRole("button", { name: "Withdraw request 2" })).toBeTruthy();
+  expect(await screen.findByRole("button", { name: "Withdraw session 2" })).toBeTruthy();
 });
 
-test("what awaits the reader's reply is listed first, marked in the tables, and a new request opens its conversation", async () => {
-  const asked = request(3, "alice", { status: "open", resolution: null, messages: 1, awaitingReply: true });
+test("what awaits the reader's reply is listed first, jobs' sessions too, marked in the tables, and what is asked starts a session", async () => {
+  const asked = session(3, "alice", { status: "open", resolution: null, messages: 2, awaitingReply: true });
+  const jobs = session(70, "alice", { jobId: 7, status: null, resolution: null, runId: null, resolvedAt: null, text: "paper deadline", messages: 2, awaitingReply: true });
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: well },
-    "GET /api/requests?limit=50": { body: [asked, request(2, "bob")] },
-    "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    "GET /api/sessions?kind=standalone&limit=50": { body: [asked, session(2, "bob")] },
+    "GET /api/sessions?kind=standalone&status=lasting&limit=1000": { body: [] },
     "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [] },
-    "GET /api/requests?user=alice&awaitingReply=true&limit=1000": { body: [asked] },
-    "GET /api/jobs?user=alice&awaitingReply=true&limit=1000": { body: [{ ...jobRoute.body, awaitingReply: true }] },
-    "POST /api/requests": { status: 201, body: request(4, "alice", { status: "open" }) },
+    "GET /api/sessions?user=alice&awaitingReply=true&limit=1000": { body: [jobs, asked] },
+    "GET /api/note": { body: { note: "marin-5 is kept for the class" } },
+    "POST /api/sessions": { status: 201, body: session(4, "alice", { status: "open" }) },
   }));
-  renderApp(<><Agent me={alice} agentEnabled /><Route path="/agent/requests/:id">{({ id }) => <p>conversation of {id}</p>}</Route></>, "/agent");
+  renderApp(<><Agent me={alice} agentEnabled /><Route path="/agent/sessions/:id">{({ id }) => <p>conversation of {id}</p>}</Route></>, "/agent");
   const waiting = within((await screen.findByRole("heading", { name: "Waiting for your reply" })).closest("section") as HTMLElement);
-  expect((await waiting.findByRole("link", { name: "Request #3" })).getAttribute("href")).toBe("/agent/requests/3");
+  expect((await waiting.findByRole("link", { name: "Session #3" })).getAttribute("href")).toBe("/agent/sessions/3");
   expect((await waiting.findByRole("link", { name: "Job #7" })).getAttribute("href")).toBe("/jobs/7");
-  expect((await screen.findByRole("link", { name: "#2" })).getAttribute("href")).toBe("/agent/requests/2");
+  expect(waiting.getByText("paper deadline")).toBeTruthy();
+  expect(await screen.findByText("marin-5 is kept for the class")).toBeTruthy(); // the global note, for everybody
+  expect((await screen.findByRole("link", { name: "#2" })).getAttribute("href")).toBe("/agent/sessions/2");
   expect(screen.getAllByText("waits for a reply")).toHaveLength(1);
-  await userEvent.type(screen.getByLabelText("Request"), "keep off m1");
-  await userEvent.click(screen.getByRole("button", { name: "Submit request" }));
+  await userEvent.type(screen.getByLabelText("What you need"), "keep off m1");
+  await userEvent.click(screen.getByRole("button", { name: "Start session" }));
   expect(await screen.findByText("conversation of 4")).toBeTruthy();
 });

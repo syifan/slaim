@@ -18,7 +18,7 @@ import { JobDetail } from "./pages/JobDetail.tsx";
 import { Jobs } from "./pages/Jobs.tsx";
 import { Login } from "./pages/Login.tsx";
 import { Machines } from "./pages/Machines.tsx";
-import { RequestDetail } from "./pages/RequestDetail.tsx";
+import { SessionDetail } from "./pages/SessionDetail.tsx";
 import { Shell } from "./Shell.tsx";
 
 const Message = ({ title, children }: { title: string; children?: React.ReactNode }) => (
@@ -38,7 +38,7 @@ function Pages({ me, info }: { me: User; info: Info }) {
         <Route path="/machines"><Machines me={me} /></Route>
         <Route path="/agent"><Agent me={me} agentEnabled={info.agentEnabled} /></Route>
         <Route path="/agent/runs/:id">{({ id }) => <AgentRunPage key={id} id={id} />}</Route>
-        <Route path="/agent/requests/:id">{({ id }) => <RequestDetail key={id} id={id} me={me} agentEnabled={info.agentEnabled} />}</Route>
+        <Route path="/agent/sessions/:id">{({ id }) => <SessionDetail key={id} id={id} me={me} agentEnabled={info.agentEnabled} />}</Route>
         <Route path="/admin">{me.isAdmin ? <Admin /> : <Message title="Admins only">This page is for the cluster's admins.</Message>}</Route>
         <Route path="/account"><Account me={me} onLogout={() => setToken(null)} /></Route>
         <Route path="/docs"><Docs /></Route>

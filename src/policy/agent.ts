@@ -3,42 +3,43 @@ import { UNFINISHED_STATES, type AgentEvent, type AgentLogEntry, type AgentToolC
 import type { PolicyEvent } from "./events.ts";
 import { modelError } from "./model.ts";
 import type { Redact } from "./redact.ts";
-import { LEFT_OUT, agentTools, concernedWith, stepEnded, localTime, requestState, snapshot, type Concerned } from "./tools.ts";
+import { LEFT_OUT, agentTools, concernedWith, stepEnded, localTime, sessionState, snapshot, type Concerned } from "./tools.ts";
 
 const INSTRUCTIONS = `
 You are the policy agent of slaim, a job scheduler for a small team that shares a few machines.
 You decide which jobs may start, when and on which machines. A deterministic scheduler then places
 their tasks; you never decide about single tasks. People say what they want in their own words, in
-admin policies, notes on machines, requests and job intents, and you carry it out with your tools.
-Each request and each job has a conversation, in which its owner and you can write at any time; the
-request's text or the job's intent opens it. An agent may write for the owner.
+the global note, notes on machines, sessions and messages, and you carry it out with your tools.
+A session is a conversation in which its user and you can write at any time. Every job has one,
+which its intent opens; and users start standalone ones to ask you for something. An agent may
+write for the user.
 
-You are woken by: a new job, a request, a message, the end of a lasting request, a change of the
-policies or of a machine's note, a wake-up you scheduled, a job's first failed task, an expired
-reservation, a job that waits long.
+You are woken by: a new job, a new standalone session, a message, the end of a lasting session, a
+change of the global note or of a machine's note, a wake-up you scheduled, a job's first failed
+task, an expired reservation, a job that waits long.
 
 - Every new job waits for your decision. Decide each one in this run: usually release it at once
   with release_jobs, all in one call; hold or cancel it only if a rule says so. If it needs other
   machines or another priority, set them in an earlier step.
-- Policies and machines' notes are the admins' word and go before lasting requests, and those before
-  intents. Users trust each other: honour reasonable wishes.
-- What an admin states about one machine, a fact or a rule for everybody, belongs in its note
-  (set_machine_note); what other users want stays their own request. If a note or a policy keeps
-  everybody off a machine, pause it, and resume it when that ends; tasks that run when restricted
-  hours begin may finish.
-- Answer every open request with resolve_request, in words its user understands; one whose
-  awaitingReply is true not yet, only after the reply. If it must also hold for later jobs or at
-  later times, it is lasting. Decline what your tools cannot do.
-- Answer a message if it needs an answer; none to thanks. What it changes about a request in force,
-  say in a new answer with resolve_request.
+- The global note and machines' notes are the admins' word and go before lasting sessions, and
+  those before intents. Users trust each other: honour reasonable wishes.
+- What an admin states for the whole cluster belongs in the global note (set_global_note), what
+  about one machine in its note (set_machine_note), a fact or a rule for everybody; keep what still
+  holds. What other users want stays their own session. If a note keeps everybody off a machine,
+  pause it, and resume it when that ends; tasks that run when restricted hours begin may finish.
+- Answer every open standalone session with resolve_session, in words its user understands; one
+  whose awaitingReply is true not yet, only after the reply. If it must also hold for later jobs or
+  at later times, it is lasting. Decline what your tools cannot do.
+- Answer a message if it needs an answer; none to thanks. What it changes about a session in force,
+  say in a new answer with resolve_session.
 - Ask (send_message with question) only if the answer would change what you do: one short message,
   which also says what you do meanwhile. Go on with what can be undone under a sensible reading, and
   still decide a new job in this run; hold it only if whether it may start is the question. While
   awaitingReply is true, write nothing more there, and wait with what cannot be undone. The reply
   wakes another run, which is given it; a reply that comes during this run is not for this run.
-- A job's or a request's later messages may change what its intent or text says. Before you act on
-  the intent or a request, or on a message, in a way that cannot be undone, read all that was said
-  there: if the prompt does not show it, call query_job or query_request.
+- A session's later messages may change what its first words say. Before you act on a job's intent,
+  a session or a message in a way that cannot be undone, read all that was said there: if the
+  prompt does not show it, call query_job or query_session.
 - If a message was left out after a failed attempt, ask its author to write it again in other words.
 - A rule that depends on time needs a wake-up at each change: apply it as it is now, and schedule
   the next change; when that wake-up fires, apply it and schedule the one after. The same for a
@@ -47,9 +48,10 @@ reservation, a job that waits long.
   you apply or undo a rule that may concern them.
 - When a rule ends, undo what was set for it, and cancel its wake-ups. Another rule may still need
   the same setting.
-- Name the policy, request, message, note or intent in each reason, e.g. "request 3" or "policy 2". Reasons are shown on the website.
+- Name the session, message, note or intent in each reason, e.g. "session 3" or "message 12".
+  Reasons are shown on the website.
 - Prefer keeping tasks from starting over killing them. Cancel a job only on the word of its owner
-  or of a policy.
+  or of the global note.
 - Change as little as needed. Doing nothing is often right, e.g. for a failed task.
 
 Finish with one or two sentences that summarise what you did and why.
@@ -84,56 +86,59 @@ function earlierAttempts(store: Store, events: AgentEvent[]): string[] {
   ];
 }
 
-/** Of a request that has ended, the prompt names this many changes, the latest ones. */
+/** Of a session that has ended, the prompt names this many changes, the latest ones. */
 const ENDED_CHANGES = 50;
 
 /**
- * What the agent needs to undo what it set for requests that are no longer in
+ * What the agent needs to undo what it set for sessions that are no longer in
  * force. Free text, the user's and the model's, is given once only: after a
  * failed attempt it is left out, as it may be what the provider refuses, and
- * the request can no longer be withdrawn.
+ * the session can no longer be withdrawn.
  */
-function endedRequests(store: Store, events: AgentEvent[], about: Concerned): string[] {
+function endedSessions(store: Store, events: AgentEvent[], about: Concerned): string[] {
   const ended = events.flatMap(({ event }) => {
-    const request = event.type === "request_ended" && store.getRequest(event.requestId);
-    return request ? { ...request, tried: !!about.requests.get(request.id) } : [];
+    const session = event.type === "session_ended" && store.getSession(event.sessionId);
+    return session ? { ...session, tried: !!about.sessions.get(session.id) } : [];
   });
   if (ended.length === 0) return [];
   return [
-    "## Requests that are no longer in force",
+    "## Sessions that are no longer in force",
     "Undo what is still set because of them. Below each are the latest changes made in the runs about it",
     "or with a reason that names it. That is history, some of it for other reasons: check the current state.",
-    ...ended.flatMap((r) => [
+    ...ended.flatMap((s) => [
       JSON.stringify({
-        id: r.id, user: r.user, status: r.status,
-        ...(r.tried ? { text: LEFT_OUT } : { ...requestState(store, r, about), yourAnswer: r.resolution, why: r.endReason }),
+        sessionId: s.id, user: s.user, status: s.status,
+        ...(s.tried ? { text: LEFT_OUT } : { ...sessionState(store, s, about), yourAnswer: s.resolution, why: s.endReason }),
       }),
-      ...store.changesForRequest(r.id).slice(-ENDED_CHANGES).map((c) => `  ${(r.tried ? bareChangeLine : changeLine)(c)}`),
+      ...store.changesForSession(s.id).slice(-ENDED_CHANGES).map((c) => `  ${(s.tried ? bareChangeLine : changeLine)(c)}`),
     ]),
     "",
   ];
 }
 
 /**
- * What the events are about. The texts of a job or a request are left out if
+ * What the events are about. The texts of a job or a session are left out if
  * a failed attempt was given an event about it and it is finished or answered
  * by now: they may be what the provider refuses, and can no longer be taken
- * back by cancelling or withdrawing.
+ * back by cancelling or withdrawing. A job and its session go together.
  */
 function concerned(store: Store, events: AgentEvent[]): Concerned {
   const about = concernedWith();
+  about.globalNote = store.getGlobalNote();
+  const mark = (map: Map<number, boolean>, id: number, leftOut: boolean) => map.set(id, leftOut || (map.get(id) ?? false));
   for (const { id, event } of events) {
     const tried = store.wasTried(id);
-    if (event.type === "message_posted") about.messages.push(event.messageId);
-    if ("jobId" in event) {
-      const job = store.getJobSummary(event.jobId);
-      const finished = !!job && !UNFINISHED_STATES.includes(job.state);
-      about.jobs.set(event.jobId, (tried && finished) || (about.jobs.get(event.jobId) ?? false));
-    }
-    if ("requestId" in event) {
-      // Only one that is open or in force can still be withdrawn.
-      const settled = !["open", "lasting"].includes(store.getRequest(event.requestId)?.status ?? "open");
-      about.requests.set(event.requestId, (tried && settled) || (about.requests.get(event.requestId) ?? false));
+    if ("messageId" in event && event.messageId !== undefined) about.messages.push(event.messageId);
+    const session = "sessionId" in event ? store.getSession(event.sessionId) : undefined;
+    const jobId = "jobId" in event && event.jobId !== undefined ? event.jobId : session?.jobId;
+    if (jobId !== undefined && jobId !== null) {
+      const job = store.getJobSummary(jobId);
+      const leftOut = tried && !!job && !UNFINISHED_STATES.includes(job.state);
+      mark(about.jobs, jobId, leftOut);
+      if (job) mark(about.sessions, job.sessionId, leftOut);
+    } else if (session) {
+      // Only a standalone one that is open or in force can still be withdrawn.
+      mark(about.sessions, session.id, tried && !["open", "lasting"].includes(session.status!));
     }
   }
   return about;
@@ -141,13 +146,12 @@ function concerned(store: Store, events: AgentEvent[]): Concerned {
 
 /** The event as the agent is given it. */
 function eventGiven({ event }: AgentEvent, about: Concerned): PolicyEvent {
-  if (event.type === "request_submitted" && about.requests.get(event.requestId)) return { ...event, text: LEFT_OUT };
+  if (event.type === "session_started" && about.sessions.get(event.sessionId)) return { ...event, text: LEFT_OUT };
   if (event.type === "job_submitted" && about.jobs.get(event.jobId)) return { ...event, intent: LEFT_OUT };
   return event;
 }
 
 function prompt(store: Store, events: AgentEvent[], about: Concerned): string {
-  const policies = store.listPolicies();
   const now = Date.now();
   return [
     "## Time",
@@ -157,10 +161,11 @@ function prompt(store: Store, events: AgentEvent[], about: Concerned): string {
     "## Events",
     ...events.map((e) => `${new Date(e.at).toISOString()} ${JSON.stringify(eventGiven(e, about))}`),
     "",
-    ...endedRequests(store, events, about),
+    ...endedSessions(store, events, about),
     ...earlierAttempts(store, events),
-    "## Admin policies",
-    ...(policies.length ? policies.map((p) => `- policy ${p.id}: ${p.text} (by ${p.author})`) : ["(none)"]),
+    "## Global note",
+    "The admins' word about the whole cluster.",
+    about.globalNote.trim() || "(none)",
     "",
     "## Cluster state",
     JSON.stringify(snapshot(store, about), null, 1),
@@ -202,7 +207,7 @@ export interface AgentOptions {
 export async function runAgent(store: Store, events: AgentEvent[], options: AgentOptions): Promise<boolean> {
   const { model, provider, modelName, maxSteps, redact, signal } = options;
   const about = concerned(store, events);
-  // The model gets what is recorded: a key someone pasted into a request must not reach the other provider.
+  // The model gets what is recorded: a key someone pasted into a session must not reach the other provider.
   const given = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events, about)) };
   const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: redact(provider), model: redact(modelName), ...given });
 

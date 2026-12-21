@@ -22,9 +22,11 @@ const submit = async (c: TestCluster, body: unknown, user = "alice") => {
   await settle(c);
   return submitted;
 };
-const request = async (c: TestCluster, text: string, user = "alice") => (await c.api(user, "POST", "/api/requests", { text }), await settle(c));
+const ask = async (c: TestCluster, text: string, user = "alice") => (await c.api(user, "POST", "/api/sessions", { text }), await settle(c));
+/** Changes the global note, which wakes the agent. */
+const note = (c: TestCluster, text: string) => c.api("admin", "PUT", "/api/admin/note", { note: text });
 const getJob = async (c: TestCluster, id: number) => (await c.api("bob", "GET", `/api/jobs/${id}`)).body;
-const getRequest = async (c: TestCluster, id: number) => (await c.api("bob", "GET", `/api/requests/${id}`)).body;
+const getSession = async (c: TestCluster, id: number) => (await c.api("bob", "GET", `/api/sessions/${id}`)).body;
 const runs = async (c: TestCluster) => (await c.api("bob", "GET", "/api/agent/runs")).body as any[];
 /** The outputs of the tool calls in a run's step. */
 const outputs = (c: TestCluster, run: number, step = 0) => c.slaim.store.getAgentRun(run)!.steps[step]!.toolCalls.map((x) => x.output as any);
@@ -199,10 +201,10 @@ describe("a rule that depends on time", () => {
     let on = true;
     const c = testCluster({ agentModel: () => (on ? model : null) });
     const turn = async (value: boolean) => ((on = value), c.slaim.policy.settingsChanged(), await settle(c));
-    await c.api("admin", "POST", "/api/admin/policies", { text: "p" });
+    await note(c, "p");
     await settle(c);
     expect(outputs(c, 1)).toMatchObject([{ ok: false, error: expect.stringContaining("in the future") }, { ok: true, wakeupId: 1 }, { ok: true, wakeupId: 2, at: Date.parse("2027-03-01T08:00:00Z") }]);
-    await c.api("admin", "POST", "/api/admin/policies", { text: "q" });
+    await note(c, "q");
     await settle(c);
     expect(outputs(c, 2)).toMatchObject([{ ok: true }, { ok: false }]);
     await turn(false);
@@ -222,7 +224,7 @@ describe("a rule that depends on time", () => {
     try {
       const model = scripted(say("Nothing to do."));
       const c = testCluster({ model });
-      await c.api("admin", "POST", "/api/admin/policies", { text: "p" });
+      await note(c, "p");
       await settle(c);
       const prompt = shown(model, 0);
       expect(prompt).toContain("It is 2027-07-01T06:00:00.000Z (UTC)");
@@ -256,65 +258,66 @@ describe("decisions about a job", () => {
   });
 
   it("hold it later, too: running tasks go on, waiting ones do not start", async () => {
-    const model = scripted(release(1), say("Released."), call(["hold_job", { jobId: 1, reason: "request 1" }]), say("Held."), release(1), say("Released."));
+    const model = scripted(release(1), say("Released."), call(["hold_job", { jobId: 1, reason: "session 2" }]), say("Held."), release(1), say("Released."));
     const c = testCluster({ model });
     await c.addMachine("m1", { cores: 1 });
     wide(c);
     await submit(c, job(3));
-    await request(c, "hold my job for now");
-    expect(await getJob(c, 1)).toMatchObject({ state: "running", agentHold: { state: "held", reason: "request 1" } });
+    await ask(c, "hold my job for now");
+    expect(await getJob(c, 1)).toMatchObject({ state: "running", agentHold: { state: "held", reason: "session 2" } });
     c.executor.finish(dir("1-0"), 0);
     await c.tick();
     expect(places(c)).toEqual(["succeeded", "pending", "pending"]);
-    await request(c, "go on");
+    await ask(c, "go on");
     expect(places(c)).toEqual(["succeeded", "m1", "pending"]);
   });
 
-  it("cancel it only on the word of its owner, a policy or its intent", async () => {
+  it("cancel it only on the word of its owner, the global note or its intent", async () => {
     const cancel = (jobId: number, because: unknown) => ["cancel_job", { jobId, because, reason: "called for" }] as [string, unknown];
     const model = scripted(
       release(1), say("1"), release(2), say("2"), release(3), say("3"), release(4), say("4"),
-      say("Bob asks."), say("Alice asks."), say("A policy."),
-      call(cancel(1, { requestId: 1 }), cancel(1, { requestId: 9 }), cancel(1, { policyId: 9 }), cancel(1, { intent: true }), cancel(1, {}), cancel(1, { requestId: 2 }), cancel(2, { policyId: 1 }), cancel(3, { intent: true }), cancel(1, { policyId: 1 })),
+      say("Bob asks."), say("Alice asks."), say("A note."),
+      call(cancel(1, { sessionId: 5 }), cancel(1, { sessionId: 99 }), cancel(1, { messageId: 99 }), cancel(1, { intent: true }), cancel(1, {}), cancel(1, { sessionId: 6 }), cancel(2, { globalNote: true }), cancel(3, { intent: true }), cancel(1, { globalNote: true })),
       say("Done."),
     );
     const c = testCluster({ model });
     await c.addMachine("m1");
     wide(c);
     for (const intent of ["", "", "cancel this if m1 is needed", ""]) await submit(c, job(1, { intent }));
-    await request(c, "cancel alice's jobs", "bob");
-    await request(c, "cancel my first job", "ALICE");
-    await c.api("admin", "POST", "/api/admin/policies", { text: "no jobs called nothing" });
+    await ask(c, "cancel alice's jobs", "bob"); // session 5: the jobs' are 1 to 4
+    await ask(c, "cancel my first job", "ALICE"); // 6
+    await note(c, "no jobs called nothing");
     await settle(c);
     c.slaim.policy.emit({ type: "job_waiting_long", jobId: 1 });
     await settle(c);
-    const [other, noRequest, noPolicy, noIntent, nothing, owner, policy, intent, again] = outputs(c, 8);
-    expect(other).toMatchObject({ ok: false, error: expect.stringContaining("request 1 is bob's") });
-    for (const refused of [noRequest, noPolicy, noIntent, again]) expect(refused).toMatchObject({ ok: false });
+    const [other, noSession, noMessage, noIntent, nothing, owner, globalNote, intent, again] = outputs(c, 8);
+    expect(other).toMatchObject({ ok: false, error: expect.stringContaining("session 5 is bob's") });
+    expect(noSession).toMatchObject({ ok: false, error: "no session 99" });
+    for (const refused of [noMessage, noIntent, again]) expect(refused).toMatchObject({ ok: false });
     expect(nothing).toBeUndefined(); // refused by the tool's schema
-    for (const done of [owner, policy, intent]) expect(done).toMatchObject({ ok: true });
+    for (const done of [owner, globalNote, intent]) expect(done).toMatchObject({ ok: true });
     expect(c.slaim.store.agentLog(8).map((x) => x.detail)).toEqual([
-      { jobId: 1, because: { requestId: 2 } }, { jobId: 2, because: { policyId: 1 } }, { jobId: 3, because: { intent: true } },
+      { jobId: 1, because: { sessionId: 6 } }, { jobId: 2, because: { globalNote: true } }, { jobId: 3, because: { intent: true } },
     ]);
     await c.tick();
     expect([1, 2, 3, 4].map((id) => places(c, id)[0])).toEqual(["cancelled", "cancelled", "cancelled", "m1"]);
   });
 
-  it("cancel it not for a lasting request whose end has come, marked or not", async () => {
+  it("cancel it not for a lasting session whose end has come, marked or not", async () => {
     at("2027-03-01T06:00:00Z");
     const model = scripted(
-      call(["resolve_request", { requestId: 1, status: "lasting", endsAt: "2027-03-01T08:00:00Z", reason: "x" }]), say("Kept."),
+      call(["resolve_session", { sessionId: 1, status: "lasting", endsAt: "2027-03-01T08:00:00Z", reason: "x" }]), say("Kept."),
       release(1), say("Released."),
-      call(["cancel_job", { jobId: 1, because: { requestId: 1 }, reason: "x" }]), say("Tried."),
+      call(["cancel_job", { jobId: 1, because: { sessionId: 1 }, reason: "x" }]), say("Tried."),
     );
     const c = testCluster({ model });
     await c.addMachine("m1");
-    await request(c, "until 8, cancel my jobs if m1 is needed");
+    await ask(c, "until 8, cancel my jobs if m1 is needed");
     await submit(c, job(1));
     at("2027-03-01T08:00:00Z"); // the monitor has not looked yet
-    c.slaim.policy.emit({ type: "policy_changed" });
+    c.slaim.policy.emit({ type: "global_note_changed" });
     await settle(c);
-    expect(await getRequest(c, 1)).toMatchObject({ status: "lasting" });
+    expect(await getSession(c, 1)).toMatchObject({ status: "lasting" });
     expect(outputs(c, 3)).toMatchObject([{ ok: false, error: expect.stringContaining("its end has come") }]);
     expect([places(c), c.slaim.store.pendingKills("m1")]).toEqual([["m1"], []]);
   });
@@ -322,13 +325,13 @@ describe("decisions about a job", () => {
   it("cancel it with its tasks, whose machine takes others only once they are killed", async () => {
     const model = scripted(
       release(1), say("1"), release(2), say("2"),
-      call(["cancel_job", { jobId: 1, because: { requestId: 1 }, reason: "request 1" }]), say("Cancelled."),
+      call(["cancel_job", { jobId: 1, because: { sessionId: 3 }, reason: "session 3" }]), say("Cancelled."),
     );
     const c = testCluster({ model });
     await c.addMachine("m1", { cores: 1 });
     await submit(c, job(1));
     await submit(c, job(1));
-    await request(c, "cancel job 1");
+    await ask(c, "cancel job 1"); // session 3: the jobs' are 1 and 2
     expect([places(c), places(c, 2)]).toEqual([["cancelled"], ["pending"]]);
     expect(c.executor.task(dir("1-0"))!.status.state).toBe("running");
     const start = c.executor.startTask.bind(c.executor);
@@ -341,9 +344,9 @@ describe("decisions about a job", () => {
   });
 
   it.each([
-    ["hold it", ["hold_job", { jobId: 1, reason: "request 1" }], ["pending"]],
-    ["take it off the machine", machinesFor(["m2"], "request 1"), ["m2"]],
-    ["pause the machine", ["pause_machine", { machine: "m1", reason: "request 1" }], ["m2"]],
+    ["hold it", ["hold_job", { jobId: 1, reason: "session 2" }], ["pending"]],
+    ["take it off the machine", machinesFor(["m2"], "session 2"), ["m2"]],
+    ["pause the machine", ["pause_machine", { machine: "m1", reason: "session 2" }], ["m2"]],
   ] as [string, [string, unknown], string[]][])("%s also while its start still waits on the head", async (_, decision, then) => {
     const c = testCluster({ model: scripted(release(1), say("Released."), call(decision), say("Done.")) });
     await c.addMachine("m1", {}, { preference: 1 });
@@ -355,7 +358,7 @@ describe("decisions about a job", () => {
     await c.api("alice", "POST", "/api/jobs", job(1));
     await c.slaim.policy.idle();
     expect(places(c)).toEqual(["m1"]); // placed, not sent
-    await c.api("alice", "POST", "/api/requests", { text: "not there" });
+    await c.api("alice", "POST", "/api/sessions", { text: "not there" });
     await c.slaim.policy.idle();
     free();
     await c.slaim.dispatcher.settled();
@@ -381,7 +384,7 @@ describe("decisions about a job", () => {
     await c.addMachine("m1");
     await submit(c, job(1, { intent: "cancel this if m1 is needed" }));
     await key("sk-test-0123456789");
-    await c.api("admin", "POST", "/api/admin/policies", { text: "p" });
+    await note(c, "p");
     await vi.waitFor(() => expect(answers).toHaveLength(1));
     await key(null);
     if (restored) await key("sk-test-0123456789");
@@ -394,7 +397,7 @@ describe("decisions about a job", () => {
       await key("sk-test-0123456789");
       await settle(c);
     }
-    expect((await runs(c))[0]).toMatchObject({ summary: "Nothing to do.", events: [{ type: "policy_changed" }] });
+    expect((await runs(c))[0]).toMatchObject({ summary: "Nothing to do.", events: [{ type: "global_note_changed" }] });
     expect(places(c)).toEqual(["m1"]);
   });
 
@@ -426,7 +429,7 @@ describe("decisions about a job", () => {
     const model = scripted(
       call(["list_jobs", {}]),
       call(["list_jobs", { afterId: 200 }], ["list_jobs", { user: "BOB" }]),
-      call(["hold_job", { jobId: 1, reason: "policy 1" }]),
+      call(["hold_job", { jobId: 1, reason: "the global note" }]),
       say("Held."),
     );
     let on = false; // at first, so that the jobs need no decision
@@ -444,7 +447,7 @@ describe("decisions about a job", () => {
     expect([second.total, second.jobs.map((j: any) => j.id)]).toEqual([205, ids(201, 205)]);
     expect(bobs).toMatchObject({ total: 1, jobs: [{ id: 3, user: "bob" }] });
     expect(Object.keys(first.jobs[0])).toEqual(Object.keys(listed.activeJobs[0]));
-    expect(await getJob(c, 1)).toMatchObject({ agentHold: { state: "held", reason: "policy 1" } });
+    expect(await getJob(c, 1)).toMatchObject({ agentHold: { state: "held", reason: "the global note" } });
   });
 
   it("know how many unfinished jobs are not listed, also when finished ones are", async () => {
@@ -465,8 +468,8 @@ describe("decisions about a job", () => {
   it("do not apply while the agent is off, and apply again when it is on", async () => {
     const model = scripted(
       release(1), say("Released."),
-      call(["hold_job", { jobId: 2, reason: "policy 1" }]), say("Held."),
-      call(["set_job_machines", { jobId: 3, machines: ["m2"], reason: "policy 1" }]), release(3), say("Limited."),
+      call(["hold_job", { jobId: 2, reason: "the global note" }]), say("Held."),
+      call(["set_job_machines", { jobId: 3, machines: ["m2"], reason: "the global note" }]), release(3), say("Limited."),
       new Error("down"),
       release(4), say("Released."),
     );
@@ -502,15 +505,15 @@ describe("decisions about a job", () => {
   });
 });
 
-describe("a lasting request", () => {
-  const lasting = (requestId: number, endsAt?: string) => call(["resolve_request", { requestId, status: "lasting", reason: "From now on.", ...(endsAt && { endsAt }) }]);
+describe("a lasting session", () => {
+  const lasting = (sessionId: number, endsAt?: string) => call(["resolve_session", { sessionId, status: "lasting", reason: "From now on.", ...(endsAt && { endsAt }) }]);
 
   it("is in the prompt of every run, also after a restart, until it is withdrawn", async () => {
-    const firstModel = scripted(lasting(1), say("Kept."), call(["set_job_priority", { jobId: 1, priority: -5, reason: "request 1 of alice" }]), release(1), say("Released."));
+    const firstModel = scripted(lasting(1), say("Kept."), call(["set_job_priority", { jobId: 1, priority: -5, reason: "session 1 of alice" }]), release(1), say("Released."));
     const first = testCluster({ model: firstModel });
-    await request(first, "my nightly jobs can wait for others'");
+    await ask(first, "my nightly jobs can wait for others'");
     await submit(first, job(1, { name: "nightly" }));
-    expect(shown(firstModel, 2)).toMatch(/lastingRequests.*my nightly jobs can wait.*From now on/);
+    expect(shown(firstModel, 2)).toMatch(/lastingSessions.*my nightly jobs can wait.*From now on/);
     await first.slaim.stop();
 
     const model = scripted(release(2), say("Released."), say("Undone."), release(3), say("Released."));
@@ -518,16 +521,17 @@ describe("a lasting request", () => {
     c.slaim.policy.start();
     await submit(c, job(1));
     expect(shown(model, 0)).toContain("my nightly jobs can wait");
-    const withdraw = (user: string, id = 1) => c.api(user, "POST", `/api/requests/${id}/withdraw`);
+    const withdraw = (user: string, id = 1) => c.api(user, "POST", `/api/sessions/${id}/withdraw`);
     expect((await withdraw("bob")).status).toBe(403);
     expect((await withdraw("alice", 9)).status).toBe(404);
-    expect((await c.api("bob", "GET", "/api/requests?status=lasting")).body).toMatchObject([{ id: 1, status: "lasting", resolution: "From now on.", endsAt: null }]);
+    expect((await withdraw("alice", 2)).status).toBe(409); // job 1's: it is cancelled instead
+    expect((await c.api("bob", "GET", "/api/sessions?status=lasting")).body).toMatchObject([{ id: 1, status: "lasting", resolution: "From now on.", endsAt: null }]);
     expect((await withdraw("alice")).body).toMatchObject({ status: "withdrawn", endReason: "withdrawn by alice", resolution: "From now on." });
     expect((await withdraw("admin")).status).toBe(409);
     await settle(c);
     // The agent is told what it was and what was set for it, also in a run about something else.
-    expect((await runs(c))[0].events).toEqual([{ type: "request_ended", requestId: 1, user: "alice" }]);
-    expect(shown(model, 2)).toMatch(/no longer in force.*my nightly jobs can wait.*set_job_priority.*request 1 of alice/);
+    expect((await runs(c))[0].events).toEqual([{ type: "session_ended", sessionId: 1, user: "alice" }]);
+    expect(shown(model, 2)).toMatch(/no longer in force.*my nightly jobs can wait.*set_job_priority.*session 1 of alice/);
     await submit(c, job(1));
     expect(shown(model, 3)).not.toContain("my nightly jobs can wait");
   });
@@ -535,39 +539,39 @@ describe("a lasting request", () => {
   it("ends when its end comes", async () => {
     at("2027-03-01T06:00:00Z");
     const model = scripted(
-      call(["resolve_request", { requestId: 1, status: "done", endsAt: "2027-03-05T00:00:00Z", reason: "x" }], ["resolve_request", { requestId: 1, status: "lasting", endsAt: "2027-03-01T00:00:00Z", reason: "x" }]),
+      call(["resolve_session", { sessionId: 1, status: "done", endsAt: "2027-03-05T00:00:00Z", reason: "x" }], ["resolve_session", { sessionId: 1, status: "lasting", endsAt: "2027-03-01T00:00:00Z", reason: "x" }]),
       lasting(1, "2027-03-05T00:00:00Z"), say("Kept."), say("Undone."),
     );
     const c = testCluster({ model });
-    await request(c, "spare m1 this week");
+    await ask(c, "spare m1 this week");
     expect(outputs(c, 1)).toMatchObject([{ ok: false }, { ok: false }]);
-    expect(await getRequest(c, 1)).toMatchObject({ status: "lasting", endsAt: Date.parse("2027-03-05T00:00:00Z") });
+    expect(await getSession(c, 1)).toMatchObject({ status: "lasting", endsAt: Date.parse("2027-03-05T00:00:00Z") });
     at("2027-03-04T23:59:00Z");
     await tick(c);
-    expect(await getRequest(c, 1)).toMatchObject({ status: "lasting" });
+    expect(await getSession(c, 1)).toMatchObject({ status: "lasting" });
     at("2027-03-05T00:00:00Z");
     await tick(c);
-    expect(await getRequest(c, 1)).toMatchObject({ status: "ended", endedAt: Date.parse("2027-03-05T00:00:00Z") });
-    expect((await runs(c))[0]).toMatchObject({ summary: "Undone.", events: [{ type: "request_ended", requestId: 1 }] });
+    expect(await getSession(c, 1)).toMatchObject({ status: "ended", endedAt: Date.parse("2027-03-05T00:00:00Z") });
+    expect((await runs(c))[0]).toMatchObject({ summary: "Undone.", events: [{ type: "session_ended", sessionId: 1 }] });
   });
 
-  it("is ended by the agent only for a later request of the same user or a policy, and wakes it once more", async () => {
-    const end = (requestId: number, because: unknown) => ["end_request", { requestId, because, reason: "replaced" }] as [string, unknown];
-    const done = (requestId: number) => ["resolve_request", { requestId, status: "done", reason: "ok" }] as [string, unknown];
+  it("is ended by the agent only for a later session of the same user or the global note, and wakes it once more", async () => {
+    const end = (sessionId: number, because: unknown) => ["end_session", { sessionId, because, reason: "replaced" }] as [string, unknown];
+    const done = (sessionId: number) => ["resolve_session", { sessionId, status: "done", reason: "ok" }] as [string, unknown];
     const model = scripted(
       lasting(1), say("Kept."),
-      call(done(2), end(1, { requestId: 2 }), end(1, { requestId: 1 }), end(1, { policyId: 1 })), say("Bob cannot."),
-      call(done(3), end(1, { requestId: 3 }), end(1, { requestId: 3 })), say("Ended."),
+      call(done(2), end(1, { sessionId: 2 }), end(1, { sessionId: 1 }), end(1, { globalNote: true })), say("Bob cannot."),
+      call(done(3), end(1, { sessionId: 3 }), end(1, { sessionId: 3 })), say("Ended."),
       say("Undone."),
     );
     const c = testCluster({ model });
-    await request(c, "spare m1");
-    await request(c, "end alice's request", "bob");
-    expect(outputs(c, 2)).toMatchObject([{ ok: true }, { ok: false }, { ok: false }, { ok: false }]);
-    await request(c, "m1 is fine again");
+    await ask(c, "spare m1");
+    await ask(c, "end alice's session", "bob");
+    expect(outputs(c, 2)).toMatchObject([{ ok: true }, { ok: false, error: expect.stringContaining("session 2 is bob's") }, { ok: false, error: "session 1 is not a later one" }, { ok: false, error: "the global note is empty" }]);
+    await ask(c, "m1 is fine again");
     expect(outputs(c, 3)).toMatchObject([{ ok: true }, { ok: true }, { ok: false }]);
-    expect(await getRequest(c, 1)).toMatchObject({ status: "ended", endReason: "replaced" });
-    expect((await runs(c)).map((r) => r.events.map((e: any) => e.type))).toEqual([["request_ended"], ["request_submitted"], ["request_submitted"], ["request_submitted"]]);
+    expect(await getSession(c, 1)).toMatchObject({ status: "ended", endReason: "replaced" });
+    expect((await runs(c)).map((r) => r.events.map((e: any) => e.type))).toEqual([["session_ended"], ["session_started"], ["session_started"], ["session_started"]]);
   });
 
   it("can be withdrawn while the agent is off, which learns of it later; an open one too", async () => {
@@ -575,12 +579,12 @@ describe("a lasting request", () => {
     let on = true;
     const c = testCluster({ agentModel: () => (on ? model : null) });
     const turn = async (value: boolean) => ((on = value), c.slaim.policy.settingsChanged(), await settle(c));
-    await request(c, "spare m1");
+    await ask(c, "spare m1");
     await turn(false);
-    await request(c, "and m2");
-    for (const id of [1, 2]) expect((await c.api("alice", "POST", `/api/requests/${id}/withdraw`)).body).toMatchObject({ status: "withdrawn" });
+    await ask(c, "and m2");
+    for (const id of [1, 2]) expect((await c.api("alice", "POST", `/api/sessions/${id}/withdraw`)).body).toMatchObject({ status: "withdrawn" });
     await turn(true);
-    expect((await runs(c))[0]).toMatchObject({ summary: "Undone.", events: [{ type: "request_ended", requestId: 1 }] }); // nothing was done about 2
+    expect((await runs(c))[0]).toMatchObject({ summary: "Undone.", events: [{ type: "session_ended", sessionId: 1 }] }); // nothing was done about 2
   });
 });
 
@@ -598,21 +602,21 @@ describe("a text the provider refuses", () => {
   const refused = (c: TestCluster) => vi.waitFor(async () => expect((await runs(c)).filter((r) => r.error === "content policy").length).toBeGreaterThan(1));
   const started = (c: TestCluster, jobId: number) => vi.waitFor(() => expect(places(c, jobId)).toEqual(["m1"]));
 
-  it("no longer blocks new jobs once its request is withdrawn, of which no later prompt speaks", async () => {
+  it("no longer blocks new jobs once its session is withdrawn, of which no later prompt speaks", async () => {
     const c = testCluster({ model: squeamish(release(1), say("Released.")), agentRetry: AT_ONCE });
     await c.addMachine("m1");
-    await c.api("alice", "POST", "/api/requests", { text: "forbidden" });
+    await c.api("alice", "POST", "/api/sessions", { text: "forbidden" });
     await c.api("bob", "POST", "/api/jobs", job(1));
     await refused(c);
     expect(places(c)).toEqual(["pending"]);
-    // Between two attempts: one that is under way might still act on the request.
+    // Between two attempts: one that is under way might still act on the session.
     await vi.waitFor(() => expect(c.slaim.store.mayHaveActedOn(1)).toBe(false), { interval: 0 });
-    expect((await c.api("alice", "POST", "/api/requests/1/withdraw")).body).toMatchObject({ status: "withdrawn" });
+    expect((await c.api("alice", "POST", "/api/sessions/1/withdraw")).body).toMatchObject({ status: "withdrawn" });
     await started(c, 1);
     const [last] = await runs(c);
     expect(last).toMatchObject({ summary: "Released.", events: [{ type: "job_submitted", jobId: 1 }] });
     expect(c.slaim.policy.status.failing).toBeNull();
-    expect((await runs(c)).at(-1).events).toMatchObject([{ type: "request_submitted", requestId: 1 }]); // still on record
+    expect((await runs(c)).at(-1).events).toMatchObject([{ type: "session_started", sessionId: 1 }]); // still on record
   });
 
   it("no longer blocks them once the job with it as its intent is cancelled", async () => {
@@ -637,10 +641,10 @@ describe("a text the provider refuses", () => {
     expect(await runs(c)).toHaveLength(1);
   });
 
-  it("leaves the prompt, too, when it was a lasting request of a failed attempt and has ended since", async () => {
+  it("leaves the prompt, too, when it was a lasting session of a failed attempt and has ended since", async () => {
     at("2027-03-01T06:00:00Z");
     const answers = [
-      call(["resolve_request", { requestId: 1, status: "lasting", endsAt: "2027-03-02T00:00:00Z", reason: "Until tomorrow." }]), new Error("down"),
+      call(["resolve_session", { sessionId: 1, status: "lasting", endsAt: "2027-03-02T00:00:00Z", reason: "Until tomorrow." }]), new Error("down"),
       release(1), say("Released."),
     ];
     const model = scripted();
@@ -652,18 +656,18 @@ describe("a text the provider refuses", () => {
     };
     const c = testCluster({ model, agentRetry: AT_ONCE });
     await c.addMachine("m1");
-    await c.api("alice", "POST", "/api/requests", { text: "forbidden" });
+    await c.api("alice", "POST", "/api/sessions", { text: "forbidden" });
     await refused(c);
     await c.api("bob", "POST", "/api/jobs", job(1));
     at("2027-03-02T00:00:00Z");
     await c.tick();
-    expect(await getRequest(c, 1)).toMatchObject({ status: "ended" });
+    expect(await getSession(c, 1)).toMatchObject({ status: "ended" });
     await started(c, 1);
-    expect((await runs(c))[0]).toMatchObject({ summary: "Released.", events: [{ type: "job_submitted", jobId: 1 }, { type: "request_ended", requestId: 1 }] });
+    expect((await runs(c))[0]).toMatchObject({ summary: "Released.", events: [{ type: "job_submitted", jobId: 1 }, { type: "session_ended", sessionId: 1 }] });
   });
 
-  it.each(["done", "declined"])("leaves the prompt when a failed attempt has answered the request: %s", async (status) => {
-    const answers = [call(["resolve_request", { requestId: 1, status, reason: "x" }]), new Error("down"), release(1), say("Released.")];
+  it.each(["done", "declined"])("leaves the prompt when a failed attempt has answered the session: %s", async (status) => {
+    const answers = [call(["resolve_session", { sessionId: 1, status, reason: "x" }]), new Error("down"), release(1), say("Released.")];
     const model = scripted();
     model.doGenerate = async (options) => {
       if (answers.length <= 2 && JSON.stringify(options.prompt).includes("forbidden")) throw new Error("content policy");
@@ -673,20 +677,20 @@ describe("a text the provider refuses", () => {
     };
     const c = testCluster({ model, agentRetry: NEVER });
     await c.addMachine("m1");
-    await request(c, "forbidden");
+    await ask(c, "forbidden");
     await c.api("bob", "POST", "/api/jobs", job(1));
     c.slaim.policy.settingsChanged(); // ends the pause
     await started(c, 1);
-    expect(c.slaim.store.getAgentRun(2)!.prompt).toMatch(/"requestId":1,"user":"alice","text":"\(left out/);
-    expect((await runs(c))[0].events).toMatchObject([{ requestId: 1, text: "forbidden" }, { jobId: 1 }]); // on record
+    expect(c.slaim.store.getAgentRun(2)!.prompt).toMatch(/"sessionId":1,"messageId":1,"user":"alice","text":"\(left out/);
+    expect((await runs(c))[0].events).toMatchObject([{ sessionId: 1, text: "forbidden" }, { jobId: 1 }]); // on record
   });
 
   it("leaves the prompt also where the agent repeated it", async () => {
     const answers = [
       call(
-        ["schedule_wakeup", { at: "2100-01-01T00:00:00Z", note: "end of what is forbidden", reason: "forbidden, request 1" }],
-        ["cancel_wakeup", { wakeupId: 1, reason: "forbidden after all, request 1" }],
-        ["resolve_request", { requestId: 1, status: "lasting", reason: "I keep to it: forbidden." }],
+        ["schedule_wakeup", { at: "2100-01-01T00:00:00Z", note: "end of what is forbidden", reason: "forbidden, session 1" }],
+        ["cancel_wakeup", { wakeupId: 1, reason: "forbidden after all, session 1" }],
+        ["resolve_session", { sessionId: 1, status: "lasting", reason: "I keep to it: forbidden." }],
       ),
       say("Kept."),
       release(1), say("Released."),
@@ -698,20 +702,20 @@ describe("a text the provider refuses", () => {
     };
     const c = testCluster({ model, agentRetry: AT_ONCE });
     await c.addMachine("m1");
-    await request(c, "forbidden");
+    await ask(c, "forbidden");
     await c.api("bob", "POST", "/api/jobs", job(1));
-    await refused(c); // the request is in force, with its text
-    await c.api("alice", "POST", "/api/requests/1/withdraw");
+    await refused(c); // the session is in force, with its text
+    await c.api("alice", "POST", "/api/sessions/1/withdraw");
     await started(c, 1);
     const last = c.slaim.store.getAgentRun((await runs(c))[0].id)!;
-    expect(last).toMatchObject({ summary: "Released.", events: [{ type: "job_submitted" }, { type: "request_ended" }] });
+    expect(last).toMatchObject({ summary: "Released.", events: [{ type: "job_submitted" }, { type: "session_ended" }] });
     expect(last.prompt).toMatch(/left out after a failed attempt[^]*schedule_wakeup[^]*"wakeupId":1/); // enough to undo it
     expect(JSON.stringify(c.slaim.store.agentLog(1))).toContain("end of what is forbidden"); // the record is complete
   });
 
-  it("leaves the prompt after one more attempt if the agent had acted on the request, which it then undoes", async () => {
+  it("leaves the prompt after one more attempt if the agent had acted on the session, which it then undoes", async () => {
     let strict = false;
-    const quota = (maxCores: number | null) => call(["set_user_quota", { user: "bob", maxCores, reason: "request 1" }]);
+    const quota = (maxCores: number | null) => call(["set_user_quota", { user: "bob", maxCores, reason: "session 1" }]);
     const answers = [quota(4), new Error("down"), quota(null), say("Undone.")];
     const model = scripted();
     model.doGenerate = async (options) => {
@@ -721,15 +725,15 @@ describe("a text the provider refuses", () => {
       return next;
     };
     const c = testCluster({ model, agentRetry: { pausesMs: [1e9, 1], roundPauseMs: 1 } });
-    await request(c, "forbidden");
+    await ask(c, "forbidden");
     strict = true;
-    await c.api("alice", "POST", "/api/requests/1/withdraw");
+    await c.api("alice", "POST", "/api/sessions/1/withdraw");
     c.slaim.policy.settingsChanged(); // ends the pause; this attempt is refused and the next one, too, waits
     await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ error: "content policy" }));
     await c.slaim.policy.idle();
     c.slaim.policy.settingsChanged();
     await vi.waitFor(async () => expect((await runs(c))[0].summary).toBe("Undone."));
-    expect((await runs(c))[0]).toMatchObject({ events: [{ type: "request_ended", requestId: 1 }] });
+    expect((await runs(c))[0]).toMatchObject({ events: [{ type: "session_ended", sessionId: 1 }] });
     expect(c.slaim.store.getAgentRun(3)!.prompt).toMatch(/left out after a failed attempt[^]*set_user_quota/);
     expect(c.slaim.store.getUser("bob")!.quotaCores).toBeNull();
   });
