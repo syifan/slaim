@@ -227,11 +227,11 @@ function Use({ scheduled, measured, measuredAs, total, format, warnWhenFull = fa
   return (
     <div style={{ minWidth: 92, whiteSpace: "nowrap" }}>
       <span>{format(scheduled)}</span> <span className="muted">/ {format(total)} scheduled</span>
-      <SegmentBar segments={[{ value: scheduled, color, label: "scheduled" }]} total={total} label={`${format(scheduled)} of ${format(total)} scheduled`} />
+      <SegmentBar segments={[{ value: scheduled, color, label: "scheduled", text: `${format(scheduled)} scheduled` }]} total={total} label={`${format(scheduled)} of ${format(total)} scheduled`} />
       {measured !== null && (
         <>
           <span>{format(measured)}</span> <span className="muted">{measuredAs}</span>
-          <SegmentBar segments={[{ value: measured, color: TONE_COLOR.neutral, label: measuredAs }]} total={total} label={`${format(measured)} ${measuredAs}, of ${format(total)}`} />
+          <SegmentBar segments={[{ value: measured, color: TONE_COLOR.neutral, label: measuredAs, text: `${format(measured)} ${measuredAs}` }]} total={total} label={`${format(measured)} ${measuredAs}, of ${format(total)}`} />
         </>
       )}
     </div>

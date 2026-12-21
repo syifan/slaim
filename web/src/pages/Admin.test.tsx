@@ -245,6 +245,10 @@ test("a machine shows what is scheduled and, under it, what it measured; an unre
   expect(ready.getByText("load")).toBeTruthy();
   expect(ready.getByText("18.0 GB")).toBeTruthy();
   expect(ready.getByText("in use")).toBeTruthy();
+  // The bars' hover text keeps the values as written, not rounded to counts.
+  expect(ready.getByTitle("4.38 load")).toBeTruthy();
+  expect(ready.getByTitle("18.0 GB in use")).toBeTruthy();
+  expect(ready.getByTitle("20.0 GB scheduled")).toBeTruthy();
 
   const away = await row("marin-2");
   expect(away.getByText("/ 8 scheduled")).toBeTruthy();

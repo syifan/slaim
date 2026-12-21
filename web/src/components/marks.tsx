@@ -10,6 +10,8 @@ export interface Segment {
   value: number;
   color: string;
   label: string;
+  /** The hover text, for values that are not counts; by default the label and the value as a count. */
+  text?: string;
 }
 
 /** A horizontal bar of segments; the rest of the total is left empty. */
@@ -21,7 +23,7 @@ export function SegmentBar({ segments, total, className = "", width, label }: { 
           .filter((s) => s.value > 0)
           .map((s) => (
             // A small share stays visible.
-            <i key={s.label} title={`${s.label}: ${count(s.value)}`} style={{ width: `max(${(s.value / total) * 100}%, 2px)`, background: s.color }} />
+            <i key={s.label} title={s.text ?? `${s.label}: ${count(s.value)}`} style={{ width: `max(${(s.value / total) * 100}%, 2px)`, background: s.color }} />
           ))}
     </div>
   );
