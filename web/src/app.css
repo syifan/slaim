@@ -126,6 +126,7 @@ a {
 
 /* A list of short items between rules, e.g. what needs attention. */
 .rule-list { border-top: 2px solid var(--s-rule); }
+.message { white-space: pre-wrap; overflow-wrap: anywhere; }
 .rule-list > * { border-bottom: 1px solid var(--s-line); padding: 10px 0; }
 .attention { display: grid; grid-template-columns: 4px 1fr; gap: 12px; }
 .attention > i { border-radius: 2px; }
@@ -195,6 +196,8 @@ table.dense th.r, table.dense td.r { text-align: right; }
 table.dense td.nowrap { white-space: nowrap; }
 table.dense td.ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 0; }
 table.dense td.ellipsis a { font-weight: 600; text-decoration: none; }
+/* Sentences in a cell: not squeezed to a word per line by the other columns. */
+table.dense .cell-text { min-width: 190px; }
 table.dense td.title { overflow-wrap: anywhere; min-width: 120px; }
 table.dense tr.clickable-row:hover td { background: var(--s-wash); }
 table.dense th button { all: unset; cursor: pointer; }

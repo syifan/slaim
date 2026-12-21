@@ -1,11 +1,11 @@
-import { ActionIcon, Button, Menu, Modal, SimpleGrid, Stack, Text, TextInput } from "@mantine/core";
+import { ActionIcon, Button, Menu, Modal, SimpleGrid, Stack, Text, TextInput, Textarea } from "@mantine/core";
 import { IconDots } from "@tabler/icons-react";
 import { Link } from "wouter";
 import { useState } from "react";
 import { api, ApiError } from "../api/client.ts";
 import { POLL, useAction, useApiQuery } from "../api/hooks.ts";
 import type { JoinInfo, Machine, MemoryGroup, Reservation, User } from "../api/types.ts";
-import { CopyBlock, NumberField, Page, Section, StateChip } from "../components/bits.tsx";
+import { CopyBlock, Notice, NumberField, Page, Section, StateChip } from "../components/bits.tsx";
 import { SegmentBar } from "../components/marks.tsx";
 import { TONE_COLOR } from "../theme.ts";
 import { confirmDestructive } from "../components/confirm.tsx";
@@ -116,6 +116,31 @@ function SshSettings({ machine: m, onClose }: { machine: Machine; onClose: () =>
   );
 }
 
+/** What the policy agent and everybody should know about a machine, in plain words. */
+function NoteEditor({ machine: m, onClose }: { machine: Machine; onClose: () => void }) {
+  const [note, setNote] = useState(m.note);
+  // The note as it was when the editor opened: saving fails if it has changed since.
+  const [expected] = useState(m.note);
+  const save = useAction({
+    run: () => api<Machine>("PUT", `${ADMIN}/${m.name}/note`, { note: note.trim(), expected }),
+    success: `Note on ${m.name} saved`,
+    invalidates: [MACHINES, "/api/admin/audit"],
+    onError: () => true, // shown in the editor, which keeps the draft
+  });
+  return (
+    <Modal opened onClose={onClose} title={`Note on ${m.name}`}>
+      <form onSubmit={(e) => (e.preventDefault(), save.mutate(undefined, { onSuccess: onClose }))}>
+        <Stack gap="sm" align="flex-start">
+          <Text size="sm">The policy agent keeps to it as it does to the policies, and every user sees it.</Text>
+          <Textarea w="100%" label="Note" placeholder="e.g. Only usable from 8 pm to 8 am" autosize minRows={3} maxLength={4000} value={note} readOnly={save.isPending} onChange={(e) => setNote(e.currentTarget.value)} />
+          {save.error && <Notice tone="bad" title="Not saved">{save.error.message}</Notice>}
+          <Button type="submit" loading={save.isPending}>Save</Button>
+        </Stack>
+      </form>
+    </Modal>
+  );
+}
+
 /** The buttons an admin has for one machine. */
 function MachineActions({ machine: m }: { machine: Machine }) {
   const post = useAction({
@@ -141,10 +166,12 @@ function MachineActions({ machine: m }: { machine: Machine }) {
   });
   const busy = post.isPending || remove.isPending;
   const [editingSsh, setEditingSsh] = useState(false);
+  const [editingNote, setEditingNote] = useState(false);
 
   return (
     <>
       {editingSsh && <SshSettings machine={m} onClose={() => setEditingSsh(false)} />}
+      {editingNote && <NoteEditor machine={m} onClose={() => setEditingNote(false)} />}
       <Menu position="bottom-end" withinPortal>
         <Menu.Target>
           <ActionIcon variant="subtle" size="sm" aria-label={`Actions for ${m.name}`} loading={busy}>
@@ -154,9 +181,10 @@ function MachineActions({ machine: m }: { machine: Machine }) {
         <Menu.Dropdown>
           <Menu.Label>{m.name}</Menu.Label>
           <Menu.Item onClick={() => post.mutate({ action: "probe", done: `${m.name} probed` })}>Probe</Menu.Item>
-          <Menu.Item onClick={() => post.mutate({ action: "drain", body: { draining: !m.draining }, done: m.draining ? `${m.name} takes tasks again` : `${m.name} is draining` })}>
+          <Menu.Item onClick={() => post.mutate({ action: "drain", body: { draining: !m.draining }, done: !m.draining ? `${m.name} is draining` : m.paused ? `${m.name} no longer drains; the policy agent has paused it` : `${m.name} takes tasks again` })}>
             {m.draining ? "Undrain" : "Drain"}
           </Menu.Item>
+          <Menu.Item onClick={() => setEditingNote(true)}>Note</Menu.Item>
           <Menu.Item onClick={() => setEditingSsh(true)}>SSH settings</Menu.Item>
           <Menu.Divider />
           <Menu.Item
@@ -198,8 +226,8 @@ function Use({ used, total, format, warnWhenFull = false }: { used: number; tota
   );
 }
 
-const STATUS_ORDER = ["unreachable", "error", "unprobed", "draining", "ready"];
-const statusOf = (m: Machine) => (m.draining && m.status === "ready" ? "draining" : m.status);
+const STATUS_ORDER = ["unreachable", "error", "unprobed", "draining", "paused", "ready"];
+const statusOf = (m: Machine) => (m.status !== "ready" ? m.status : m.draining ? "draining" : m.paused ? "paused" : "ready");
 const byText = (of: (m: Machine) => string) => (a: Machine, b: Machine) => of(a).localeCompare(of(b), undefined, { numeric: true });
 const byNumber = (of: (m: Machine) => number) => (a: Machine, b: Machine) => of(a) - of(b);
 
@@ -222,9 +250,12 @@ export function Machines({ me }: { me: User }) {
         <span title={m.error ?? undefined}>
           <StateChip state={statusOf(m)} />
           {m.error && <Text size="xs" c="dimmed" maw={260} lineClamp={1}>{m.error}</Text>}
+          {m.paused && <Text className="cell-text" size="xs" c="dimmed" maw={260}>Paused by the policy agent since {when(m.paused.since)}: {m.paused.reason}</Text>}
         </span>
       ),
     },
+    // Always there: a column that comes and goes would remount the row's actions, and with them an open note editor.
+    { header: "Note", cell: (m) => m.note && <Text className="cell-text" size="xs" maw={320} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{m.note}</Text> },
     { header: "System", nowrap: true, sort: byText((m) => `${m.os} ${m.arch}`), cell: (m) => m.os && <span className="muted">{m.os} {m.arch}</span> },
     { header: "Cores", sort: byNumber((m) => m.usedCores / (m.capacity.cores || 1)), cell: (m) => <Use used={m.usedCores} total={m.capacity.cores} format={num} /> },
     { header: "Memory scheduled", sort: byNumber((m) => m.scheduledMemoryMb / (m.capacity.memoryMb || 1)), cell: (m) => <Use used={m.scheduledMemoryMb} total={m.capacity.memoryMb} format={memory} warnWhenFull /> },
@@ -239,7 +270,7 @@ export function Machines({ me }: { me: User }) {
   return (
     <Page
       title="Machines"
-      small={machines.data && `${count(machines.data.filter((m) => m.status === "ready" && !m.draining).length)} of ${count(machines.data.length)} in service`}
+      small={machines.data && `${count(machines.data.filter((m) => statusOf(m) === "ready").length)} of ${count(machines.data.length)} in service`}
     >
       <div>
         <div className="filters" style={{ marginTop: 0 }}>
@@ -263,7 +294,7 @@ export function Machines({ me }: { me: User }) {
           defaultSort={{ by: "Machine", descending: false }}
         />
         <p className="sub" style={{ marginTop: 10 }}>
-          Machines with a higher preference are used first. A machine in the error state could not start a task; it is probed again every few minutes
+          Machines with a higher preference are used first. On a machine that the policy agent has paused no new tasks start; running ones finish. A machine in the error state could not start a task; it is probed again every few minutes
           {me.isAdmin ? ", or at once with Probe. To remove a machine: drain it, wait for its tasks to finish, then remove it." : "."}
         </p>
       </div>

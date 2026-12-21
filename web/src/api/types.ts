@@ -67,6 +67,10 @@ export interface Machine {
   preference: number;
   status: MachineStatus;
   draining: boolean;
+  /** What the admins say about it, in their words; may be empty. */
+  note: string;
+  /** The policy agent lets no task start there, for anybody. Null if it does, and while the agent is off. */
+  paused: { since: number; reason: string } | null;
   error: string | null;
   os: string | null;
   arch: string | null;
@@ -134,6 +138,10 @@ export interface Job {
   taskResources: ResourceRange | null;
   /** Held by the job's running tasks. */
   coresInUse: number;
+  /** In its conversation, besides its intent. */
+  messages: number;
+  /** The last of them is a question of the policy agent, and its owner can still answer. */
+  awaitingReply: boolean;
 }
 
 /** A task, with the resources it declares. */
@@ -311,6 +319,27 @@ export interface AgentRequest {
   endsAt: number | null;
   endedAt: number | null;
   endReason: string | null;
+  /** In its conversation, besides its text. */
+  messages: number;
+  /** The last of them is a question of the policy agent, and its user can still answer. */
+  awaitingReply: boolean;
+}
+
+/** Something said about a job or a request after its opening words, which are the job's intent or the request's text. */
+export interface Message {
+  id: number;
+  requestId: number | null;
+  jobId: number | null;
+  /** Null: the policy agent. */
+  author: string | null;
+  /** The name of the API token it was sent with; null if it was written on the website, or by the agent. */
+  token: string | null;
+  text: string;
+  /** The agent waits for a reply. */
+  question: boolean;
+  /** The run in which the agent wrote it. */
+  runId: number | null;
+  at: number;
 }
 
 /** A time at which the agent wants to be woken. */
@@ -343,6 +372,9 @@ export type PolicyEvent =
   | { type: "reservation_expired"; reservationId: number; machine: string; user: string }
   | { type: "job_waiting_long"; jobId: number }
   | { type: "request_ended"; requestId: number; user: string }
+  | { type: "message_posted"; messageId: number; user: string; requestId: number }
+  | { type: "message_posted"; messageId: number; user: string; jobId: number }
+  | { type: "machine_note_changed"; machine: string }
   | { type: "wakeup_due"; wakeupId: number; at: number; note: string };
 
 /** One attempt of the agent at the events that waited for it, as listed. */

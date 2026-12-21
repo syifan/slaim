@@ -24,13 +24,16 @@ export function Failing({ failing }: { failing: NonNullable<AgentStatus["failing
   );
 }
 
+export const requestPath = (id: number): string => `/agent/requests/${id}`;
+
+const RequestLink = ({ id }: { id: number }) => <Link href={requestPath(id)}>request #{id}</Link>;
 const JobLink = ({ id }: { id: number }) => <Link href={`/jobs/${id}`}>job #{id}</Link>;
 
 /** An event in a few words. */
 export function EventName({ event: e }: { event: PolicyEvent }) {
   switch (e.type) {
     case "request_submitted":
-      return <>request #{e.requestId} of {e.user}</>;
+      return <><RequestLink id={e.requestId} /> of {e.user}</>;
     case "job_submitted":
       return <>new <JobLink id={e.jobId} /> of {e.user}</>;
     case "policy_changed":
@@ -42,7 +45,11 @@ export function EventName({ event: e }: { event: PolicyEvent }) {
     case "job_waiting_long":
       return <>long wait of <JobLink id={e.jobId} /></>;
     case "request_ended":
-      return <>end of request #{e.requestId} of {e.user}</>;
+      return <>end of <RequestLink id={e.requestId} /> of {e.user}</>;
+    case "message_posted":
+      return <>message about {"jobId" in e ? <JobLink id={e.jobId} /> : <RequestLink id={e.requestId} />} of {e.user}</>;
+    case "machine_note_changed":
+      return <>a change of the note on {e.machine}</>;
     case "wakeup_due":
       return <>wake-up of {when(e.at)}</>;
   }

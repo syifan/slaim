@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Store } from "../src/db.ts";
 import { wakesAgent, type PolicyEvent } from "../src/policy/events.ts";
 import { INTERRUPTED } from "../src/policy/agent.ts";
@@ -20,6 +20,8 @@ describe("event filter", () => {
     expect(wakes({ type: "job_waiting_long", jobId: 1 })).toBe(true);
     expect(wakes({ type: "job_submitted", jobId: 1, user: "a", intent: "urgent" })).toBe(true);
     expect(wakes({ type: "job_submitted", jobId: 1, user: "a", intent: "" })).toBe(true);
+    expect(wakes({ type: "message_posted", messageId: 1, user: "a", jobId: 1 })).toBe(true);
+    expect(wakes({ type: "machine_note_changed", machine: "m" })).toBe(true);
     expect(wakes({ type: "task_finished", taskId: 1, jobId: 1, exitCode: 0, firstFailureOfJob: false })).toBe(false);
     expect(wakes({ type: "task_finished", taskId: 1, jobId: 1, exitCode: 1, firstFailureOfJob: true })).toBe(true);
     expect(wakes({ type: "task_finished", taskId: 2, jobId: 1, exitCode: 1, firstFailureOfJob: false })).toBe(false);
@@ -278,8 +280,8 @@ describe("agent", () => {
     await c.slaim.policy.idle();
     const tools = (model.doGenerateCalls[0]!.tools ?? []).map((t) => t.name).sort();
     expect(tools).toEqual([
-      "cancel_job", "cancel_reservation", "cancel_wakeup", "create_reservation", "end_request", "hold_job", "list_jobs", "query_job", "query_state",
-      "release_jobs", "resolve_request", "schedule_wakeup", "set_job_machines", "set_job_priority", "set_machine_preference", "set_scheduler_params", "set_user_quota",
+      "cancel_job", "cancel_reservation", "cancel_wakeup", "create_reservation", "end_request", "hold_job", "list_jobs", "pause_machine", "query_job", "query_request", "query_state",
+      "release_jobs", "resolve_request", "resume_machine", "schedule_wakeup", "send_message", "set_job_machines", "set_job_priority", "set_machine_note", "set_machine_preference", "set_scheduler_params", "set_user_quota",
     ]);
   });
 
@@ -309,14 +311,18 @@ describe("agent", () => {
     c.slaim.store.setUserQuota("alice", 0.5); // alice's job cannot start until the agent lifts this
     await c.api("alice", "POST", "/api/jobs", job(1));
     const realStart = c.executor.startTask.bind(c.executor);
-    const moment = () => new Promise((r) => setTimeout(r, 30));
+    const gate = () => {
+      let open!: () => void;
+      return { opened: new Promise<void>((r) => (open = r)), open };
+    };
+    const [answer, session] = [gate(), gate()];
     c.executor.startTask = async (target, spec, stillWanted) => {
       if (spec.runDir === dir("2-0", 2, "bob")) {
-        const sent = await realStart(target, spec, stillWanted); // sent at once; the answer takes a moment
-        await moment();
+        const sent = await realStart(target, spec, stillWanted); // sent at once; the answer takes its time
+        await answer.opened;
         return sent;
       }
-      await moment(); // waits for a free session to the worker
+      await session.opened; // waits for a free session to the worker
       return realStart(target, spec, stillWanted);
     };
     await c.api("bob", "POST", "/api/jobs", job(1)); // task 2: its start command is sent
@@ -325,9 +331,12 @@ describe("agent", () => {
     c.slaim.policy.settingsChanged();
     await c.api("alice", "POST", "/api/requests", { text: "please lift my quota" });
 
-    await new Promise((r) => setTimeout(r, 5));
-    expect(model.doGenerateCalls).toHaveLength(1);
-    await c.slaim.stop(); // the agent is still thinking; must not close the database under the start
+    await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));
+    const stopped = c.slaim.stop(); // the agent is still thinking; must not close the database under the start
+    session.open();
+    await vi.waitFor(() => expect(c.slaim.store.listAgentRuns({ limit: 10 })).toMatchObject([{ error: INTERRUPTED }]));
+    answer.open();
+    await stopped;
 
     const steps = [call(["set_user_quota", { user: "alice", maxCores: null, reason: "lift the limit" }]), say("Lifted.")];
     const again = testCluster({ dataDir: c.dataDir, executor: c.executor, model: scripted(...steps) });

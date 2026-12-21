@@ -5,6 +5,7 @@ import { withQuery } from "../api/client.ts";
 import { POLL, useApiQuery, usePagedQuery } from "../api/hooks.ts";
 import type { ClusterSummary, Job, JobCounts, Machine, User } from "../api/types.ts";
 import { Page, StateChip } from "../components/bits.tsx";
+import { AwaitsReply } from "../components/Conversation.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
@@ -133,7 +134,7 @@ export function Jobs({ me }: { me: User }) {
           rowKey={(j) => j.id}
           empty="No jobs match."
           columns={[
-            { header: "Job", title: true, nowrap: true, cell: (j) => <Link href={`/jobs/${j.id}`}>#{j.id}</Link> },
+            { header: "Job", title: true, nowrap: true, cell: (j) => <><Link href={`/jobs/${j.id}`}>#{j.id}</Link>{j.awaitingReply && <> <AwaitsReply /></>}</> },
             {
               header: "Intent",
               ellipsis: "40%",

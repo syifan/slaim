@@ -1,6 +1,7 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
+import { Route } from "wouter";
 import type { AgentRequest, AgentRun, AgentRunDetail, AgentStatus } from "../api/types.ts";
 import { fakeFetch, renderApp } from "../test/render.tsx";
 import { Agent } from "./Agent.tsx";
@@ -15,12 +16,14 @@ const run = (id: number, change: Partial<AgentRun> = {}): AgentRun => ({
 const detail = (change: Partial<AgentRunDetail> = {}): AgentRunDetail => ({ ...run(3), instructions: "You are the policy agent", prompt: `## Events ${"x".repeat(5000)}`, steps: [], ...change });
 const alice = { login: "alice", isAdmin: false, quotaCores: null, createdAt: 0 };
 const well: AgentStatus = { enabled: true, failing: null };
+const noQuestions = { "GET /api/requests?user=alice&awaitingReply=true&limit=1000": { body: [] as AgentRequest[] }, "GET /api/jobs?user=alice&awaitingReply=true&limit=1000": { body: [] as unknown[] } };
 
 test("the page lists the runs, each linked to its own page, and says nothing of failures when there are none", async () => {
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: well },
     "GET /api/requests?limit=50": { body: [] },
     "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [run(3, { attempt: 2, summary: null, error: "provider down" }), run(2)], total: 45 },
   }));
@@ -38,6 +41,7 @@ test("the runs about one job can be opened by address, and all shown again", asy
     "GET /api/agent/status": { body: well },
     "GET /api/requests?limit=50": { body: [] },
     "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?job=7&limit=20": { body: [run(3)] },
     "GET /api/agent/runs?limit=20": { body: [run(4), run(3)] },
@@ -55,6 +59,7 @@ test("a failing agent is reported, with since when and the next attempt", async 
     "GET /api/agent/status": { body: { enabled: true, failing: { since: 1_800_000_000_000, attempts: 4, error: "401 wrong key", nextAttemptAt: 1_800_000_600_000 } } satisfies AgentStatus },
     "GET /api/requests?limit=50": { body: [] },
     "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [] },
   }));
@@ -105,6 +110,7 @@ test("whether the agent is failing is not passed over when it cannot be read; wh
     "GET /api/agent/status": failed,
     "GET /api/requests?limit=50": { body: [] },
     "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [] },
   };
@@ -128,6 +134,7 @@ test("the agent's own status decides whether it is on; what the rest of the site
     "GET /api/agent/status": failing,
     "GET /api/requests?limit=50": { body: [] },
     "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    ...noQuestions,
     "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [] },
   });
@@ -198,7 +205,7 @@ test("a job the agent holds shows the reason, and the decisions behind it", asyn
 });
 
 const request = (id: number, user: string, over: Partial<AgentRequest> = {}): AgentRequest =>
-  ({ id, user, text: `wish ${id}`, status: "lasting", resolution: "kept", runId: 1, createdAt: 1, resolvedAt: 1, endsAt: null, endedAt: null, endReason: null, ...over });
+  ({ id, user, text: `wish ${id}`, status: "lasting", resolution: "kept", runId: 1, createdAt: 1, resolvedAt: 1, endsAt: null, endedAt: null, endReason: null, messages: 0, awaitingReply: false, ...over });
 
 test("requests in force can be withdrawn, after asking: one's own, and by admins all", async () => {
   const withdrawn = vi.fn();
@@ -206,6 +213,7 @@ test("requests in force can be withdrawn, after asking: one's own, and by admins
     "GET /api/agent/status": { body: well },
     "GET /api/requests?limit=50": { body: [request(3, "alice", { status: "open", resolution: null })] },
     "GET /api/requests?status=lasting&limit=1000": { body: [request(1, "Alice"), request(2, "bob", { endsAt: 1_800_000_000_000 })] },
+    ...noQuestions,
     "GET /api/agent/wakeups": { body: [{ id: 1, at: 1_800_000_000_000, note: "m1 is free again", reason: "request 1", status: "pending", runId: 4, createdAt: 1 }] },
     "GET /api/agent/runs?limit=20": { body: [] },
     "POST /api/requests/1/withdraw": { body: request(1, "alice", { status: "withdrawn" }) },
@@ -222,4 +230,27 @@ test("requests in force can be withdrawn, after asking: one's own, and by admins
   unmount();
   renderApp(<Agent me={{ ...alice, login: "root", isAdmin: true }} agentEnabled />, "/agent");
   expect(await screen.findByRole("button", { name: "Withdraw request 2" })).toBeTruthy();
+});
+
+test("what awaits the reader's reply is listed first, marked in the tables, and a new request opens its conversation", async () => {
+  const asked = request(3, "alice", { status: "open", resolution: null, messages: 1, awaitingReply: true });
+  vi.stubGlobal("fetch", fakeFetch({
+    "GET /api/agent/status": { body: well },
+    "GET /api/requests?limit=50": { body: [asked, request(2, "bob")] },
+    "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    "GET /api/agent/wakeups": { body: [] },
+    "GET /api/agent/runs?limit=20": { body: [] },
+    "GET /api/requests?user=alice&awaitingReply=true&limit=1000": { body: [asked] },
+    "GET /api/jobs?user=alice&awaitingReply=true&limit=1000": { body: [{ ...jobRoute.body, awaitingReply: true }] },
+    "POST /api/requests": { status: 201, body: request(4, "alice", { status: "open" }) },
+  }));
+  renderApp(<><Agent me={alice} agentEnabled /><Route path="/agent/requests/:id">{({ id }) => <p>conversation of {id}</p>}</Route></>, "/agent");
+  const waiting = within((await screen.findByRole("heading", { name: "Waiting for your reply" })).closest("section") as HTMLElement);
+  expect((await waiting.findByRole("link", { name: "Request #3" })).getAttribute("href")).toBe("/agent/requests/3");
+  expect((await waiting.findByRole("link", { name: "Job #7" })).getAttribute("href")).toBe("/jobs/7");
+  expect((await screen.findByRole("link", { name: "#2" })).getAttribute("href")).toBe("/agent/requests/2");
+  expect(screen.getAllByText("waits for a reply")).toHaveLength(1);
+  await userEvent.type(screen.getByLabelText("Request"), "keep off m1");
+  await userEvent.click(screen.getByRole("button", { name: "Submit request" }));
+  expect(await screen.findByText("conversation of 4")).toBeTruthy();
 });

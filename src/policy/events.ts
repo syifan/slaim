@@ -9,6 +9,10 @@ export type PolicyEvent =
   | { type: "reservation_expired"; reservationId: number; machine: string; user: string }
   | { type: "job_waiting_long"; jobId: number }
   | { type: "request_ended"; requestId: number; user: string }
+  // `user` is whose job or request it is. The text is in the conversation.
+  | { type: "message_posted"; messageId: number; user: string; requestId: number }
+  | { type: "message_posted"; messageId: number; user: string; jobId: number }
+  | { type: "machine_note_changed"; machine: string }
   | { type: "wakeup_due"; wakeupId: number; at: number; note: string };
 
 /**
@@ -27,6 +31,8 @@ export function wakesAgent(event: PolicyEvent): boolean {
     case "job_submitted":
     case "request_ended":
     case "wakeup_due":
+    case "message_posted":
+    case "machine_note_changed":
       return true;
     case "task_finished":
       return event.exitCode !== 0 && event.firstFailureOfJob;
@@ -36,10 +42,10 @@ export function wakesAgent(event: PolicyEvent): boolean {
 /**
  * Whether an event that comes while the agent is off waits for it to be
  * turned on. A change of the rules does, as the agent's decisions apply again
- * then. Open requests and undecided jobs are handed over again anyway.
+ * then, and so does a message. Open requests and undecided jobs are handed over again anyway.
  */
 export const outlastsOff = (event: PolicyEvent): boolean =>
-  ["policy_changed", "request_ended", "wakeup_due", "reservation_expired"].includes(event.type);
+  ["policy_changed", "request_ended", "wakeup_due", "reservation_expired", "message_posted", "machine_note_changed"].includes(event.type);
 
 /** The event with its free text redacted; what it is and whom it is about stay as they are. */
 export function redactEvent(event: PolicyEvent, redact: Redact): PolicyEvent {

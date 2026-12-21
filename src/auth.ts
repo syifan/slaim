@@ -41,7 +41,8 @@ export class Auth {
     this.fetch = fetch;
   }
 
-  authenticate(token: string): User | undefined {
+  /** Whose token it is, and which. */
+  authenticate(token: string): ReturnType<Store["useToken"]> {
     return this.store.useToken(hashToken(token));
   }
 

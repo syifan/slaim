@@ -21,6 +21,7 @@ test("the website's API types match the server's", () => {
   expectTypeOf<Web.Policy>().toEqualTypeOf<Db.Policy>();
   expectTypeOf<Web.Reservation>().toEqualTypeOf<Db.ReservationRow>();
   expectTypeOf<Web.AgentRequest>().toEqualTypeOf<Db.Request>();
+  expectTypeOf<Web.Message>().toEqualTypeOf<Db.Message>();
   expectTypeOf<Web.Wakeup>().toEqualTypeOf<Db.Wakeup>();
   expectTypeOf<Web.AgentChange>().toEqualTypeOf<Db.AgentLogEntry>();
   expectTypeOf<Web.AgentRun>().toEqualTypeOf<Db.AgentRun>();

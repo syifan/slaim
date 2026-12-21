@@ -4,6 +4,7 @@ import { Link } from "wouter";
 import { withQuery } from "../api/client.ts";
 import { POLL, useApiQuery } from "../api/hooks.ts";
 import type { Attention, ClusterSummary, Machine, UsageSample, UserUsage } from "../api/types.ts";
+import { requestPath } from "../components/agent.tsx";
 import { QueryError } from "../components/bits.tsx";
 import { StackedArea, type Series } from "../components/charts.tsx";
 import { DataTable } from "../components/DataTable.tsx";
@@ -21,7 +22,7 @@ const percent = (part: number, whole: number) => (whole > 0 ? Math.round((part /
 function heatState(m: Machine): { state: "down" | "draining" | "idle"; step: number } {
   if (m.status !== "ready") return { state: "down", step: 0 };
   const busy = m.capacity.cores > 0 ? m.usedCores / m.capacity.cores : 0;
-  return { state: m.draining ? "draining" : "idle", step: Math.min(5, Math.floor(busy * 5) + 1) };
+  return { state: m.draining || m.paused ? "draining" : "idle", step: Math.min(5, Math.floor(busy * 5) + 1) };
 }
 
 /** What most machines of a group are: "256 cores, 1.0 TB, 8 GPUs". */
@@ -54,9 +55,9 @@ function Heatmap({ machines }: { machines: Machine[] }) {
               const { state, step } = heatState(m);
               const what =
                 state === "down" ? `${m.status}${m.error ? `: ${m.error}` : ""}`
-                : `${cores(m.usedCores)} of ${cores(m.capacity.cores)} cores, ${plural(m.runningTasks, "task")}${m.draining ? ", draining" : ""}`;
+                : `${cores(m.usedCores)} of ${cores(m.capacity.cores)} cores, ${plural(m.runningTasks, "task")}${m.draining ? ", draining" : ""}${m.paused ? `, paused by the policy agent: ${m.paused.reason}` : ""}`;
               return (
-                <Tooltip key={m.name} label={`${m.name}: ${what}`} withinPortal openDelay={100}>
+                <Tooltip key={m.name} label={`${m.name}: ${what}${m.note ? `. Note: ${m.note}` : ""}`} multiline maw={360} withinPortal openDelay={100}>
                   <Link
                     href={withQuery("/machines", { q: m.name })}
                     aria-label={`${m.name}: ${what}`}
@@ -75,7 +76,7 @@ function Heatmap({ machines }: { machines: Machine[] }) {
           <i style={{ background: "var(--s-paper)", boxShadow: "inset 0 0 0 1.5px var(--s-fail)" }} /> unreachable or error
         </span>
         <span style={{ marginLeft: 10, display: "inline-flex", gap: 6, alignItems: "center" }}>
-          <i style={{ background: "repeating-linear-gradient(135deg, var(--s-warn) 0 2px, var(--s-paper) 2px 4px)" }} /> draining
+          <i style={{ background: "repeating-linear-gradient(135deg, var(--s-warn) 0 2px, var(--s-paper) 2px 4px)" }} /> draining or paused
         </span>
       </div>
     </div>
@@ -99,9 +100,9 @@ function agentAction(a: Extract<Attention, { kind: "agent" }>): React.ReactNode 
       return <>Policy agent lets {job} start on {Array.isArray(d.machines) ? names(d.machines) : "any machine"}</>;
     }
     case "resolve_request":
-      return `Policy agent answered request #${String(d.requestId)}`;
+      return <>Policy agent answered <Link href={requestPath(Number(d.requestId))}>request #{String(d.requestId)}</Link></>;
     case "end_request":
-      return `Policy agent ended request #${String(d.requestId)}`;
+      return <>Policy agent ended <Link href={requestPath(Number(d.requestId))}>request #{String(d.requestId)}</Link></>;
     case "schedule_wakeup":
     case "cancel_wakeup":
       return `Policy agent ${a.action === "schedule_wakeup" ? "scheduled" : "cancelled"} a wake-up`;
@@ -111,6 +112,11 @@ function agentAction(a: Extract<Attention, { kind: "agent" }>): React.ReactNode 
       return `Policy agent reserved ${String(d.machine)} for ${String(d.user)}`;
     case "cancel_reservation":
       return `Policy agent cancelled reservation ${String(d.reservationId)}`;
+    case "set_machine_note":
+      return `Policy agent changed the note on ${String(d.machine)}`;
+    case "pause_machine":
+    case "resume_machine":
+      return `Policy agent ${a.action === "pause_machine" ? "paused" : "resumed"} ${String(d.machine)}`;
     case "set_machine_preference":
       return `Policy agent set the preference of ${String(d.machine)}`;
     default:
@@ -149,7 +155,7 @@ function AttentionItem({ item, machines }: { item: Attention; machines: Machine[
     title = <><Link href={`/jobs/${item.jobId}`}>Job #{item.jobId}</Link> has waited {duration(Date.now() - item.since)}</>;
     // What even the smallest task needs against the most any single machine has free.
     const least = item.taskResources.min;
-    const free = machines.filter((m) => m.status === "ready" && !m.draining);
+    const free = machines.filter((m) => m.status === "ready" && !m.draining && !m.paused);
     const most = (of: (m: Machine) => number) => Math.max(0, ...free.map(of));
     const short =
       least.gpus > 0 && most((m) => m.capacity.gpus - m.usedGpus) < least.gpus ? `the most free on any machine is ${plural(most((m) => m.capacity.gpus - m.usedGpus), "GPU")}`

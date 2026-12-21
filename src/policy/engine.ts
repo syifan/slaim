@@ -126,11 +126,11 @@ export class PolicyEngine {
     return this.running && !this.pause ? new Promise((resolve) => this.whenIdle.push(resolve)) : Promise.resolve();
   }
 
-  /** Hands over what the agent has to answer, whatever became of its events: open requests, some from while it was off, and undecided jobs. */
+  /** Hands over what the agent has to answer, whatever became of its events: open requests, some from while it was off, but not those that await a reply; and undecided jobs. */
   private handOver(): void {
     this.store.transaction(() => {
       for (const j of this.store.undecidedJobs()) this.emit({ type: "job_submitted", jobId: j.id, user: j.user, intent: j.intent });
-      for (const r of this.store.openRequests()) this.emit({ type: "request_submitted", requestId: r.id, user: r.user, text: r.text });
+      for (const r of this.store.openRequests()) if (!r.awaitingReply) this.emit({ type: "request_submitted", requestId: r.id, user: r.user, text: r.text });
     });
   }
 

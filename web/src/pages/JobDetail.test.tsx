@@ -11,7 +11,7 @@ const me: User = { login: "me", isAdmin: false, quotaCores: null, createdAt: 0 }
 const one = { cores: 1, memoryMb: 512, gpus: 0, diskMb: 0 };
 const job = (counts: Job["taskCounts"], name = "sweep"): Job => ({
   id: 1, user: "me", name, state: "running", intent: "", priority: 0, taskResources: { min: one, max: one }, coresInUse: counts.running ?? 0, os: null, arch: null, labels: [],
-  held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, agentHold: null, machines: null, machinesReason: null, createdAt: 1, taskCounts: counts,
+  held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, agentHold: null, machines: null, machinesReason: null, messages: 0, awaitingReply: false, createdAt: 1, taskCounts: counts,
 });
 const task = (id: number, change: Partial<Task>): Task => ({
   id, jobId: 1, idx: id, command: `./sim ${id}`, env: {}, fingerprint: "./sim", commandKey: `key${id}`, ...one, state: "pending", machine: null, attempt: 0,

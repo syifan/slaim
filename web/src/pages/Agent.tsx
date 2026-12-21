@@ -1,15 +1,16 @@
 import { Button, CloseButton, Group, Stack, Text, Textarea } from "@mantine/core";
 import { useState } from "react";
-import { Link } from "wouter";
+import { Link, useLocation } from "wouter";
 import { api, withQuery } from "../api/client.ts";
 import { useAction, useApiQuery, usePagedQuery } from "../api/hooks.ts";
-import type { AgentRequest, AgentRun, AgentStatus, User, Wakeup } from "../api/types.ts";
-import { Failing, runPath, RunState, WokenBy } from "../components/agent.tsx";
+import type { AgentRequest, AgentRun, AgentStatus, Job, User, Wakeup } from "../api/types.ts";
+import { Failing, requestPath, runPath, RunState, WokenBy } from "../components/agent.tsx";
 import { Notice, Page, QueryError, Section, StateChip } from "../components/bits.tsx";
-import { confirmDestructive } from "../components/confirm.tsx";
+import { AwaitsReply } from "../components/Conversation.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { Pager, useLastPageAtMost } from "../components/marks.tsx";
-import { count, sameUser, when } from "../format.ts";
+import { Withdraw } from "../components/Withdraw.tsx";
+import { count, when } from "../format.ts";
 import { pageOf, useQueryParams } from "../useQueryParams.ts";
 
 const RUNS = "/api/agent/runs";
@@ -53,31 +54,26 @@ function Runs() {
   );
 }
 
-/** Takes back an open or lasting request after asking; nothing for others, or for somebody else's. */
-function Withdraw({ request: r, me }: { request: AgentRequest; me: User }) {
-  const withdraw = useAction({
-    run: () => api<AgentRequest>("POST", `${REQUESTS}/${r.id}/withdraw`),
-    success: `Request #${r.id} withdrawn`,
-    invalidates: [REQUESTS, RUNS],
-  });
-  if ((r.status !== "open" && r.status !== "lasting") || !(me.isAdmin || sameUser(r.user, me.login))) return null;
+const RequestText = ({ request: r }: { request: AgentRequest }) => <><Link href={requestPath(r.id)}>#{r.id}</Link> {r.text}{r.awaitingReply && <> <AwaitsReply /></>}</>;
+
+/** The reader's jobs and requests whose conversation ends with a question of the agent; nothing if there are none. */
+function WaitingForYou({ me }: { me: User }) {
+  const asked = { user: me.login, awaitingReply: true, limit: 1000 };
+  const requests = useApiQuery<AgentRequest[]>(withQuery(REQUESTS, asked));
+  const jobs = useApiQuery<Job[]>(withQuery("/api/jobs", asked));
+  const items = [
+    ...(requests.data ?? []).map((r) => ({ href: requestPath(r.id), name: `Request #${r.id}`, text: r.text })),
+    ...(jobs.data ?? []).map((j) => ({ href: `/jobs/${j.id}`, name: `Job #${j.id}`, text: j.intent || j.name })),
+  ];
+  const broken = requests.error ? requests : jobs.error ? jobs : null;
+  if (items.length === 0 && !broken) return null;
   return (
-    <Button
-      variant="default"
-      size="compact-sm"
-      aria-label={`Withdraw request ${r.id}`}
-      loading={withdraw.isPending}
-      onClick={() =>
-        confirmDestructive({
-          title: `Withdraw request #${r.id}`,
-          message: "It no longer counts, at once. What the policy agent had set because of it stays until the agent reviews it in its next run, which may take a while, or until the agent is on again. To have the request back, ask again.",
-          confirmLabel: "Withdraw",
-          onConfirm: () => withdraw.mutate(),
-        })
-      }
-    >
-      Withdraw
-    </Button>
+    <Section title="Waiting for your reply" hint={items.length > 0 && "The agent has a question about these."}>
+      <QueryError error={broken?.error ?? null} updatedAt={broken?.dataUpdatedAt} />
+      <div className="rule-list">
+        {items.map((i) => <div key={i.href}><Link href={i.href}>{i.name}</Link> <span className="muted">{i.text}</span></div>)}
+      </div>
+    </Section>
   );
 }
 
@@ -92,7 +88,7 @@ function Lasting({ me }: { me: User }) {
         rowKey={(r) => r.id}
         empty="None."
         columns={[
-          { header: "Request", title: true, cell: (r) => <>#{r.id} {r.text}</> },
+          { header: "Request", title: true, cell: (r) => <RequestText request={r} /> },
           { header: "User", cell: (r) => r.user },
           { header: "Agent's answer", cell: (r) => r.resolution },
           { header: "Since", nowrap: true, cell: (r) => when(r.resolvedAt) },
@@ -131,6 +127,7 @@ export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean })
   const { enabled, failing } = status.data ?? { enabled: agentEnabled, failing: null };
   const requests = useApiQuery<AgentRequest[]>(`${REQUESTS}?limit=50`);
   const [text, setText] = useState("");
+  const [, goTo] = useLocation();
   const submit = useAction({
     run: (request: string) => api<AgentRequest>("POST", REQUESTS, { text: request }),
     success: "Request submitted",
@@ -144,7 +141,7 @@ export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean })
         <>
           {failing && <Failing failing={failing} />}
           <Text size="sm" c="dimmed">
-            The agent reads the admins' policies, requests and the intents of jobs, and decides which jobs may start, when and on which machines. Every new job waits for it. The scheduler then places the tasks.
+            The agent reads the admins' policies and notes on machines, requests, the intents of jobs and what is said about them later, and decides which jobs may start, when and on which machines. Every new job waits for it. The scheduler then places the tasks.
           </Text>
         </>
       ) : (
@@ -153,8 +150,10 @@ export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean })
         </Notice>
       )}
 
-      <Section title="Ask the agent" hint="Say what you need in plain language.">
-        <form onSubmit={(e) => (e.preventDefault(), submit.mutate(text.trim(), { onSuccess: () => setText("") }))}>
+      <WaitingForYou me={me} />
+
+      <Section title="Ask the agent" hint="Say what you need in plain language. What is about one job you can also write on the job's page.">
+        <form onSubmit={(e) => (e.preventDefault(), submit.mutate(text.trim(), { onSuccess: (r) => goTo(requestPath(r.id)) }))}>
           <Stack gap="xs" align="flex-start">
             <Textarea
               w="100%"
@@ -164,6 +163,7 @@ export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean })
               minRows={2}
               maxLength={4000}
               value={text}
+              readOnly={submit.isPending}
               onChange={(e) => setText(e.currentTarget.value)}
             />
             <Button type="submit" disabled={!text.trim()} loading={submit.isPending}>Submit request</Button>
@@ -181,7 +181,7 @@ export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean })
           rowKey={(r) => r.id}
           empty="No requests yet."
           columns={[
-            { header: "Request", title: true, cell: (r) => <>#{r.id} {r.text}</> },
+            { header: "Request", title: true, cell: (r) => <RequestText request={r} /> },
             { header: "User", cell: (r) => r.user },
             { header: "Status", cell: (r) => <StateChip state={r.status} /> },
             { header: "Agent's answer", cell: (r) => [r.resolution, r.endReason && `Over: ${r.endReason}`].filter(Boolean).join(" ") },
