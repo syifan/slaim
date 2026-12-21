@@ -332,7 +332,7 @@ The Admin page, for admins only:
 | Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings, monitor settings, SSH defaults, the global note, and a machine's SSH settings and note. Changes of users are not recorded, nor the agent's: its changes of notes are in its runs. |
 
 The policy agent cannot change these settings, apart from the scheduler
-parameters.
+parameters and, on an admin's word, the global note.
 
 ## How tasks run
 

@@ -166,7 +166,8 @@ function prompt(store: Store, events: AgentEvent[], about: Concerned): string {
     ...earlierAttempts(store, events),
     "## Global note",
     "The admins' word about the whole cluster.",
-    about.globalNote.trim() || "(none)",
+    // As it is stored: what `replaces` must match.
+    about.globalNote || "(none)",
     "",
     "## Cluster state",
     JSON.stringify(snapshot(store, about), null, 1),

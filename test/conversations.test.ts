@@ -1156,6 +1156,55 @@ describe("a machine's earlier note", () => {
   });
 });
 
+describe("a note that the agent writes on an admin's word", () => {
+  const setMachine = (because: object, note = "only at night"): Call => ["set_machine_note", { machine: "m1", replaces: null, note, because, reason: "x" }];
+  const setGlobal = (because: object, note = "m1 only at night", replaces: string | null = null): Call => ["set_global_note", { replaces, note, because, reason: "x" }];
+  const NEWER = expect.stringContaining("that this run was not given");
+
+  it("is not written if the admin said more there while the model thought, though the note is as it was", async () => {
+    const answers: (Answer | (() => Promise<Answer>))[] = [
+      async () => (await c.api("admin", "POST", "/api/sessions/1/messages", { text: "no, forget it: m1 is fine all day" }), call(setMachine({ messageId: 1 }), setGlobal({ sessionId: 1 }))),
+      say("Left."), say("Seen."),
+    ];
+    const model = scripted();
+    model.doGenerate = async () => {
+      const next = answers.shift()!;
+      return typeof next === "function" ? next() : next;
+    };
+    const c: TestCluster = testCluster({ model });
+    await c.addMachine("m1");
+    await ask(c, "m1 is usable at night only", "admin"); // session 1, message 1; the correction is 2
+    expect(outputs(c, 1)).toEqual([{ ok: false, error: NEWER }, { ok: false, error: NEWER }]);
+    expect([(await get(c, "/api/machines"))[0].note, (await get(c, "/api/note")).note]).toEqual(["", ""]);
+    expect(run(c, 2).events).toMatchObject([{ type: "message_posted", messageId: 2 }]);
+  });
+
+  it("is not written while a question of the agent's waits there, but on the global note's word", async () => {
+    const c = testCluster({
+      model: scripted(
+        call(question(1, "From when?")), call(setMachine({ messageId: 1 }), setGlobal({ messageId: 1 }), setMachine({ globalNote: true }, "for the class")), say("Asked."),
+        call(setGlobal({ messageId: 3 }, "m1 only from 8 pm", "m1 is for the class")), say("Noted."),
+      ),
+    });
+    await c.addMachine("m1");
+    c.slaim.store.setGlobalNote("m1 is for the class");
+    await ask(c, "m1 is usable at night only", "admin"); // session 1, message 1; the question is 2
+    const WAITS = { ok: false, error: "your question there still waits for a reply" };
+    expect(run(c, 1).steps[1]!.toolCalls.map((x) => x.output)).toEqual([WAITS, WAITS, expect.objectContaining({ ok: true, note: "for the class" })]);
+    await write(c, 1, "from 8 pm", "admin"); // 3
+    expect(outputs(c, 2)).toMatchObject([{ ok: true, note: "m1 only from 8 pm" }]);
+  });
+
+  it("is stored as the website stores it: trimmed, and empty if it is only white space", async () => {
+    const c = testCluster({ model: scripted(call(setMachine({ messageId: 1 }, " only from 8 pm\n"), setGlobal({ messageId: 1 }, "  ", "m2 is free")), say("Done.")) });
+    await c.addMachine("m1");
+    c.slaim.store.setGlobalNote("m2 is free");
+    await ask(c, "tidy up the notes", "admin");
+    expect(outputs(c, 1)).toMatchObject([{ ok: true, note: "only from 8 pm" }, { ok: true, note: "", noteBefore: "m2 is free" }]);
+    expect([(await get(c, "/api/machines"))[0].note, (await get(c, "/api/note")).note]).toEqual(["only from 8 pm", ""]);
+  });
+});
+
 describe("a paused machine", () => {
   const pause: Call = ["pause_machine", { machine: "m1", reason: "note of m1" }];
   const resume: Call = ["resume_machine", { machine: "m1", reason: "note of m1" }];

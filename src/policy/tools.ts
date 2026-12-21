@@ -641,7 +641,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         }),
     }),
     set_machine_note: tool({
-      description: "Replace a machine's note, or remove it with null. It is the admins' word and every user sees it: only for what an admin said about this machine, which you name: a message an admin wrote, a standalone session an admin started that still counts, or the global note. Only in place of the note as this run was shown it: if it has changed since, call query_state first.",
+      description: "Replace a machine's note, or remove it with null. It is the admins' word and every user sees it: only for what an admin said about this machine, which you name: a message an admin wrote, a standalone session an admin started that still counts, or the global note. Only in place of the note as this run was shown it: if it has changed since, call query_state first. Not while a question of yours waits for a reply in the session of that word, nor if someone has written there what this run was not given, nor before you have been shown all that was said there.",
       inputSchema: z.object({
         machine: z.string(),
         replaces: z.string().nullable().describe("The note you replace, exactly as you were shown it; null if it has none."),
@@ -653,11 +653,13 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         change("set_machine_note", reason, () => {
           const before = store.getMachine(machine)?.note;
           if (before === undefined) return `no machine ${machine}`;
-          const refused = checkAdmin(because);
+          // The admin's word, as for any change that is grounded: what this run was not given there may correct it.
+          const refused = checkAdmin(because) ?? groundUnsettled(because);
           if (refused) return refused;
           // An admin may have changed it after the run was shown it, e.g. while the model thought.
           if (redact(before) !== (replaces ?? "") || !about.notes.has(noteKey(machine, before))) return "the note was changed meanwhile: look at it again";
-          const note = text === null ? "" : redact(text);
+          // As the website stores it.
+          const note = text === null ? "" : redact(text.trim());
           store.updateMachine(machine, { note });
           about.notes.add(noteKey(machine, note));
           return { machine, note, noteBefore: redact(before), because };
@@ -665,7 +667,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     }),
     set_global_note: tool({
       description:
-        "Replace the global note, or remove it with null. It is the admins' word about the whole cluster, every user sees it, and every run is given it: only for what an admin said, which you name: a message an admin wrote, or a standalone session an admin started that still counts. Only in place of the note as this run was shown it: if it has changed since, call query_state first. Keep what still holds; what is about one machine goes in its note.",
+        "Replace the global note, or remove it with null. It is the admins' word about the whole cluster, every user sees it, and every run is given it: only for what an admin said, which you name: a message an admin wrote, or a standalone session an admin started that still counts. Only in place of the note as this run was shown it: if it has changed since, call query_state first. Not while a question of yours waits for a reply in the session of that word, nor if someone has written there what this run was not given, nor before you have been shown all that was said there. Keep what still holds; what is about one machine goes in its note.",
       inputSchema: z.object({
         replaces: z.string().nullable().describe("The note you replace, exactly as you were shown it; null if there is none."),
         note: z.string().min(1).max(8000).nullable(),
@@ -675,12 +677,12 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       execute: async ({ replaces, note: text, because, reason }) =>
         change("set_global_note", reason, () => {
           if ("globalNote" in because) return "the global note is no ground for changing itself: name what an admin said";
-          const refused = checkAdmin(because);
+          const refused = checkAdmin(because) ?? groundUnsettled(because);
           if (refused) return refused;
           const before = store.getGlobalNote();
           // An admin may have changed it after the run was shown it, e.g. while the model thought.
           if (redact(before) !== (replaces ?? "") || !about.notes.has(noteKey(null, before))) return "the global note was changed meanwhile: look at it again (query_state)";
-          const note = text === null ? "" : redact(text);
+          const note = text === null ? "" : redact(text.trim());
           store.setGlobalNote(note);
           about.notes.add(noteKey(null, note));
           return { note, noteBefore: redact(before), because };
