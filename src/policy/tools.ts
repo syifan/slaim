@@ -1,8 +1,8 @@
 import { tool } from "ai";
 import { z } from "zod";
-import { TASK_STATES, UNFINISHED_STATES, limits, userKey, type JobSummary, type Machine, type Message, type Session, type Store } from "../db.ts";
+import { TASK_STATES, UNFINISHED_STATES, admits, limits, userKey, type JobSummary, type Machine, type Message, type Session, type Store } from "../db.ts";
 import { WEEKDAYS, headTimeZone, isTimeOfDay, nextDue, type Repeat } from "../recurrence.ts";
-import { matches, type Resources } from "../scheduler.ts";
+import { matches } from "../scheduler.ts";
 import { cancelJob, type PolicyEvent } from "./events.ts";
 import type { Redact } from "./redact.ts";
 
@@ -69,7 +69,7 @@ export const sessionState = (store: Store, s: Session, about?: Concerned) => ({
 /**
  * The state shows this many machines whose queues hold a job's tasks, and of
  * a machine's queue this many jobs; the rest is counted. That keeps the state
- * small with many jobs over many machines; query_machine shows a whole queue.
+ * small with many jobs over many machines; query_machine shows a queue in its order.
  */
 const SHOWN_PLACES = 5;
 
@@ -148,10 +148,10 @@ function concernedJob(store: Store, j: JobSummary, about: Concerned) {
   return { ...jobState(j), name: LEFT_OUT, intent: LEFT_OUT };
 }
 
-/** What tasks of a job may use of a machine at most: its size, with free disk for disk. */
-const size = (m: Machine): Resources => {
+/** What tasks of a job may use of a machine at most: its size with its caps, and its free disk of the moment. */
+const size = (m: Machine) => {
   const l = limits(m);
-  return { ...l, memoryMb: Math.round(l.memoryMb), diskMb: Math.round(l.diskMb) };
+  return { cores: l.cores, memoryMb: Math.round(l.memoryMb), gpus: l.gpus, freeDiskMb: Math.round(l.diskMb) };
 };
 
 const wakeupState = (w: { id: number; at: number; repeat: Repeat | null; note: string; reason: string }) => ({
@@ -217,7 +217,7 @@ export function snapshot(store: Store, about: Concerned = concernedWith()) {
         runningTasks: here.length,
         coresInUse: here.reduce((n, t) => n + t.cores, 0),
         measuredLoad: m.load1,
-        /** Its pending tasks, by job, the job first that has waited longest; query_machine shows them all. */
+        /** Its pending tasks, by job, the job first that has waited longest; query_machine shows them in their order. */
         queue: queue
           ? {
               tasks: queue.tasks,
@@ -504,12 +504,15 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       },
     }),
     query_machine: tool({
-      description: `One machine's queue in its order, as runs of tasks of one job that follow each other (their indices, what each declares at most, since when they wait), the first ${QUEUE_RUNS} runs; and its running tasks by job.`,
-      inputSchema: z.object({ machine: z.string() }),
-      execute: async ({ machine: name }) => {
+      description: `One machine's queue in its order, as runs of tasks of one job that follow each other (their indices, what each declares at most, since when they wait), ${QUEUE_RUNS} runs at a time; and its running tasks by job. If more follow, the answer says how many tasks (tasksNotShown) and gives next: call again with after set to it for the runs that follow. A task keeps its position while it waits, so a later call shows tasks added at the end meanwhile, but not those moved to the front, and no longer those that left the queue.`,
+      inputSchema: z.object({
+        machine: z.string(),
+        after: z.number().int().optional().describe("Go on from an earlier answer: its next."),
+      }),
+      execute: async ({ machine: name, after }) => {
         const m = store.getMachine(name);
         if (!m) return fail(`no machine ${name}`);
-        const { runs, tasksNotShown } = store.queueOrder(name, QUEUE_RUNS);
+        const { tasks, runs, tasksNotShown, next } = store.queueOrder(name, QUEUE_RUNS, after);
         const running = Map.groupBy(store.runningTasks(name), (t) => t.jobId);
         return {
           machine: name,
@@ -517,15 +520,16 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           ...size(m),
           measuredLoad: m.load1,
           freeMemoryMb: m.freeMemoryMb,
+          queuedTasks: tasks,
           queue: runs.map((r) => ({ ...r, since: iso(r.since) })),
-          ...(tasksNotShown ? { tasksNotShown } : {}),
+          ...(next !== null ? { tasksNotShown, next } : {}),
           running: [...running].map(([jobId, tasks]) => ({ jobId, tasks: tasks.length, cores: tasks.reduce((n, t) => n + t.cores, 0) })),
         };
       },
     }),
     enqueue: tool({
       description:
-        "Put queued tasks in machines' queues; the dispatcher starts the tasks in a machine's queue in its order as soon as they fit there, and one that fits now goes before one ahead of it that does not. Each entry takes up to count of a job's queued tasks, in submission order (within firstIndex to lastIndex, if given), to the end of the machine's queue. An entry is refused if the job's tasks could never run on the machine: another OS, architecture or labels, or more cores, memory, GPUs or disk than it has (its caps included, and its free disk); then pick another machine. Tasks that only do not fit at the moment are taken and wait. Not for a job its owner holds.",
+        "Put queued tasks in machines' queues; the dispatcher starts the tasks in a machine's queue in its order as soon as they fit there, and one that fits now goes before one ahead of it that does not. Each entry takes up to count of a job's queued tasks, in submission order (within firstIndex to lastIndex, if given), to the end of the machine's queue. An entry is refused if the job's tasks could never run on the machine: another OS, architecture or labels, or more cores, memory or GPUs than it has (its caps included); then pick another machine. Tasks that only do not fit at the moment are taken and wait, also for free disk, which counts only when a task starts. Not for a job its owner holds.",
       inputSchema: z.object({
         entries: z
           .array(
@@ -553,15 +557,16 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
             if (!job) return `no job ${jobId}`;
             if (job.cancelled) return `job ${jobId} is finished: cancelled`;
             if (job.held) return `job ${jobId} is held by its owner until they start it: you are told when they do`;
-            if (m.cores === null) return `${name} has not been probed yet: its size is not known`;
+            // Added, or its SSH settings changed: until a probe of it succeeds, what it is is not known for sure.
+            if (m.status === "unprobed" || m.cores === null) return `${name} has not been probed yet: its size is not known`;
             const wrong = mismatch(m, job);
             if (wrong) return wrong;
-            const fit = limits(m);
+            const fit = admits(m);
             const range = { jobId, firstIndex, lastIndex, fit };
             const tasks = store.enqueue({ machine: name, count, ...range });
             const tooLarge = tasks < count ? store.countTooLarge(range) : 0;
-            const { cores, memoryMb, gpus, diskMb } = size(m);
-            const has = `${name} has ${cores} cores, ${memoryMb} MB of memory, ${gpus} GPUs and ${diskMb} MB of free disk`;
+            const { cores, memoryMb, gpus } = size(m);
+            const has = `${name} has ${cores} cores, ${memoryMb} MB of memory and ${gpus} GPUs`;
             if (tasks === 0) {
               if (tooLarge) return `the queued tasks of job ${jobId} need more than ${has}`;
               const finished = unfinished(jobId);
@@ -749,7 +754,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
             days: z.array(z.enum(WEEKDAYS)).min(1).optional().describe("The weekdays; omit for every day."),
           })
           .optional(),
-        note: z.string().min(1).describe("What to do then; you will see it."),
+        note: z.string().min(1).describe('The rule it is for, with its hours, e.g. "session 3: nobody on marin-5 from 22:00 to 06:00"; you will see it.'),
         reason,
       }),
       execute: async ({ at: once, repeat: given, note: text, reason }) =>

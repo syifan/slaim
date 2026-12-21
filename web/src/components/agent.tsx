@@ -44,6 +44,8 @@ export function EventName({ event: e }: { event: PolicyEvent }) {
       return <>{finishedTasks(e)} of <JobLink id={e.jobId} />{e.machine === null ? " in the global queue" : <> on {e.machine}</>}</>;
     case "tasks_lost":
       return <>{count(e.tasks)} {e.tasks === 1 ? "task" : "tasks"} of <JobLink id={e.jobId} /> lost on {e.machine}</>;
+    case "tasks_returned":
+      return <>{count(e.tasks)} {e.tasks === 1 ? "task" : "tasks"} of <JobLink id={e.jobId} /> back in the queue of {e.machine}, which takes none now</>;
     case "machine_changed":
       return <>{e.machine} {e.status === "removed" ? "removed" : `now ${e.status}`}</>;
     case "job_waiting_long":

@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   commandKey TEXT NOT NULL,        -- names the exact command and environment
   state TEXT NOT NULL DEFAULT 'queued', -- see TaskState
   machine TEXT,                    -- pending: in whose queue; running and finished: where it ran last
-  queuePos INTEGER,                -- pending: its place in the machine's queue, the lowest first
+  queuePos INTEGER,                -- pending: its place in the machine's queue, the lowest first; running: the place it had, for a start not sent
   enqueuedAt INTEGER,              -- pending: since when
   attempt INTEGER NOT NULL DEFAULT 0,
   exitCode INTEGER,
@@ -360,7 +360,11 @@ export interface Task extends Resources {
   state: TaskState;
   /** Of a pending task the machine in whose queue it is; of a running or finished one, where it ran last. */
   machine: string | null;
-  /** Of a pending task: its place in the machine's queue, the lowest first. */
+  /**
+   * Of a pending task: its place in the machine's queue, the lowest first. A
+   * running task keeps the place it had, so that a start that is not sent
+   * puts it back there; it ends with the task.
+   */
   queuePos: number | null;
   /** Of a pending task: when it was put in the machine's queue. */
   enqueuedAt: number | null;
@@ -767,6 +771,13 @@ export function capacity(m: Machine): { cores: number; memoryMb: number; gpus: n
 
 /** The most a task may declare to run on a machine ever: its capacity, and its free disk. */
 export const limits = (m: Machine): Resources => ({ ...capacity(m), diskMb: m.freeDiskMb ?? 0 });
+
+/**
+ * What a task may declare at most to be put in a machine's queue: the
+ * machine's size, its caps included. Its free disk changes all the time, so
+ * it counts only when the task is about to start (`limits`).
+ */
+export const admits = (m: Machine): Resources => ({ ...capacity(m), diskMb: Number.MAX_SAFE_INTEGER });
 
 /**
  * Where a job's files are, on the head (under the data directory) and on
@@ -1554,31 +1565,42 @@ export class Store {
   }
 
   /**
-   * A machine's queue in its order, as runs of tasks of the same job that
-   * follow each other: at most `limit` runs, and how many tasks come after.
+   * A machine's queue in its order, as runs of tasks of one job whose indices
+   * follow each other: at most `limit` runs, from the first task after queue
+   * position `after` (from the start if not given). `tasks` counts the whole
+   * queue, `tasksNotShown` the tasks after the runs; `next`, if there are any,
+   * is the position to go on from. Positions stay with their tasks: a later
+   * call shows tasks added at the end, but not those moved to the front
+   * meanwhile, and no longer those that left the queue.
    */
-  queueOrder(machine: string, limit: number): { runs: QueueRun[]; tasksNotShown: number } {
+  queueOrder(machine: string, limit: number, after?: number): { tasks: number; runs: QueueRun[]; tasksNotShown: number; next: number | null } {
     const runs: QueueRun[] = [];
     let tasksNotShown = 0;
-    for (const t of this.all<{ jobId: number; idx: number; cores: number; memoryMb: number; gpus: number; enqueuedAt: number }>(
-      "SELECT jobId, idx, cores, memoryMb, gpus, enqueuedAt FROM tasks WHERE machine = ? AND state = 'pending' ORDER BY queuePos",
-      machine,
+    let next: number | null = null;
+    for (const t of this.all<{ jobId: number; idx: number; cores: number; memoryMb: number; gpus: number; enqueuedAt: number; queuePos: number }>(
+      "SELECT jobId, idx, cores, memoryMb, gpus, enqueuedAt, queuePos FROM tasks WHERE machine = ? AND state = 'pending' AND queuePos > ? ORDER BY queuePos",
+      machine, after ?? Number.MIN_SAFE_INTEGER,
     )) {
       const run = runs.at(-1);
-      if (run?.jobId === t.jobId && run.lastIndex < t.idx && !tasksNotShown) {
+      if (tasksNotShown) {
+        tasksNotShown++;
+      } else if (run?.jobId === t.jobId && run.lastIndex < t.idx) {
         run.tasks++;
         run.lastIndex = t.idx;
         run.cores = Math.max(run.cores, t.cores);
         run.memoryMb = Math.max(run.memoryMb, t.memoryMb);
         run.gpus = Math.max(run.gpus, t.gpus);
         run.since = Math.min(run.since, t.enqueuedAt);
-      } else if (runs.length < limit && !tasksNotShown) {
+        next = t.queuePos;
+      } else if (runs.length < limit) {
         runs.push({ jobId: t.jobId, tasks: 1, firstIndex: t.idx, lastIndex: t.idx, cores: t.cores, memoryMb: t.memoryMb, gpus: t.gpus, since: t.enqueuedAt });
+        next = t.queuePos;
       } else {
         tasksNotShown++;
       }
     }
-    return { runs, tasksNotShown };
+    const tasks = this.get<{ n: number }>("SELECT count(*) AS n FROM tasks WHERE machine = ? AND state = 'pending'", machine)!.n;
+    return { tasks, runs, tasksNotShown, next: tasksNotShown ? next : null };
   }
 
   /** The dispatcher begins to start a pending task. False if it is no longer pending. */
@@ -1586,7 +1608,7 @@ export class Store {
     return this.transaction(() => {
       const now = Date.now();
       const started = this.run(
-        "UPDATE tasks SET state = 'running', queuePos = NULL, placedAt = ?, startedAt = NULL, peakMemoryMb = NULL WHERE id = ? AND state = 'pending'",
+        "UPDATE tasks SET state = 'running', placedAt = ?, startedAt = NULL, peakMemoryMb = NULL WHERE id = ? AND state = 'pending'",
         now, id,
       ).changes > 0;
       if (started) this.run("UPDATE jobs SET waitingSince = ? WHERE id = (SELECT jobId FROM tasks WHERE id = ?)", now, id);
@@ -1606,7 +1628,7 @@ export class Store {
   /** The task exited; `stderrTail` is a text preview of the end of its stderr. */
   finishTask(id: number, exitCode: number, stderrTail: string | null = null): void {
     this.run(
-      "UPDATE tasks SET state = ?, exitCode = ?, finishedAt = ?, stderrTail = ?, errorLine = ?, failureKey = ? WHERE id = ? AND state = 'running'",
+      "UPDATE tasks SET state = ?, exitCode = ?, finishedAt = ?, stderrTail = ?, errorLine = ?, failureKey = ?, queuePos = NULL WHERE id = ? AND state = 'running'",
       exitCode === 0 ? "succeeded" : "failed", exitCode, Date.now(), stderrTail, lastLine(stderrTail),
       exitCode === 0 ? null : failureKey(exitCode, lastLine(stderrTail)), id,
     );
@@ -1626,7 +1648,7 @@ export class Store {
       if (!t || t.state !== "running" || t.attempt !== attempt.attempt) return false;
       if (opts.kill) this.addKill(t.machine!, runDir(this.getJob(t.jobId)!, t));
       this.run(
-        "UPDATE tasks SET state = 'queued', machine = NULL, enqueuedAt = NULL, attempt = attempt + 1, placedAt = NULL, startedAt = NULL WHERE id = ?",
+        "UPDATE tasks SET state = 'queued', machine = NULL, queuePos = NULL, enqueuedAt = NULL, attempt = attempt + 1, placedAt = NULL, startedAt = NULL WHERE id = ?",
         t.id,
       );
       return true;
@@ -1634,19 +1656,16 @@ export class Store {
   }
 
   /**
-   * A start that was never sent to the worker: the task goes back to the
-   * front of its machine's queue. False, changing nothing, if the task is no
-   * longer running this attempt.
+   * A start that was never sent to the worker: the task goes back to its
+   * place in its machine's queue, which it kept while it was booked (nothing
+   * moves a running task), so the queue's order is as the agent left it.
+   * False, changing nothing, if the task is no longer running this attempt.
    */
   putBack(attempt: { id: number; attempt: number }): boolean {
     return this.transaction(() => {
       const t = this.getTask(attempt.id);
       if (!t || t.state !== "running" || t.attempt !== attempt.attempt) return false;
-      const first = this.get<{ pos: number | null }>("SELECT min(queuePos) AS pos FROM tasks WHERE machine = ? AND state = 'pending'", t.machine)!.pos;
-      this.run(
-        "UPDATE tasks SET state = 'pending', queuePos = ?, attempt = attempt + 1, placedAt = NULL, startedAt = NULL WHERE id = ?",
-        (first ?? 1) - 1, t.id,
-      );
+      this.run("UPDATE tasks SET state = 'pending', attempt = attempt + 1, placedAt = NULL, startedAt = NULL WHERE id = ?", t.id);
       return true;
     });
   }

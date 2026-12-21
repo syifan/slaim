@@ -158,7 +158,7 @@ export interface Task extends Resources {
   state: TaskState;
   /** Of a pending task the machine in whose queue it is; of a running or finished one, where it ran last. */
   machine: string | null;
-  /** Of a pending task: its place in the machine's queue, the lowest first. */
+  /** Of a pending task: its place in the machine's queue, the lowest first; a running one keeps the place it had. */
   queuePos: number | null;
   /** Of a pending task: when it was put in the machine's queue. */
   enqueuedAt: number | null;
@@ -389,6 +389,7 @@ export type PolicyEvent =
   | { type: "tasks_queued"; jobId: number; tasks: number }
   | { type: "tasks_finished"; jobId: number; machine: string | null; succeeded: number; failed: number; cancelled: number }
   | { type: "tasks_lost"; jobId: number; machine: string; tasks: number }
+  | { type: "tasks_returned"; jobId: number; machine: string; tasks: number }
   | { type: "machine_changed"; machine: string; status: string }
   | { type: "job_waiting_long"; jobId: number }
   | { type: "session_ended"; sessionId: number; user: string }

@@ -178,8 +178,12 @@ export class Dispatcher {
         () => !this.paused && current() && takes(),
       );
       if (!sent) {
-        // Nothing ran. If the task is still on this attempt, it waits at the front of the machine's queue again.
-        this.store.putBack(task);
+        // Nothing ran. If the task is still on this attempt, it waits at its place in the machine's queue again.
+        // If that is because the machine takes no tasks now, the agent is told: it saw the task running, and
+        // may have taken back what it saw pending there.
+        this.store.transaction(() => {
+          if (this.store.putBack(task) && !takes()) this.emit({ type: "tasks_returned", jobId: task.jobId, machine: machine.name, tasks: 1 });
+        });
         return;
       }
     } catch (e) {

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { LanguageModel } from "ai";
 import { createSlaim, type Dependencies, type Slaim } from "../src/app.ts";
 import { parseConfig, type Config } from "../src/config.ts";
-import { limits, type NewJob, type Store, type Task } from "../src/db.ts";
+import { admits, type NewJob, type Store, type Task } from "../src/db.ts";
 import { FakeExecutor } from "../src/executor/fake.ts";
 
 export interface TestCluster {
@@ -139,7 +139,7 @@ export function testCluster(
       await slaim.dispatcher.settled();
     },
     enqueue(jobId, machine, count = 1_000_000) {
-      const fit = limits(slaim.store.getMachine(machine)!);
+      const fit = admits(slaim.store.getMachine(machine)!);
       const tasks = slaim.store.enqueue({ machine, jobId, count, fit });
       slaim.dispatcher.schedule();
       return tasks;

@@ -5,7 +5,7 @@ import { Store } from "../src/db.ts";
 import { isCount, type PolicyEvent } from "../src/policy/events.ts";
 import { INTERRUPTED } from "../src/policy/agent.ts";
 import { PolicyEngine } from "../src/policy/engine.ts";
-import { snapshot } from "../src/policy/tools.ts";
+import { agentTools, concernedWith, snapshot } from "../src/policy/tools.ts";
 import { anySize, dir, job, newJob, putGlobalNote, tempDir, testCluster } from "./helpers.ts";
 import { call, enqueue, say, scripted } from "./model.ts";
 
@@ -114,6 +114,35 @@ describe("state", () => {
     expect(job1.pendingOn).toEqual({ m1: 7, m2: 6, m3: 5, m4: 4, m5: 3 });
     expect(job1.pendingOnOtherMachines).toEqual({ count: 2, tasks: 3 });
     expect(job1.taskCounts).toEqual({ pending: 28 });
+  });
+});
+
+describe("query_machine", () => {
+  it("shows a long queue a part at a time, in its order, also as it changes between calls", async () => {
+    const c = testCluster();
+    const store = c.slaim.store;
+    await c.addMachine("m1");
+    store.updateMachine("m1", { draining: true });
+    for (let j = 1; j <= 150; j++) store.createJob(newJob(3));
+    // 150 runs of 2 tasks each: jobs 1 to 150 in turn; each job's third task waits in the global queue.
+    for (let j = 1; j <= 150; j++) store.enqueue({ machine: "m1", jobId: j, count: 2, fit: anySize });
+    const runId = store.startAgentRun({ eventIds: [], provider: "p", model: "m", instructions: "", prompt: "" });
+    const tools = agentTools(store, runId, (x) => x, new AbortController().signal, concernedWith(), { emit: () => {}, queuesChanged: () => {}, killsWaiting: () => {} });
+    const query = async (input: { machine: string; after?: number }) =>
+      (await tools.query_machine.execute!(input, { toolCallId: "t", messages: [], context: {} })) as any;
+    const jobs = (answer: any) => answer.queue.map((r: any) => r.jobId);
+
+    const first = await query({ machine: "m1" });
+    expect(first).toMatchObject({ queuedTasks: 300, tasksNotShown: 100 });
+    expect(jobs(first)).toEqual(Array.from({ length: 100 }, (_, i) => i + 1));
+    // Meanwhile job 120 moves to the front and job 1's third task is put at the end.
+    store.reorder({ machine: "m1", jobId: 120, to: "front" });
+    store.enqueue({ machine: "m1", jobId: 1, count: 1, fit: anySize });
+    const second = await query({ machine: "m1", after: first.next });
+    expect(second.queuedTasks).toBe(301);
+    expect(second.next).toBeUndefined();
+    expect(jobs(second)).toEqual([...Array.from({ length: 50 }, (_, i) => i + 101).filter((j) => j !== 120), 1]);
+    expect((await query({ machine: "m1" })).queue[0]).toMatchObject({ jobId: 120, tasks: 2 });
   });
 });
 
@@ -283,7 +312,7 @@ describe("agent", () => {
     const task = (over: Record<string, number>) => ({ command: "./x", env: {}, fingerprint: "./x", cores: 1, memoryMb: 100, gpus: 0, diskMb: 0, ...over });
     submit({ arch: "x86_64", tasks: [task({}), task({}), task({})] });
     submit({ labels: ["fast"] });
-    submit({ tasks: [task({ cores: 5 }), task({ memoryMb: 17000 }), task({ gpus: 2 }), task({ diskMb: 200_000 })] });
+    submit({ tasks: [task({ cores: 5 }), task({ memoryMb: 17000 }), task({ gpus: 2 })] });
     submit({ tasks: [task({}), task({ cores: 6 })] });
     submit({ held: true });
     submit({ tasks: [task({})] });
@@ -293,7 +322,7 @@ describe("agent", () => {
     await c.settle();
 
     const results = (n: number) => (model.doGenerateCalls[n]!.prompt.at(-1)!.content[0] as any).output.value.results;
-    const has = "x86 has 4 cores, 16000 MB of memory, 1 GPUs and 100000 MB of free disk";
+    const has = "x86 has 4 cores, 16000 MB of memory and 1 GPUs";
     expect(results(1)).toEqual([
       { machine: "arm", jobId: 1, ok: false, error: "arm is not what the job asks for: architecture x86_64 (arm has arm64)" },
       { machine: "x86", jobId: 2, ok: false, error: "x86 is not what the job asks for: label fast" },
@@ -387,6 +416,37 @@ describe("agent", () => {
     expect(store.getTask(2)!.state).toBe("pending");
     expect(store.pendingWakeups()).toEqual([]);
     expect((await c.api("alice", "GET", "/api/agent/runs")).body[0].changes).toEqual([]);
+  });
+
+  it("enqueues a task that needs more disk than is free now: it waits until a poll finds enough", async () => {
+    const model = scripted(call(["enqueue", { entries: [{ machine: "m1", jobId: 1, count: 1 }], reason: "fill m1" }]), say("Queued."));
+    const c = testCluster({ model });
+    await c.addMachine("m1", { freeDiskMb: 1000 });
+    await c.api("alice", "POST", "/api/jobs", job(1, { resources: { cores: 1, memoryMb: 100, diskMb: 5000 } }));
+    await c.settle();
+    expect(c.slaim.store.getTask(1)).toMatchObject({ state: "pending", machine: "m1" });
+    await c.tick();
+    expect(c.slaim.store.getTask(1)!.state).toBe("pending");
+    c.executor.workers.get("m1")!.probe.freeDiskMb = 8000; // files were cleaned up
+    await c.tick();
+    expect(c.slaim.store.getTask(1)).toMatchObject({ state: "running", machine: "m1" });
+  });
+
+  it("enqueues nothing on a machine whose SSH settings changed until a probe of it succeeds", async () => {
+    const c = testCluster();
+    const store = c.slaim.store;
+    await c.addMachine("m1");
+    store.createJob(newJob(2));
+    const tools = agentTools(store, store.startAgentRun({ eventIds: [], provider: "p", model: "m", instructions: "", prompt: "" }), (x) => x,
+      new AbortController().signal, concernedWith(), { emit: () => {}, queuesChanged: () => {}, killsWaiting: () => {} });
+    const enqueue = async () =>
+      ((await tools.enqueue.execute!({ entries: [{ machine: "m1", jobId: 1, count: 1 }], reason: "x" }, { toolCallId: "t", messages: [], context: {} })) as any).results[0];
+    c.executor.workers.get("m1")!.reachable = false; // the new account cannot log in
+    expect((await c.api("admin", "POST", "/api/admin/machines/m1/ssh", { sshUser: "other" })).body).toMatchObject({ status: "unprobed", cores: 8 }); // its size from before
+    expect(await enqueue()).toEqual({ machine: "m1", jobId: 1, ok: false, error: "m1 has not been probed yet: its size is not known" });
+    c.executor.workers.get("m1")!.reachable = true;
+    expect((await c.api("admin", "POST", "/api/admin/machines/m1/probe")).body.status).toBe("ready");
+    expect(await enqueue()).toEqual({ machine: "m1", jobId: 1, ok: true, tasks: 1 });
   });
 
   it("offers the model no tool that starts tasks, runs commands or reads files", async () => {

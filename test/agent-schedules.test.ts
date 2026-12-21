@@ -393,6 +393,39 @@ describe("what the agent does with a job", () => {
     ]);
   });
 
+  it("is told of tasks whose start was not sent as their machine was drained, and can take them back", async () => {
+    const model = scripted(
+      enqueue("m1", 1), say("Queued."),
+      call(["dequeue", { machine: "m1", reason: "m1 is drained" }]), say("Took back what waits on m1; two tasks run there."),
+      call(["dequeue", { machine: "m1", reason: "m1 is drained" }]), say("Took back the two that did not start."),
+    );
+    const c = testCluster({ model });
+    await c.addMachine("m1", { cores: 2 });
+    wide(c);
+    const realStart = c.executor.startTask.bind(c.executor);
+    const connect: (() => void)[] = [];
+    c.executor.startTask = async (...args) => {
+      await new Promise<void>((r) => connect.push(r)); // all sessions to the worker are busy
+      return realStart(...args);
+    };
+    await c.api("alice", "POST", "/api/jobs", job(3));
+    await c.slaim.policy.idle();
+    await c.slaim.monitor.settled();
+    expect(places(c)).toEqual(["m1", "m1", "pending on m1"]); // two starts on their way
+
+    // The admin drains m1; the agent takes back what it sees waiting there, before the starts are given up.
+    await c.api("admin", "POST", "/api/admin/machines/m1/drain");
+    await c.slaim.policy.idle();
+    expect(places(c)).toEqual(["m1", "m1", "queued"]);
+    for (const r of connect.splice(0)) r();
+    await c.settle();
+    const [returned] = await runs(c);
+    expect(returned.events).toEqual([{ type: "tasks_returned", jobId: 1, machine: "m1", tasks: 2 }]);
+    expect(shown(model, -2)).toContain('\\"tasks\\":2,\\"pendingThere\\":2');
+    expect(places(c)).toEqual(["queued", "queued", "queued"]);
+    expect(c.executor.workers.get("m1")!.tasks.size).toBe(0);
+  });
+
   it("cancel it on the last busy machine: the cancelled counts wake a run, which fills the room", async () => {
     const model = scripted(
       enqueue("m1", 1), say("1"), say("Job 2 waits: m1 is busy."),

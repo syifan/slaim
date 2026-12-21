@@ -252,7 +252,7 @@ function Waiting({ job, p }: { job: Job; p: Params }) {
             {shown.map((q, i) => (
               <span key={q.machine}>
                 {i > 0 && ", "}
-                <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "pending", machine: q.machine, failure: null })}>{q.machine}</Anchor> ({count(q.tasks)})
+                <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "pending", machine: q.machine, failure: null, q: null })}>{q.machine}</Anchor> ({count(q.tasks)})
               </span>
             ))}
             {job.pendingOn.length > shown.length && ` and ${plural(job.pendingOn.length - shown.length, "more machine")}`}

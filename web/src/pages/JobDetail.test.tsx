@@ -140,6 +140,16 @@ test("a machine's link drops the failure group, and a failure group's link drops
   expect(box.value).toBe("");
 });
 
+test("the link to a machine whose queue holds tasks of the job drops the search, as other drill-downs do", async () => {
+  const { asked } = serve(() => ({ ...job({ pending: 2, queued: 1 }), pendingOn: [{ machine: "epyc-3", tasks: 2 }] }), () => ({ body: [] }));
+  renderApp(<JobDetail id="1" me={me} />, "/jobs/1?q=fft");
+  const box = (await screen.findByRole("textbox", { name: "Filter tasks" })) as HTMLInputElement;
+  await waitFor(() => expect(asked()).toContain("/api/jobs/1/tasks?q=fft&limit=25"));
+  await userEvent.click(await screen.findByRole("button", { name: "epyc-3" }));
+  await waitFor(() => expect(asked().at(-1)).toBe("/api/jobs/1/tasks?state=pending&machine=epyc-3&limit=25"));
+  expect(box.value).toBe("");
+});
+
 test("a summary that cannot be refreshed says so, above the data it still shows", async () => {
   let down = false;
   const fetch = vi.fn(async (input: RequestInfo | URL) => {

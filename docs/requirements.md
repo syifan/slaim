@@ -221,8 +221,9 @@ only to hardware safety.
   18:00 and 06:00", "alice alone on m3 until Friday", "two thirds for bob")
   are expressed by what the agent puts in the queues, and when.
 - **Every task waits** for the agent, without a time limit: nothing starts
-  that it has not put in a machine's queue. Without a key nothing new runs;
-  there is no fallback. Time spent in the global queue is not reported as a
+  that it has not put in a machine's queue. Without a key the global queue
+  does not move, while machines still start what is in their queues; there
+  is no fallback. Time spent in the global queue is not reported as a
   long wait; time in a machine's queue is.
 - Taking tasks out of a queue does not affect running tasks. Cancelling a
   job kills them, and must name as its ground a session of the job's owner, a

@@ -301,38 +301,41 @@ describe("races", () => {
     expect(c.slaim.store.getTask(1)!).toMatchObject({ state: "cancelled", startedAt: null });
   });
 
-  it("sends no start that waited for a connection while an admin drained the machine; it waits first in the queue", async () => {
+  it("sends no start that waited for a connection while an admin drained the machine; it waits at its place in the queue", async () => {
     const c = testCluster();
-    await c.addMachine("m1");
+    await c.addMachine("m1", { cores: 4 });
+    c.slaim.store.setParams({ slowStartTasks: 10 });
+    await c.api("alice", "POST", "/api/jobs", job(1, { resources: { cores: 2, memoryMb: 1000 } }));
+    c.enqueue(1, "m1");
+    await c.slaim.dispatcher.settled(); // job 1 runs: 2 cores are free
     const realStart = c.executor.startTask.bind(c.executor);
     const connect: (() => void)[] = [];
     c.executor.startTask = async (...args) => {
       await new Promise<void>((r) => connect.push(r)); // all sessions to the worker are busy
       return realStart(...args);
     };
+    await c.api("alice", "POST", "/api/jobs", job(1, { resources: { cores: 3, memoryMb: 1000 } }));
+    c.enqueue(2, "m1"); // does not fit now
     await c.api("alice", "POST", "/api/jobs", job(2));
-    c.enqueue(1, "m1", 1);
-    await c.api("alice", "POST", "/api/jobs", job(1));
-    c.enqueue(2, "m1");
-    expect(connect).toHaveLength(2); // both booked in one pass
+    c.enqueue(3, "m1"); // both fit: they start before job 2's
+    expect(connect).toHaveLength(2);
     await c.api("admin", "POST", "/api/admin/machines/m1/drain");
-    for (const r of connect.splice(0)) r();
+    for (const r of connect.splice(0).reverse()) r(); // the later one first
     await c.slaim.dispatcher.settled();
-    expect(c.executor.workers.get("m1")!.tasks.size).toBe(0);
-    // Back in the queue, ahead of what is put there later.
-    expect(await states(c, 1)).toEqual(["pending", "queued"]);
-    c.enqueue(1, "m1");
+    expect(c.executor.workers.get("m1")!.tasks.size).toBe(1); // job 1's
+    // Back at their places, behind job 2's task as the agent put them.
+    expect(await states(c, 3)).toEqual(["pending", "pending"]);
     const queue = c.slaim.store.queueOrder("m1", 10).runs.map((r) => [r.jobId, r.firstIndex, r.lastIndex]);
-    // Runs of a job's tasks that follow each other: either job 2's put-back task first, or job 1's.
-    expect([[[2, 0, 0], [1, 0, 1]], [[1, 0, 0], [2, 0, 0], [1, 1, 1]]]).toContainEqual(queue);
+    expect(queue).toEqual([[2, 0, 0], [3, 0, 1]]);
     expect(c.slaim.store.getMachine("m1")!.status).toBe("ready"); // nobody's fault
 
     c.executor.startTask = realStart;
-    c.slaim.store.setParams({ slowStartTasks: 10 });
+    c.executor.finish(dir("1-0"), 0);
+    await c.tick();
     await c.api("admin", "POST", "/api/admin/machines/m1/drain", { draining: false });
     await c.slaim.dispatcher.settled();
-    expect(await states(c, 1)).toEqual(["running", "running"]);
     expect(await states(c, 2)).toEqual(["running"]);
+    expect(await states(c, 3)).toEqual(["running", "pending"]);
   });
 
   it("sends no further start to a machine that a failed start has put in error", async () => {

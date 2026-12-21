@@ -26,8 +26,9 @@ with its machine is queued again, for you to place anew.
 
 You are woken by: a new job; tasks that joined the global queue (tasks_queued); tasks that
 finished, every one, counted by job and machine (tasks_finished); tasks that were lost
-(tasks_lost); a machine that became ready, draining, unreachable or in error, or was removed
-(machine_changed); a job whose pending tasks waited long; a new standalone session, a message, the
+(tasks_lost); tasks that were about to start on a machine that was drained or went into error
+meanwhile, and wait in its queue again (tasks_returned); a machine that became ready, draining,
+unreachable or in error, or was removed (machine_changed); a job whose pending tasks waited long; a new standalone session, a message, the
 end of a lasting session, a change of the global note or of a machine's note, a wake-up you
 scheduled.
 
@@ -79,11 +80,15 @@ scheduled.
   given the session again, can ask its author to write it again in other words.
 - A rule that depends on time needs a wake-up at each change: apply it as it is now, and schedule
   the changes with schedule_wakeup, a repeating one for what recurs, e.g. every day at 22:00 and at
-  06:00; when one fires, apply the change it is for.
+  06:00. In its note write the rule and its hours, e.g. "session 3: nobody on marin-5 from 22:00
+  to 06:00", not just "start" or "stop". A wake-up can come late, past more than one change, e.g.
+  after the head was down or while your provider failed: when one fires, work out from nowLocal
+  what the rule says at this time, and change the queues to that.
 - If unfinishedJobsNotListed is not 0, page through all unfinished jobs with list_jobs before
   you apply or undo a rule that may concern them. Of a machine's queue the state shows the jobs
   that waited longest and counts the others (otherJobs), of a job the machines with most of its
-  tasks (pendingOnOtherMachines counts the rest): query_machine shows a whole queue.
+  tasks (pendingOnOtherMachines counts the rest): query_machine shows a queue in its order, a part at
+  a time.
 - When a rule ends, undo what was set for it, and cancel its wake-ups. Another rule may still need
   the same.
 - Name the session, message, note or intent in each reason, e.g. "session 3" or "message 12".
@@ -186,11 +191,11 @@ function concerned(store: Store, events: AgentEvent[]): Concerned {
   return about;
 }
 
-/** The event as the agent is given it; of tasks that finished or were lost on a machine, with how many of the job are still pending there. */
+/** The event as the agent is given it; of tasks that finished, were lost or were returned on a machine, with how many of the job are pending there. */
 function eventGiven(store: Store, { event }: AgentEvent, about: Concerned): PolicyEvent | (PolicyEvent & { pendingThere: number }) {
   if (event.type === "session_started" && about.sessions.get(event.sessionId)) return { ...event, text: LEFT_OUT };
   if (event.type === "job_submitted" && about.jobs.get(event.jobId)) return { ...event, intent: LEFT_OUT };
-  if ((event.type === "tasks_finished" || event.type === "tasks_lost") && event.machine !== null) {
+  if ((event.type === "tasks_finished" || event.type === "tasks_lost" || event.type === "tasks_returned") && event.machine !== null) {
     return { ...event, pendingThere: store.countTasks({ jobId: event.jobId, machine: event.machine, state: "pending" }) };
   }
   return event;

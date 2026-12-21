@@ -9,7 +9,11 @@
  * which is not a page's call but runs on every monitor tick, and the policy
  * agent's queue operations on the 100,000-task job. Not part of `npm test`.
  */
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { createInterface } from "node:readline";
+import { serve } from "@hono/node-server";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSlaim } from "../src/app.ts";
@@ -150,8 +154,11 @@ console.log(
 );
 
 // The agent's enqueue tool itself, 200 entries on the big job; then the one
-// scheduling pass it asks for, which starts what fits on workers that answer,
-// and page calls sent as the tool returns, which wait for that pass.
+// scheduling pass it asks for, which starts what fits on workers that answer.
+// Meanwhile a separate HTTP client asks for a small page over and over, one
+// request after the other: one of them waits for the tool call and the pass,
+// which hold up the head. In-process requests issued as the tool returns run
+// before the pass begins.
 for (const m of slaim.store.listMachines()) executor.addWorker(m.host, { cores: m.cores ?? 1, memoryMb: m.memoryMb ?? 1 });
 const ready = slaim.store.listMachines().filter((m) => m.status === "ready" && !m.draining && m.labels.includes("epyc")).map((m) => m.name);
 const entries = Array.from({ length: 200 }, (_, i) => ({ machine: ready[i % ready.length]!, jobId: big, count: 100 }));
@@ -167,6 +174,30 @@ slaim.dispatcher.schedule = () => {
   passMs += performance.now() - start;
 };
 const runningBefore = slaim.store.countTasks({ state: "running" });
+const server = serve({ fetch: slaim.app.fetch, hostname: "127.0.0.1", port: 0 });
+await new Promise<void>((resolve) => server.once("listening", resolve));
+const client = spawn(process.execPath, ["-e", `
+  let stop = false;
+  process.stdin.on("data", () => (stop = true));
+  const times = [];
+  (async () => {
+    while (!stop) {
+      const start = performance.now();
+      const res = await fetch(process.env.PERF_URL, { headers: { authorization: "Bearer " + process.env.PERF_TOKEN } });
+      await res.arrayBuffer();
+      times.push(performance.now() - start);
+      if (times.length === 1) console.log("ready");
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    console.log(JSON.stringify({ requests: times.length, maxMs: Math.max(...times), medianMs: times.sort((a, b) => a - b)[times.length >> 1] }));
+  })();
+`], {
+  env: { ...process.env, PERF_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/tasks/5000`, PERF_TOKEN: token },
+  stdio: ["pipe", "pipe", "inherit"],
+});
+const lines = createInterface({ input: client.stdout! })[Symbol.asyncIterator]();
+await lines.next(); // its first answer: it is under way
+await new Promise((r) => setTimeout(r, 200));
 t = performance.now();
 const enqueued = (await tools.enqueue.execute!({ entries, reason: "perf" }, { toolCallId: "perf", messages: [], context: {} })) as { results: { tasks?: number }[] };
 const toolMs = performance.now() - t;
@@ -179,10 +210,15 @@ const during = ["/api/machines", `/api/jobs/${big}`, "/api/cluster/summary", "/a
 await slaim.monitor.settled();
 const pageTimes = await Promise.all(during);
 await slaim.dispatcher.settled();
+await new Promise((r) => setTimeout(r, 200));
+client.stdin!.end("stop\n");
+const { requests, maxMs, medianMs } = JSON.parse((await lines.next()).value as string) as { requests: number; maxMs: number; medianMs: number };
+server.close();
 console.log(
   `Enqueue tool, ${entries.length} entries on job #${big} (${enqueued.results.reduce((n, r) => n + (r.tasks ?? 0), 0).toLocaleString()} tasks): ${toolMs.toFixed(0)} ms; ` +
     `${passAsked} pass requested, which took ${passMs.toFixed(0)} ms and started ${(slaim.store.countTasks({ state: "running" }) - runningBefore).toLocaleString()} tasks. ` +
-    `Page calls sent as the tool returned: ${pageTimes.join(", ")}.`,
+    `A separate HTTP client asking for /api/tasks/5000 meanwhile: ${requests} requests, median ${medianMs.toFixed(0)} ms, the slowest ${maxMs.toFixed(0)} ms ` +
+    `(it waited for the tool call and the pass). In-process requests issued as the tool returned, before the pass began: ${pageTimes.join(", ")}.`,
 );
 
 slaim.store.close();

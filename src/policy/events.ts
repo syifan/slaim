@@ -22,6 +22,8 @@ export type PolicyEvent =
   | { type: "tasks_finished"; jobId: number; machine: string | null; succeeded: number; failed: number; cancelled: number }
   // Running tasks that were lost with their machine, whose process vanished, or that could not be started: they are queued again.
   | { type: "tasks_lost"; jobId: number; machine: string; tasks: number }
+  // Tasks the dispatcher had begun to start on a machine that stopped taking tasks (drained or in error) before the start was sent: they wait in its queue again, at their places.
+  | { type: "tasks_returned"; jobId: number; machine: string; tasks: number }
   // `status` as the agent sees it: "ready", "draining", "unreachable", "error", or "removed".
   | { type: "machine_changed"; machine: string; status: string }
   | { type: "job_waiting_long"; jobId: number }
@@ -32,7 +34,7 @@ export type PolicyEvent =
   | { type: "wakeup_due"; wakeupId: number; at: number; note: string };
 
 /** The events that count tasks. */
-export const COUNT_EVENTS = ["tasks_queued", "tasks_finished", "tasks_lost"] as const;
+export const COUNT_EVENTS = ["tasks_queued", "tasks_finished", "tasks_lost", "tasks_returned"] as const;
 export type CountEvent = Extract<PolicyEvent, { type: (typeof COUNT_EVENTS)[number] }>;
 
 export const isCount = (event: PolicyEvent): event is CountEvent => (COUNT_EVENTS as readonly string[]).includes(event.type);
@@ -56,7 +58,7 @@ export function addCounts<T extends CountEvent>(a: T, b: T): T {
 export const outlastsOff = (event: PolicyEvent): boolean =>
   [
     "global_note_changed", "session_ended", "wakeup_due", "message_posted", "machine_note_changed",
-    "tasks_queued", "tasks_finished", "tasks_lost", "machine_changed",
+    "tasks_queued", "tasks_finished", "tasks_lost", "tasks_returned", "machine_changed",
   ].includes(event.type);
 
 /**

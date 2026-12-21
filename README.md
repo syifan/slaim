@@ -16,7 +16,8 @@ members submit work through AI agents.
   per-machine queues, in the order they should start. On each machine a
   deterministic dispatcher starts the tasks of its queue as they fit (a
   resource ledger per worker, memory learning with slow start, a load
-  limit). Without the agent, and so without an API key, nothing new starts.
+  limit). Without the agent, and so without an API key, nothing leaves the
+  global queue; what is already in machines' queues still starts.
 
 A task is `queued` (in the global queue), then `pending` (in a machine's
 queue), `running`, and at last `succeeded`, `failed` or `cancelled`.
@@ -135,7 +136,8 @@ queue and may take tasks back from. The machine starts the tasks of its queue
 in their order as they fit; a task that fits goes before one ahead of it
 that does not fit yet. The agent refuses to put there what can never run on
 the machine (another OS, architecture or labels than the job asks for, or
-more cores, memory, GPUs or free disk than the machine has). The queues have
+more cores, memory or GPUs than the machine has; free disk changes, so a task
+that needs more than is free waits until it is). The queues have
 no size limit: the agent keeps each machine supplied, and every task that
 ends wakes it. The Machines page shows each queue: its tasks, the cores they
 declare, and how long the oldest has waited.
@@ -256,7 +258,7 @@ Times are not exact. When a wake-up is due, tasks already in a machine's
 queue may still start there until the agent has answered, which takes longer
 while its provider fails. Such tasks then run to their end.
 
-**Without a key nothing new runs**: tasks stay in the global queue, and
+**Without a key the global queue does not move**: new tasks stay in it, and
 sessions get no answer. There is no fallback. While the agent is off or
 failing, machines go on starting what is already in their queues. When it is
 turned on, it is told about the jobs that came meanwhile.

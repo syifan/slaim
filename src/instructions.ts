@@ -90,9 +90,9 @@ A task's command is a shell command line; this job needs no input files:
 
 The response is the job, with its \`id\`. Its tasks wait in the global queue
 until the policy agent puts them in machines' queues, usually soon; see
-section 4. Without the agent nothing new starts: if \`GET /api/info\` says
-\`"agentEnabled": false\`, tasks stay in the global queue until an admin
-sets it up.
+section 4. Without the agent the global queue does not move: if
+\`GET /api/info\` says \`"agentEnabled": false\`, new tasks stay in it until
+an admin sets the agent up. Tasks already in machines' queues still start.
 
 ### Adding tasks later
 
