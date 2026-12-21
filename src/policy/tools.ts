@@ -546,36 +546,43 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       }),
       execute: async ({ entries, reason }) => {
         // One log entry per entry, so that each job's page has its own.
-        const results = entries.map(({ machine: name, jobId, count, firstIndex, lastIndex }) => ({
-          machine: name,
-          jobId,
-          ...change("enqueue", reason, () => {
-            const m = store.getMachine(name);
-            if (!m) return `no machine ${name}`;
-            // The job's row only: its summary would count the tasks of a large job for every entry.
-            const job = store.getJob(jobId);
-            if (!job) return `no job ${jobId}`;
-            if (job.cancelled) return `job ${jobId} is finished: cancelled`;
-            if (job.held) return `job ${jobId} is held by its owner until they start it: you are told when they do`;
-            // Added, or its SSH settings changed: until a probe of it succeeds, what it is is not known for sure.
-            if (m.status === "unprobed" || m.cores === null) return `${name} has not been probed yet: its size is not known`;
-            const wrong = mismatch(m, job);
-            if (wrong) return wrong;
-            const fit = admits(m);
-            const range = { jobId, firstIndex, lastIndex, fit };
-            const tasks = store.enqueue({ machine: name, count, ...range });
-            const tooLarge = tasks < count ? store.countTooLarge(range) : 0;
-            const { cores, memoryMb, gpus } = size(m);
-            const has = `${name} has ${cores} cores, ${memoryMb} MB of memory and ${gpus} GPUs`;
-            if (tasks === 0) {
-              if (tooLarge) return `the queued tasks of job ${jobId} need more than ${has}`;
-              const finished = unfinished(jobId);
-              return typeof finished === "string" ? finished : `job ${jobId} has no queued tasks${firstIndex ?? lastIndex ? " in that range" : ""}`;
-            }
-            return { machine: name, jobId, tasks, ...(tooLarge ? { tooLarge, why: `${tooLarge} of its queued tasks need more than ${has}: they stay queued` } : {}) };
-          }),
-        }));
-        if (results.some((r) => r.ok)) hooks.queuesChanged();
+        const results: ({ machine: string; jobId: number } & ReturnType<typeof change>)[] = [];
+        try {
+          for (const { machine: name, jobId, count, firstIndex, lastIndex } of entries) {
+            results.push({
+              machine: name,
+              jobId,
+              ...change("enqueue", reason, () => {
+                const m = store.getMachine(name);
+                if (!m) return `no machine ${name}`;
+                // The job's row only: its summary would count the tasks of a large job for every entry.
+                const job = store.getJob(jobId);
+                if (!job) return `no job ${jobId}`;
+                if (job.cancelled) return `job ${jobId} is finished: cancelled`;
+                if (job.held) return `job ${jobId} is held by its owner until they start it: you are told when they do`;
+                // Added, or its SSH settings changed: until a probe of it succeeds, what it is is not known for sure.
+                if (m.status === "unprobed" || m.cores === null) return `${name} has not been probed yet: its size is not known`;
+                const wrong = mismatch(m, job);
+                if (wrong) return wrong;
+                const fit = admits(m);
+                const range = { jobId, firstIndex, lastIndex, fit };
+                const tasks = store.enqueue({ machine: name, count, ...range });
+                const tooLarge = tasks < count ? store.countTooLarge(range) : 0;
+                const { cores, memoryMb, gpus } = size(m);
+                const has = `${name} has ${cores} cores, ${memoryMb} MB of memory and ${gpus} GPUs`;
+                if (tasks === 0) {
+                  if (tooLarge) return `the queued tasks of job ${jobId} need more than ${has}`;
+                  const finished = unfinished(jobId);
+                  return typeof finished === "string" ? finished : `job ${jobId} has no queued tasks${firstIndex ?? lastIndex ? " in that range" : ""}`;
+                }
+                return { machine: name, jobId, tasks, ...(tooLarge ? { tooLarge, why: `${tooLarge} of its queued tasks need more than ${has}: they stay queued` } : {}) };
+              }),
+            });
+          }
+        } finally {
+          // Entries that went in hold, also if a later one failed: the dispatcher is to start what fits of them.
+          if (results.some((r) => r.ok)) hooks.queuesChanged();
+        }
         return { ok: results.every((r) => r.ok), results };
       },
     }),

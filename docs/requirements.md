@@ -296,9 +296,11 @@ only to hardware safety.
   fires once as soon as the head is up and the agent on. They are not
   exact: until the agent has answered a wake-up, tasks already in a
   machine's queue may start there, and then run to their end.
-- While the agent is off or failing, machines go on starting what is in
-  their queues, and nothing more is put there. When it is turned on, it is
-  told about the jobs that came meanwhile.
+- While the agent is off, the global queue stands still: nothing more is put
+  in machines' queues, and machines go on starting what is in them. When it
+  is turned on, it is told about the jobs that came meanwhile. While its
+  attempts fail, placing tasks may be late; what an attempt put in or took
+  out of the queues holds at once, also if the attempt failed afterwards.
 - Each session's status, its messages and the agent's reasoning are
   queryable through the API.
 - Every change the agent makes is logged with a reason and shown on the

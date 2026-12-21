@@ -1474,7 +1474,7 @@ export class Store {
         e.machine, last, now, e.jobId, e.firstIndex ?? 0, e.lastIndex ?? Number.MAX_SAFE_INTEGER,
         e.fit.cores, e.fit.memoryMb, e.fit.gpus, e.fit.diskMb, e.count,
       ).changes;
-      this.run("UPDATE queue_ends SET last = last + ? WHERE machine = ?", tasks, e.machine);
+      if (tasks > 0) this.advanceQueueEnd(e.machine, "last", tasks);
       // A job's wait in the machines' queues begins with its first pending task.
       if (tasks > 0 && !waited) this.run("UPDATE jobs SET waitingSince = ? WHERE id = ?", now, e.jobId);
       return tasks;
@@ -1550,18 +1550,24 @@ export class Store {
            WHERE tasks.id = s.id`,
           r.to === "front" ? ends.first - tasks - 1 : ends.last, machine, r.jobId,
         );
-        this.run(`UPDATE queue_ends SET ${r.to === "front" ? "first = first - ?" : "last = last + ?"} WHERE machine = ?`, tasks, machine);
+        this.advanceQueueEnd(machine, r.to === "front" ? "first" : "last", tasks);
       }
       return changes;
     });
   }
 
-  /** The lowest and highest positions handed out so far in a machine's queue. */
+  /** The lowest and highest positions handed out so far in a machine's queue; before any, 1 and 0. */
   private queueEnds(machine: string): { first: number; last: number } {
-    return this.get<{ first: number; last: number }>(
-      "INSERT INTO queue_ends (machine) VALUES (?) ON CONFLICT (machine) DO UPDATE SET machine = machine RETURNING first, last",
-      machine,
-    )!;
+    return this.get<{ first: number; last: number }>("SELECT first, last FROM queue_ends WHERE machine = ?", machine) ?? { first: 1, last: 0 };
+  }
+
+  /** Records that `n` (at least one) more positions were handed out at an end of a machine's queue. */
+  private advanceQueueEnd(machine: string, end: "first" | "last", n: number): void {
+    if (end === "first") {
+      this.run("INSERT INTO queue_ends (machine, first) VALUES (?1, 1 - ?2) ON CONFLICT (machine) DO UPDATE SET first = first - ?2", machine, n);
+    } else {
+      this.run("INSERT INTO queue_ends (machine, last) VALUES (?1, ?2) ON CONFLICT (machine) DO UPDATE SET last = last + ?2", machine, n);
+    }
   }
 
   /** What waits in each machine's queue, by job, the job first that has waited longest. */

@@ -261,12 +261,15 @@ queue may still start there until the agent has answered, which takes longer
 while its provider fails. Such tasks then run to their end.
 
 **Without a key the global queue does not move**: new tasks stay in it, and
-sessions get no answer. There is no fallback. While the agent is off or
-failing, machines go on starting what is already in their queues. When it is
-turned on, it is told about the jobs that came meanwhile.
+sessions get no answer. There is no fallback. While the agent is off,
+machines go on starting what is already in their queues. When it is turned
+on, it is told about the jobs that came meanwhile. While the agent is on but
+its attempts fail, placing tasks may be late, and machines go on starting
+what is in their queues; what an attempt put in or took out of the queues
+holds at once, also if the attempt failed afterwards.
 
 What wakes the agent (a new job, a new session, a message, the end of a session, a
-global note or a machine's note changed by an admin, a wake-up, a job's first failure, ...) waits in the database until a run that was given it succeeds, also across a
+global note or a machine's note changed by an admin, a wake-up, tasks that ended, ...) waits in the database until a run that was given it succeeds, also across a
 restart of the head. A run has no time limit. One that fails is tried again:
 three attempts, 10 s and 1 min apart, then three with the backup provider if
 Admin > Policy agent has one (with its own provider, model, base URL and
@@ -276,7 +279,7 @@ already changed, at most the 200 latest changes. A run that uses up its
 steps, or whose answer is cut off, counts as failed too. While attempts fail,
 the Policy agent page says so, since when and why.
 
-New tasks wait in the global queue as long as attempts fail. If the same error comes back for ever
+New tasks may wait in the global queue as long as attempts fail. If the same error comes back for ever
 because of a text, e.g. one the provider refuses, take that text out of the
 way: withdraw the session, change the global note or the machine's note, or cancel
 the job; for a message, withdraw its session or cancel its job. Where that is no

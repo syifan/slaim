@@ -457,6 +457,27 @@ describe("agent", () => {
     expect(await enqueue()).toEqual({ machine: "m1", jobId: 1, ok: true, tasks: 1 });
   });
 
+  it("keeps the enqueue entries that went in when a later one fails, and asks for a scheduling pass for them", async () => {
+    const c = testCluster();
+    const store = c.slaim.store;
+    await c.addMachine("m1");
+    store.createJob(newJob(2));
+    store.createJob(newJob(2));
+    const runId = store.startAgentRun({ eventIds: [], provider: "p", model: "m", instructions: "", prompt: "" });
+    let passes = 0;
+    const tools = agentTools(store, runId, (x) => x, new AbortController().signal, concernedWith(), { emit: () => {}, queuesChanged: () => void passes++, killsWaiting: () => {} });
+    const log = store.logAgentAction.bind(store);
+    vi.spyOn(store, "logAgentAction").mockImplementationOnce(log).mockImplementationOnce(() => {
+      throw new Error("disk I/O error");
+    });
+    const entries = [{ machine: "m1", jobId: 1, count: 2 }, { machine: "m1", jobId: 2, count: 2 }];
+    await expect(tools.enqueue.execute!({ entries, reason: "fill m1" }, { toolCallId: "t", messages: [], context: {} })).rejects.toThrow("disk I/O error");
+    expect(passes).toBe(1);
+    expect(store.getJobSummary(1)).toMatchObject({ taskCounts: { pending: 2 } });
+    expect(store.getJobSummary(2)).toMatchObject({ taskCounts: { queued: 2 } }); // rolled back
+    expect(store.getAgentRun(runId)!.changes.map((e) => [e.action, e.detail])).toEqual([["enqueue", { machine: "m1", jobId: 1, tasks: 2 }]]);
+  });
+
   it("offers the model no tool that starts tasks, runs commands or reads files", async () => {
     const model = scripted(say("Nothing to do."));
     const c = testCluster({ model });

@@ -76,7 +76,9 @@ test("the policy agent's key is written, never shown, and can be removed", async
   expect(writes[1]!.body).toEqual({ provider: "anthropic", model: "some-model", baseURL: null, maxSteps: 20 });
 
   await userEvent.click((await form("Model")).getByRole("button", { name: "Remove key" }));
-  await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Remove key" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByText(/The global queue stands still, so new tasks wait there, while tasks already in machines' queues still start/)).toBeTruthy();
+  await userEvent.click(dialog.getByRole("button", { name: "Remove key" }));
   expect(await screen.findByText(/The agent is off/)).toBeTruthy();
   expect(writes[2]!.body).toEqual({ apiKey: null });
   expect((await form("Model")).queryByRole("button", { name: "Remove key" })).toBeNull();

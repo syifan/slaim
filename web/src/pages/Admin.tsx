@@ -128,7 +128,7 @@ function Params() {
     invalidates: [PARAMS, AUDIT],
   });
   return (
-    <Section title="Scheduler parameters" hint="The policy agent may tune these too. An edit is saved when you leave the field.">
+    <Section title="Scheduler parameters" hint="Hardware safety for the dispatcher, set by admins only; the policy agent cannot change them. An edit is saved when you leave the field.">
       <QueryError error={params.error} updatedAt={params.dataUpdatedAt} />
       {params.data &&
         (Object.keys(PARAM_LABELS) as (keyof SchedulerParams)[]).map((key) => (
@@ -150,7 +150,7 @@ const PROVIDERS = {
     on: "The agent is on.",
     off: "The agent is off: it has no API key. Sessions wait for an answer until it has one.",
     removed: "API key removed: the policy agent starts no more runs",
-    removing: "The policy agent starts no more runs: sessions and intents get no answer until a key is set again. A run in progress is stopped. The agent's holds and machine limits stop applying at once, and jobs that wait because of them, or for the agent, may start. Putting the key back does not undo that.",
+    removing: "The policy agent stops: a run in progress is stopped, and it starts no more. The global queue stands still, so new tasks wait there, while tasks already in machines' queues still start. Sessions and intents get no answer until a key is set again.",
   },
   agentBackup: {
     label: "Backup model",

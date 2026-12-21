@@ -41,6 +41,20 @@ const AT_ONCE = { pausesMs: [1, 1], roundPauseMs: 1 };
 const wakeups = async (c: TestCluster) => ((await c.api("bob", "GET", "/api/agent/wakeups")).body as any[]).map((w) => [w.id, new Date(w.at).toISOString(), w.repeat?.at ?? null]);
 
 describe("a new job", () => {
+  it("asks for no scheduling pass by itself: the agent's enqueue does, and its tasks start", async () => {
+    const model = scripted(say("Job 1 waits for the note."), enqueue("m1", 1), say("Queued."));
+    const c = testCluster({ model });
+    await c.addMachine("m1");
+    const passes = vi.spyOn(c.slaim.dispatcher, "schedule");
+    await submit(c, job(1));
+    expect(passes).not.toHaveBeenCalled();
+    expect(places(c)).toEqual(["queued"]);
+    await note(c, "fill m1");
+    await settle(c);
+    expect(passes).toHaveBeenCalledTimes(1);
+    expect(places(c)).toEqual(["m1"]);
+  });
+
   it("waits in the global queue until the agent puts it in a machine's queue, which is not a long wait", async () => {
     at("2027-03-01T06:00:00Z");
     let decide!: () => void;

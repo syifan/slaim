@@ -144,10 +144,12 @@ test("the agent's own status decides whether it is on; what the rest of the site
   });
   renderApp(<Agent me={alice} agentEnabled={false} />, "/agent");
   expect(await screen.findByText("The policy agent is off")).toBeTruthy();
+  expect(screen.getByText(/new tasks stay in the global queue, tasks already in machines' queues still start, and sessions wait for an answer/)).toBeTruthy();
   answer();
   expect(await screen.findByText(/latest with: provider down/)).toBeTruthy();
   expect(screen.getByText("enabled")).toBeTruthy();
   expect(screen.queryByText("The policy agent is off")).toBeNull();
+  expect(screen.getByText(/puts tasks from the global queue in machines' queues.*the dispatcher then starts the tasks of its queue as they fit/)).toBeTruthy();
 });
 
 const one = { cores: 1, memoryMb: 512, gpus: 0, diskMb: 0 };

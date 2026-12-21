@@ -341,7 +341,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       policy.emit(store.jobSubmitted(store.getJob(jobId)!));
       return jobId;
     });
-    dispatcher.schedule();
+    // Its tasks are in the global queue: nothing can start before the agent puts them in a machine's queue, which asks for a pass.
     return c.json(store.getJobSummary(jobId), 201);
   });
 

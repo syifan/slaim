@@ -154,12 +154,12 @@ export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean })
         <>
           {failing && <Failing failing={failing} />}
           <Text size="sm" c="dimmed">
-            The agent reads the admins' global note and notes on machines, and what users say in sessions: each job has one, which its intent opens, and you can start others below. It decides which jobs may start, when and on which machines. Every new job waits for it. The scheduler then places the tasks.
+            The agent reads the admins' global note and notes on machines, and what users say in sessions: each job has one, which its intent opens, and you can start others below. It puts tasks from the global queue in machines' queues, in the order they should start, and takes them back; every new task waits for it. On each machine the dispatcher then starts the tasks of its queue as they fit.
           </Text>
         </>
       ) : (
         <Notice tone="warning" title="The policy agent is off">
-          The main provider has no API key; an admin can set one in the Admin console. Jobs start without it, what it had held or limited runs too, and sessions wait for an answer until it is on.
+          The main provider has no API key; an admin can set one in the Admin console. Until then new tasks stay in the global queue, tasks already in machines' queues still start, and sessions wait for an answer.
         </Notice>
       )}
 
