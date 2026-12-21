@@ -19,6 +19,8 @@ beforeEach(() => {
     removeListener: () => {},
     dispatchEvent: () => false,
   }));
+  // Newer browsers answer with a promise. An effect that returns it by accident breaks the page when it is left.
+  vi.stubGlobal("scrollTo", () => Promise.resolve());
   vi.stubGlobal(
     "ResizeObserver",
     class {

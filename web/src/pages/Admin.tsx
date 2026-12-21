@@ -327,7 +327,7 @@ function SshDefaults() {
   return (
     <Section
       title="SSH defaults"
-      hint="The SSH user and work directory are what a newly added machine gets; change an existing machine on the Machines page. Extra arguments apply to connections opened from now on."
+      hint="The SSH user and work directory are what a newly added machine gets; change an existing machine on its own page. Extra arguments apply to connections opened from now on."
     >
       <QueryError error={settings.error} updatedAt={settings.dataUpdatedAt} />
       {settings.data && <SshForm key={JSON.stringify(settings.data.ssh)} ssh={settings.data.ssh} />}

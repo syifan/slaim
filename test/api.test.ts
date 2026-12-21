@@ -283,4 +283,15 @@ describe("admin and public pages", () => {
     expect((await c.api("admin", "PUT", "/api/admin/params", { memoryMargin: 0.5 })).status).toBe(400);
     expect((await c.api("admin", "POST", "/api/admin/machines", { name: "bad name!" })).status).toBe(400);
   });
+
+  it("refuses the machine names . and .., which an address would swallow, and takes others with dots", async () => {
+    const c = testCluster();
+    for (const name of [".", ".."]) {
+      const refused = await c.api("admin", "POST", "/api/admin/machines", { name, host: "m1" });
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toContain('must not be "." or ".."');
+    }
+    await c.addMachine("m1.lab");
+    expect(c.slaim.store.listMachines().map((m) => m.name)).toEqual(["m1.lab"]);
+  });
 });

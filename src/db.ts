@@ -6,9 +6,12 @@ import { nextDue, type Repeat } from "./recurrence.ts";
 import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, type Resources, type SchedulerParams } from "./scheduler.ts";
 
 /**
- * Raise this with every change of SCHEMA: there are no migrations, so a
- * database of another version is refused. It is kept in the file as SQLite's
- * `user_version`, which is 0 in those from before versions were counted.
+ * Raise this with a change of SCHEMA that a database made before it does not
+ * get, or that the slaim from before could not work with: there are no
+ * migrations, so a database of another version is refused. A new table alone
+ * is no such change: it is made when the database is next opened, and the
+ * slaim from before leaves it alone. The version is kept in the file as
+ * SQLite's `user_version`, which is 0 in those from before versions were counted.
  */
 export const SCHEMA_VERSION = 6;
 
@@ -230,6 +233,15 @@ CREATE TABLE IF NOT EXISTS usage_by_user (
   waiting INTEGER NOT NULL,
   PRIMARY KEY (at, user)
 );
+CREATE TABLE IF NOT EXISTS machine_samples ( -- each machine's use at the same times
+  at INTEGER NOT NULL REFERENCES usage_samples(at) ON DELETE CASCADE,
+  machineId INTEGER NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+  usedCores REAL NOT NULL,         -- what its running tasks hold
+  scheduledMemoryMb REAL NOT NULL, -- what is booked for them
+  load1 REAL,                      -- measured on the whole machine, as is the next one; null: no current measurement
+  memoryInUseMb REAL,
+  PRIMARY KEY (at, machineId)
+) WITHOUT ROWID;
 `;
 
 /**
@@ -705,6 +717,25 @@ export interface UsageSample {
   waiting: number;
   /** Cores in use, by user. */
   cores: Record<string, number>;
+}
+
+/** A machine's use at one time: what slaim has booked on it, and what the whole machine measured, other processes included. */
+export interface MachineUse {
+  usedCores: number;
+  scheduledMemoryMb: number;
+  /** Null, as is the next one, if there was no current measurement. */
+  load1: number | null;
+  memoryInUseMb: number | null;
+}
+
+/**
+ * Machines' use over time, from `machine_samples`: the times, and for each
+ * machine by name a list per value, in the order of the times; null where
+ * there is none.
+ */
+export interface MachineHistory {
+  at: number[];
+  machines: Record<string, { [K in keyof MachineUse]: (number | null)[] }>;
 }
 
 /** A job with failed tasks lately. */
@@ -1820,26 +1851,29 @@ export class Store {
   }
 
   /**
-   * Records the cluster's use now, unless that was done less than
-   * `USAGE_SAMPLE_MS` ago, and forgets samples older than `USAGE_KEEP_MS`.
+   * Records the use of the cluster and of its `machines` now, unless that was
+   * done less than `USAGE_SAMPLE_MS` ago, and forgets samples older than
+   * `USAGE_KEEP_MS`.
    */
-  sampleUsage(now = Date.now()): void {
+  sampleUsage(machines: (MachineUse & { id: number })[], now = Date.now()): void {
     this.transaction(() => {
       const last = this.get<{ at: number | null }>("SELECT max(at) AS at FROM usage_samples")!.at;
       // A little early is fine: a timer set to the interval fires a little late or early.
       if (last !== null && now - last < USAGE_SAMPLE_MS * 0.9) return;
-      this.addUsageSample(now, this.usageByUser());
+      this.addUsageSample(now, this.usageByUser(), machines);
       this.run("DELETE FROM usage_samples WHERE at < ?", now - USAGE_KEEP_MS);
     });
   }
 
-  /** Records the use of each user at `at`. */
-  addUsageSample(at: number, users: Pick<UserUsage, "user" | "cores" | "running" | "waiting">[]): void {
+  /** Records the use of each user and of each machine at `at`. */
+  addUsageSample(at: number, users: Pick<UserUsage, "user" | "cores" | "running" | "waiting">[], machines: (MachineUse & { id: number })[]): void {
     this.transaction(() => {
       const sum = (of: (u: (typeof users)[number]) => number) => users.reduce((n, u) => n + of(u), 0);
       this.run("INSERT INTO usage_samples (at, running, waiting) VALUES (?, ?, ?)", at, sum((u) => u.running), sum((u) => u.waiting));
       const insert = this.prepare("INSERT INTO usage_by_user (at, user, cores, running, waiting) VALUES (?, ?, ?, ?, ?)");
       for (const u of users) insert.run(at, u.user, u.cores, u.running, u.waiting);
+      const insertMachine = this.prepare("INSERT INTO machine_samples (at, machineId, usedCores, scheduledMemoryMb, load1, memoryInUseMb) VALUES (?, ?, ?, ?, ?, ?)");
+      for (const m of machines) insertMachine.run(at, m.id, m.usedCores, m.scheduledMemoryMb, m.load1, m.memoryInUseMb);
     });
   }
 
@@ -1854,6 +1888,31 @@ export class Store {
       byAt.get(r.at)!.cores[r.user] = r.cores;
     }
     return samples;
+  }
+
+  /** The use of all machines, or of one, since `since`, oldest first. Cores and load have two decimals, memory is in whole MB. */
+  machineHistory(since: number, machineId?: number): MachineHistory {
+    const rows = this.all<MachineUse & { at: number; name: string }>(
+      `SELECT s.at, m.name, round(s.usedCores, 2) AS usedCores, round(s.scheduledMemoryMb) AS scheduledMemoryMb,
+         round(s.load1, 2) AS load1, round(s.memoryInUseMb) AS memoryInUseMb
+       FROM machine_samples s JOIN machines m ON m.id = s.machineId
+       WHERE s.at >= ? AND s.machineId = ifnull(?, s.machineId) ORDER BY s.at`,
+      since, machineId ?? null,
+    );
+    const at = [...new Set(rows.map((r) => r.at))];
+    const place = new Map(at.map((t, i) => [t, i]));
+    const none = () => new Array<number | null>(at.length).fill(null);
+    const machines = new Map<string, MachineHistory["machines"][string]>();
+    for (const r of rows) {
+      if (!machines.has(r.name)) machines.set(r.name, { usedCores: none(), scheduledMemoryMb: none(), load1: none(), memoryInUseMb: none() });
+      const m = machines.get(r.name)!;
+      const i = place.get(r.at)!;
+      m.usedCores[i] = r.usedCores;
+      m.scheduledMemoryMb[i] = r.scheduledMemoryMb;
+      m.load1[i] = r.load1;
+      m.memoryInUseMb[i] = r.memoryInUseMb;
+    }
+    return { at, machines: Object.fromEntries(machines) };
   }
 
   /** Jobs with tasks that failed since `since`, those with the most failures first. */

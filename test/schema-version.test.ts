@@ -30,6 +30,27 @@ describe("the database's schema version", () => {
     }
   });
 
+  it("stays the same for a table that came later: a database without it gets it, and keeps what it has", () => {
+    const path = join(tempDir(), "slaim.db");
+    const store = new Store(path);
+    store.addMachine({ name: "m1", host: "m1", port: null, sshUser: "slaim", workDir: "slaim", labels: [], capCores: null, capMemoryMb: null, capGpus: null });
+    const use = { usedCores: 2, scheduledMemoryMb: 500, load1: 1.5, memoryInUseMb: 800 };
+    store.sampleUsage([{ id: 1, ...use }], 1000);
+    store.close();
+    const old = new DatabaseSync(path);
+    old.exec("DROP TABLE machine_samples");
+    old.close();
+
+    const again = new Store(path);
+    expect(again.listMachines().map((m) => m.name)).toEqual(["m1"]);
+    expect(again.usageHistory(0)).toHaveLength(1);
+    expect(again.machineHistory(0)).toEqual({ at: [], machines: {} });
+    again.sampleUsage([{ id: 1, ...use }], 1_000_000);
+    expect(again.machineHistory(0).machines.m1).toEqual({ usedCores: [2], scheduledMemoryMb: [500], load1: [1.5], memoryInUseMb: [800] });
+    again.close();
+    expect(versionOf(path)).toBe(SCHEMA_VERSION);
+  });
+
   /** The schemas of versions from before they were counted, as those versions wrote them. */
   it.each(["5adc459", "725e750"])("refuses a database of %s and leaves it as it is", (commit) => {
     const path = join(tempDir(), "slaim.db");

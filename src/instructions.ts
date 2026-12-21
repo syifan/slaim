@@ -389,6 +389,11 @@ Handle what it printed, then start it again with \`SEEN\` set to the last id.
   each step and every change. Any user can read them
 - \`GET /api/cluster/summary\`: capacity and use, per-user use, and what
   needs attention; \`GET /api/cluster/history?hours=24\`: use every 5 minutes
+- \`GET /api/machines/history?hours=24\`: each machine's use every 5 minutes, for
+  one machine with \`&machine=<name>\`. \`at\` are the times; \`machines\` has by
+  name \`usedCores\` and \`scheduledMemoryMb\` (held by slaim's tasks), \`load1\`
+  and \`memoryInUseMb\` (measured on the whole machine), each a list in the order
+  of the times, with null where there is no value
 - \`GET /api/memory\`: declared and observed memory by job, program and
   declared memory. \`scheduledMb\` is what is booked now for such a task with
   arguments that have not succeeded before

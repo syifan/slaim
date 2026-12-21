@@ -5,6 +5,7 @@ import { useLocation } from "wouter";
 import { api, getToken, withQuery } from "../api/client.ts";
 import { notifyError, POLL, useApiQuery } from "../api/hooks.ts";
 import type { Machine, Task } from "../api/types.ts";
+import { machinePath } from "./machine.tsx";
 
 /** Where an entry of the box leads. */
 export type Target = { kind: "job"; id: number } | { kind: "task"; id: number } | { kind: "machine"; name: string } | { kind: "search"; text: string };
@@ -61,7 +62,7 @@ export function GoTo({ onDone }: { onDone?: () => void }) {
       onDone?.();
     };
     if (target.kind === "job") lead(`/jobs/${target.id}`);
-    else if (target.kind === "machine") lead(withQuery("/machines", { q: target.name }));
+    else if (target.kind === "machine") lead(machinePath(target.name));
     else if (target.kind === "search") lead(withQuery("/jobs", { state: "all", q: target.text }));
     else {
       // A task is shown on its job's page.

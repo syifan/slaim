@@ -20,6 +20,9 @@ export const LoginLifetimeContext = createContext<{ ended: boolean }>({ ended: f
 /** How often views refetch, in milliseconds. */
 export const POLL = { live: 5_000, slow: 30_000, never: false } as const;
 
+/** How often the head records the use of the cluster and its machines (USAGE_SAMPLE_MS on the server). */
+export const SAMPLE_MS = 5 * 60_000;
+
 export const createQueryClient = () =>
   new QueryClient({
     defaultOptions: {

@@ -1,23 +1,17 @@
-import { ActionIcon, Button, Menu, Modal, SimpleGrid, Stack, Text, TextInput, Textarea } from "@mantine/core";
-import { IconDots } from "@tabler/icons-react";
-import { Link } from "wouter";
+import { Button, Loader, NativeSelect, SimpleGrid, Stack, Text, TextInput, Tooltip } from "@mantine/core";
 import { useState } from "react";
-import { api, ApiError } from "../api/client.ts";
+import { Link } from "wouter";
+import { api } from "../api/client.ts";
 import { POLL, useAction, useApiQuery } from "../api/hooks.ts";
-import type { JoinInfo, Machine, MemoryGroup, User } from "../api/types.ts";
-import { CopyBlock, Notice, NumberField, Page, Section, StateChip } from "../components/bits.tsx";
-import { SegmentBar } from "../components/marks.tsx";
-import { TONE_COLOR } from "../theme.ts";
-import { confirmDestructive } from "../components/confirm.tsx";
-import { DataTable, type Column } from "../components/DataTable.tsx";
-import { NoteEditor } from "../components/NoteEditor.tsx";
-import { cores, count, duration, memory, num, plural, size, when } from "../format.ts";
+import type { JoinInfo, Machine, MachineHistory, MemoryGroup, User } from "../api/types.ts";
+import { CopyBlock, Notice, Page, QueryError, Section, StateChip } from "../components/bits.tsx";
+import { CapacityKey, CapacityPlot, type CapacityData } from "../components/charts.tsx";
+import { DataTable } from "../components/DataTable.tsx";
+import { capacityOver, currentUse, MACHINE_CHANGED, MACHINES, machinePath, statusOf, useMachineHistory } from "../components/machine.tsx";
+import { cores, count, memory, memoryShare, num, plural, size } from "../format.ts";
 import { useQueryParams } from "../useQueryParams.ts";
 
-const MACHINES = "/api/machines";
 const ADMIN = "/api/admin/machines";
-/** A machine's state shows on the Cluster page, in the job lists and in the task lists. */
-const CHANGED = [MACHINES, "/api/jobs", "/api/tasks", "/api/cluster"];
 
 const BLANK = { name: "", host: "", sshUser: "", workDir: "", labels: "", capCores: "", capMemoryGb: "", capGpus: "" };
 const optional = (text: string) => text.trim() || undefined;
@@ -39,7 +33,7 @@ function AddMachine() {
         capGpus: optionalNumber(form.capGpus),
       }),
     success: (m) => (m.status === "ready" ? `${m.name} added and ready` : `${m.name} added, but the probe failed: ${m.error ?? m.status}`),
-    invalidates: CHANGED,
+    invalidates: MACHINE_CHANGED,
   });
   const field = (key: keyof typeof BLANK, label: string, placeholder = "", numeric = false) => (
     <TextInput
@@ -85,211 +79,67 @@ function AddMachine() {
   );
 }
 
-/** Changes the account and the work directory slaim uses on a machine. */
-function SshSettings({ machine: m, onClose }: { machine: Machine; onClose: () => void }) {
-  const [form, setForm] = useState({ sshUser: m.sshUser, workDir: m.workDir });
-  const save = useAction({
-    run: () => api<Machine>("POST", `${ADMIN}/${m.name}/ssh`, { sshUser: form.sshUser.trim(), workDir: form.workDir.trim() }),
-    success: (saved) => (saved.status === "ready" ? `SSH settings of ${m.name} saved; the probe passed` : `SSH settings of ${m.name} saved, but the probe failed: ${saved.error ?? saved.status}`),
-    invalidates: [...CHANGED, "/api/admin/audit"],
-  });
-  return (
-    <Modal opened onClose={onClose} title={`SSH settings of ${m.name}`}>
-      <form onSubmit={(e) => (e.preventDefault(), save.mutate(undefined, { onSuccess: onClose }))}>
-        <Stack gap="sm" align="flex-start">
-          <Text size="sm">
-            Possible only while no task runs on the machine: drain it and wait until it is idle. The machine is probed with the new values. Files of earlier tasks stay under the old account
-            and directory and can no longer be fetched here.
-          </Text>
-          <TextInput w="100%" label="SSH user" value={form.sshUser} autoCapitalize="none" onChange={(e) => setForm({ ...form, sshUser: e.currentTarget.value })} />
-          <TextInput
-            w="100%"
-            label="Work directory"
-            description="Relative to the SSH user's home."
-            value={form.workDir}
-            autoCapitalize="none"
-            onChange={(e) => setForm({ ...form, workDir: e.currentTarget.value })}
-          />
-          <Button type="submit" loading={save.isPending} disabled={!form.sshUser.trim() || !form.workDir.trim()}>Save and probe</Button>
-        </Stack>
-      </form>
-    </Modal>
-  );
-}
+/** How far back a machine's tile looks. */
+const HOURS = 6;
 
-/** What the policy agent and everybody should know about a machine, in plain words. */
-const MachineNote = ({ machine: m, onClose }: { machine: Machine; onClose: () => void }) => (
-  <NoteEditor
-    title={`Note on ${m.name}`}
-    intro="The policy agent keeps to it as it does to the global note, and every user sees it."
-    note={m.note}
-    path={`${ADMIN}/${m.name}/note`}
-    success={`Note on ${m.name} saved`}
-    invalidates={[MACHINES, "/api/admin/audit"]}
-    placeholder="e.g. Only usable from 8 pm to 8 am"
-    maxLength={4000}
-    onClose={onClose}
-  />
+const describe = (m: Machine): string => {
+  const now = currentUse(m);
+  return `${m.name}, ${statusOf(m)}: ` + [
+    m.capacity.cores > 0 && `${cores(m.usedCores)} of ${cores(m.capacity.cores)} cores scheduled`,
+    now.load1 !== null && `load ${num(now.load1)}`,
+    m.capacity.memoryMb > 0 && `${memory(m.scheduledMemoryMb)} of ${memory(m.capacity.memoryMb)} memory scheduled`,
+    now.memoryInUseMb !== null && `${memory(now.memoryInUseMb)} in use`,
+    plural(m.runningTasks, "running task"),
+    m.queue && `${plural(m.queue.tasks, "task")} in its queue`,
+  ].filter(Boolean).join(", ");
+};
+
+const Strip = ({ caption, data }: { caption: string; data: CapacityData }) => (
+  <>
+    {caption}
+    <CapacityPlot {...data} height={22} />
+  </>
 );
 
-/** The buttons an admin has for one machine. */
-function MachineActions({ machine: m }: { machine: Machine }) {
-  const post = useAction({
-    run: ({ action, body }: { action: "probe" | "drain"; body?: unknown; done: string }) => api<Machine>("POST", `${ADMIN}/${m.name}/${action}`, body),
-    success: (_, { done }) => done,
-    invalidates: CHANGED,
-  });
-  const remove = useAction({
-    run: ({ force }: { force: boolean }) => api("DELETE", `${ADMIN}/${m.name}${force ? "?force=true" : ""}`),
-    success: `${m.name} removed`,
-    invalidates: CHANGED,
-    // The server refuses while tasks it has to kill may still run there, and says that `force` overrides it.
-    onError: (error, { force }) => {
-      if (force || !(error instanceof ApiError && error.status === 409 && error.message.includes("force=true"))) return false;
-      confirmDestructive({
-        title: `Force remove ${m.name}?`,
-        message: `${error.message} Forcing gives up on killing those tasks: do it only if the machine is gone for good.`,
-        confirmLabel: "Force remove",
-        onConfirm: () => remove.mutate({ force: true }),
-      });
-      return true;
-    },
-  });
-  const busy = post.isPending || remove.isPending;
-  const [editingSsh, setEditingSsh] = useState(false);
-  const [editingNote, setEditingNote] = useState(false);
-
+/** A machine at a glance: its state, and its cores and memory over the last hours if it is known to have any. Leads to its page. */
+function Tile({ machine: m, history }: { machine: Machine; history: MachineHistory | undefined }) {
+  const state = statusOf(m);
+  const over = capacityOver(m, history, HOURS);
+  const what = describe(m);
   return (
-    <>
-      {editingSsh && <SshSettings machine={m} onClose={() => setEditingSsh(false)} />}
-      {editingNote && <MachineNote machine={m} onClose={() => setEditingNote(false)} />}
-      <Menu position="bottom-end" withinPortal>
-        <Menu.Target>
-          <ActionIcon variant="subtle" size="sm" aria-label={`Actions for ${m.name}`} loading={busy}>
-            <IconDots size={16} />
-          </ActionIcon>
-        </Menu.Target>
-        <Menu.Dropdown>
-          <Menu.Label>{m.name}</Menu.Label>
-          <Menu.Item onClick={() => post.mutate({ action: "probe", done: `${m.name} probed` })}>Probe</Menu.Item>
-          <Menu.Item onClick={() => post.mutate({ action: "drain", body: { draining: !m.draining }, done: !m.draining ? `${m.name} is draining` : `${m.name} starts tasks again` })}>
-            {m.draining ? "Undrain" : "Drain"}
-          </Menu.Item>
-          <Menu.Item onClick={() => setEditingNote(true)}>Note</Menu.Item>
-          <Menu.Item onClick={() => setEditingSsh(true)}>SSH settings</Menu.Item>
-          <Menu.Divider />
-          <Menu.Item
-            onClick={() =>
-              confirmDestructive({
-                title: `Remove ${m.name}?`,
-                message: "The machine leaves the cluster. A machine that is ready must be drained first, and its tasks must have finished.",
-                confirmLabel: "Remove",
-                onConfirm: () => remove.mutate({ force: false }),
-              })
-            }
-          >
-            Remove
-          </Menu.Item>
-        </Menu.Dropdown>
-      </Menu>
-    </>
+    <Tooltip label={what} multiline maw={360} withinPortal openDelay={300}>
+      <Link href={machinePath(m.name)} className="tile" aria-label={what}>
+        <StateChip state={state} label={m.name} />
+        {state !== "ready" && <div>{state}</div>}
+        {m.capacity.cores > 0 && <Strip caption={`${cores(m.usedCores)} / ${cores(m.capacity.cores)} cores`} data={over.cores} />}
+        {m.capacity.memoryMb > 0 && <Strip caption={memoryShare(m.scheduledMemoryMb, m.capacity.memoryMb)} data={over.memory} />}
+      </Link>
+    </Tooltip>
   );
 }
-
-/** The machine's queue: its pending tasks, the cores they declare, and how long the first has waited. */
-function Queue({ machine: m }: { machine: Machine }) {
-  if (!m.queue) return <span className="muted">empty</span>;
-  return (
-    <div style={{ whiteSpace: "nowrap" }}>
-      {plural(m.queue.tasks, "task")}{" "}
-      <span className="muted">{cores(m.queue.cores)} {m.queue.cores === 1 ? "core" : "cores"}</span>
-      <Text size="xs" c="dimmed">oldest waits {duration(Date.now() - m.queue.since)}</Text>
-    </div>
-  );
-}
-
-/**
- * What is scheduled against what slaim may use and, under it, what the
- * machine measured, each with a thin bar; a bar is full when its amount is
- * more than that. No measured line where there is no measurement.
- */
-function Use({ scheduled, measured, measuredAs, total, format, warnWhenFull = false }: {
-  scheduled: number;
-  measured: number | null;
-  /** What the measured amount is, written after it: "load", "in use". */
-  measuredAs: string;
-  total: number;
-  format: (n: number) => string;
-  warnWhenFull?: boolean;
-}) {
-  if (!total) return <span className="muted">none</span>;
-  const color = warnWhenFull && scheduled / total >= 0.9 ? TONE_COLOR.bad : TONE_COLOR.active;
-  return (
-    <div style={{ minWidth: 92, whiteSpace: "nowrap" }}>
-      <span>{format(scheduled)}</span> <span className="muted">/ {format(total)} scheduled</span>
-      <SegmentBar segments={[{ value: scheduled, color, label: "scheduled", text: `${format(scheduled)} scheduled` }]} total={total} label={`${format(scheduled)} of ${format(total)} scheduled`} />
-      {measured !== null && (
-        <>
-          <span>{format(measured)}</span> <span className="muted">{measuredAs}</span>
-          <SegmentBar segments={[{ value: measured, color: TONE_COLOR.neutral, label: measuredAs, text: `${format(measured)} ${measuredAs}` }]} total={total} label={`${format(measured)} ${measuredAs}, of ${format(total)}`} />
-        </>
-      )}
-    </div>
-  );
-}
-
-// What the last poll measured on the whole machine, other processes than
-// slaim's included. An unreachable machine has not answered a poll for a
-// while, so what it measured last is not shown.
-const measuredLoad = (m: Machine) => (m.status === "unreachable" ? null : m.load1);
-const measuredMemory = (m: Machine) =>
-  m.status === "unreachable" || m.memoryMb === null || m.freeMemoryMb === null ? null : m.memoryMb - m.freeMemoryMb;
 
 const STATUS_ORDER = ["unreachable", "error", "unprobed", "draining", "ready"];
-const statusOf = (m: Machine) => (m.status !== "ready" ? m.status : m.draining ? "draining" : "ready");
-const byText = (of: (m: Machine) => string) => (a: Machine, b: Machine) => of(a).localeCompare(of(b), undefined, { numeric: true });
-const byNumber = (of: (m: Machine) => number) => (a: Machine, b: Machine) => of(a) - of(b);
+const byName = (a: Machine, b: Machine) => a.name.localeCompare(b.name, undefined, { numeric: true });
+const most = (of: (m: Machine) => number) => (a: Machine, b: Machine) => of(b) - of(a) || byName(a, b);
+
+/** The orders of the tiles: by name, by status with what is out of service first, by the share of cores or memory scheduled, and by queue, largest first. */
+const SORTS = [
+  { value: "name", label: "Sort by name", compare: byName },
+  { value: "status", label: "Sort by status", compare: most((m) => -STATUS_ORDER.indexOf(statusOf(m))) },
+  { value: "cores", label: "Sort by cores", compare: most((m) => m.usedCores / (m.capacity.cores || 1)) },
+  { value: "memory", label: "Sort by memory", compare: most((m) => m.scheduledMemoryMb / (m.capacity.memoryMb || 1)) },
+  { value: "queue", label: "Sort by queue", compare: most((m) => m.queue?.tasks ?? 0) },
+];
 
 export function Machines({ me }: { me: User }) {
   const machines = useApiQuery<Machine[]>(MACHINES);
+  const history = useMachineHistory(HOURS);
   const memoryGroups = useApiQuery<MemoryGroup[]>("/api/memory", { poll: POLL.slow });
   const [params, setParams] = useQueryParams();
   const q = params.get("q") ?? "";
-  const shown = machines.data?.filter((m) => !q || m.name.toLowerCase().includes(q.toLowerCase()) || m.labels.includes(q));
+  const sort = SORTS.find((s) => s.value === params.get("sort")) ?? SORTS[0]!;
+  const shown = machines.data?.filter((m) => !q || m.name.toLowerCase().includes(q.toLowerCase()) || m.labels.includes(q)).sort(sort.compare);
   const mismatches = memoryGroups.data?.filter((g) => g.mismatch);
-
-  const columns: Column<Machine>[] = [
-    { header: "Machine", title: true, nowrap: true, sort: byText((m) => m.name), cell: (m) => <span title={`${m.sshUser}@${m.host}${m.port ? `:${m.port}` : ""}:~/${m.workDir}`}>{m.name}</span> },
-    { header: "Labels", nowrap: true, sort: byText((m) => m.labels.join(",")), cell: (m) => <span className="muted">{m.labels.join(", ")}</span> },
-    {
-      header: "Status",
-      sort: byNumber((m) => STATUS_ORDER.indexOf(statusOf(m))),
-      cell: (m) => (
-        <span title={m.error ?? undefined}>
-          <StateChip state={statusOf(m)} />
-          {m.error && <Text size="xs" c="dimmed" maw={260} lineClamp={1}>{m.error}</Text>}
-        </span>
-      ),
-    },
-    // Always there: a column that comes and goes would remount the row's actions, and with them an open note editor.
-    { header: "Note", cell: (m) => m.note && <Text className="cell-text" size="xs" maw={320} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{m.note}</Text> },
-    { header: "System", nowrap: true, sort: byText((m) => `${m.os} ${m.arch}`), cell: (m) => m.os && <span className="muted">{m.os} {m.arch}</span> },
-    {
-      header: "Cores",
-      sort: byNumber((m) => m.usedCores / (m.capacity.cores || 1)),
-      cell: (m) => <Use scheduled={m.usedCores} measured={measuredLoad(m)} measuredAs="load" total={m.capacity.cores} format={num} />,
-    },
-    {
-      header: "Memory",
-      sort: byNumber((m) => m.scheduledMemoryMb / (m.capacity.memoryMb || 1)),
-      cell: (m) => <Use scheduled={m.scheduledMemoryMb} measured={measuredMemory(m)} measuredAs="in use" total={m.capacity.memoryMb} format={memory} warnWhenFull />,
-    },
-    { header: "GPUs", align: "right", sort: byNumber((m) => m.capacity.gpus), cell: (m) => (m.capacity.gpus ? `${m.usedGpus} / ${m.capacity.gpus}` : "") },
-    { header: "Running", align: "right", sort: byNumber((m) => m.runningTasks), cell: (m) => count(m.runningTasks) },
-    { header: "Queue", sort: byNumber((m) => m.queue?.tasks ?? 0), cell: (m) => <Queue machine={m} /> },
-    { header: "Free disk", align: "right", nowrap: true, sort: byNumber((m) => m.freeDiskMb ?? -1), cell: (m) => m.freeDiskMb != null && size(m.freeDiskMb) },
-    ...(me.isAdmin ? [{ header: "", align: "right" as const, cell: (m: Machine) => <MachineActions machine={m} /> }] : []),
-  ];
 
   return (
     <Page
@@ -301,28 +151,36 @@ export function Machines({ me }: { me: User }) {
           <TextInput
             aria-label="Filter machines"
             placeholder="Filter by name or label"
-            w={240}
+            style={{ flex: "1 1 140px", maxWidth: 240 }}
             defaultValue={q}
             key={q}
             onBlur={(e) => setParams({ q: e.currentTarget.value.trim() })}
             onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
           />
           {q && <Button variant="subtle" size="compact-sm" onClick={() => setParams({ q: null })}>Show all</Button>}
+          <NativeSelect aria-label="Sort by" w={156} data={SORTS.map(({ value, label }) => ({ value, label }))} value={sort.value} onChange={(e) => setParams({ sort: e.currentTarget.value === SORTS[0]!.value ? null : e.currentTarget.value })} />
         </div>
-        <DataTable
-          rows={shown}
-          error={machines.error} updatedAt={machines.dataUpdatedAt}
-          rowKey={(m) => m.name}
-          empty={q ? "No machine matches." : "No machines yet."}
-          columns={columns}
-          defaultSort={{ by: "Machine", descending: false }}
-        />
-        <p className="sub" style={{ marginTop: 10 }}>
-          The second line under Cores and Memory is what the machine last measured: its load (the 1-minute load average) and the memory in use, including processes other than slaim's.
-          The policy agent puts tasks in each machine's queue; the machine starts them in their order as they fit, and a task that fits goes before one ahead of it that does not fit yet.
-          A draining machine starts nothing more from its queue, and its running tasks finish. A machine in the error state could not start a task; it is probed again every few minutes
-          {me.isAdmin ? ", or at once with Probe. To remove a machine: drain it, wait for its tasks to finish, then remove it; tasks still in its queue go back to the global queue." : "."}
-        </p>
+        <QueryError error={machines.error} updatedAt={machines.dataUpdatedAt} />
+        {history.error && !machines.error && <Notice tone="warning" title="Could not load the history">{history.error.message}</Notice>}
+        {!shown && !machines.error && <Loader size="sm" aria-label="Loading" />}
+        {shown?.length === 0 && <Text c="dimmed" size="sm">{q ? "No machine matches." : "No machines yet."}</Text>}
+        {!!shown?.length && (
+          <>
+            <div className="keys" style={{ margin: "0 0 14px" }}>
+              <span className="muted">Last {HOURS} hours</span>
+              <CapacityKey />
+              <span className="muted">full height is the capacity slaim may use</span>
+            </div>
+            <div className="tiles">
+              {shown.map((m) => <Tile key={m.id} machine={m} history={history.data} />)}
+            </div>
+            <p className="sub" style={{ marginTop: 18 }}>
+              Measured are the load (the 1-minute load average) and the memory in use, including processes other than slaim's.
+              The policy agent puts tasks in each machine's queue; the machine starts them in their order as they fit, and a task that fits goes before one ahead of it that does not fit yet.
+              A draining machine starts nothing more from its queue, and its running tasks finish. A machine in the error state could not start a task; it is probed again every few minutes.
+            </p>
+          </>
+        )}
       </div>
 
       {(!!mismatches?.length || memoryGroups.error) && (

@@ -34,6 +34,7 @@ test("the website's API types match the server's", () => {
   expectTypeOf<Web.JobCounts>().toEqualTypeOf<Db.JobCounts>();
   expectTypeOf<Web.JobProgress>().toEqualTypeOf<Db.JobProgress>();
   expectTypeOf<Web.UsageSample>().toEqualTypeOf<Db.UsageSample>();
+  expectTypeOf<Web.MachineHistory>().toEqualTypeOf<Db.MachineHistory>();
   expectTypeOf<Web.FailingJob>().toEqualTypeOf<Db.FailingJob>();
   expectTypeOf<Web.WaitingJob>().toEqualTypeOf<Db.WaitingJob>();
   expectTypeOf<Omit<Web.ClusterSummary, "attention">>().toEqualTypeOf<Omit<ClusterSummary, "attention">>();

@@ -5,7 +5,7 @@
  * queries and the scheduler's rule for booked memory; route handlers only
  * pass these on.
  */
-import { capacity, type AgentLogEntry, type FailingJob, type Machine, type MachineQueue, type Store, type UserUsage, type WaitingJob } from "./db.ts";
+import { capacity, type AgentLogEntry, type FailingJob, type Machine, type MachineQueue, type MachineUse, type Store, type UserUsage, type WaitingJob } from "./db.ts";
 import { usageInput } from "./dispatcher.ts";
 import { runningUsage } from "./scheduler.ts";
 
@@ -44,6 +44,23 @@ export function machineViews(store: Store, now = Date.now()): MachineView[] {
     return { ...m, capacity: capacity(m), ...(use.get(m.name) ?? zero()), queue: q ? { tasks: q.tasks, cores: q.cores, since: q.since } : null };
   });
 }
+
+/**
+ * The machines' use now, as the history keeps it. An unreachable machine has
+ * not answered a poll for a while, and an unprobed one is not polled: what
+ * they measured last says nothing of now (the website shows none either).
+ */
+export const machineUse = (store: Store, now = Date.now()): (MachineUse & { id: number })[] =>
+  machineViews(store, now).map((m) => {
+    const measured = m.status !== "unreachable" && m.status !== "unprobed";
+    return {
+      id: m.id,
+      usedCores: m.usedCores,
+      scheduledMemoryMb: m.scheduledMemoryMb,
+      load1: measured ? m.load1 : null,
+      memoryInUseMb: measured && m.memoryMb !== null && m.freeMemoryMb !== null ? m.memoryMb - m.freeMemoryMb : null,
+    };
+  });
 
 /** `unprobed` here: its probe has failed, so it takes no tasks until someone acts. */
 export type DownStatus = "unreachable" | "error" | "unprobed";

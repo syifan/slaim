@@ -2,13 +2,15 @@
  * Fills a Store with a cluster at the scale the website is built for: 200
  * machines, about 40 users, about 2,500 jobs over the last month (one of
  * 100,000 tasks), tasks in the global queue and in machines' queues, what
- * the policy agent did, and a day of use history. Only
- * the Store's own methods write; a fake clock stands in for the time each
- * step happened. Deterministic: the same `now` gives the same data.
+ * the policy agent did, and a day of use history, of the cluster and of each
+ * machine. Only the Store's own methods write; a fake clock stands in for
+ * the time each step happened. Deterministic: the same `now` gives the same
+ * data.
  */
 import type { PolicyEvent } from "../src/policy/events.ts";
 import { fingerprint, type Resources } from "../src/scheduler.ts";
-import { contentHash, USAGE_SAMPLE_MS, type QueueChange, type Store } from "../src/db.ts";
+import { contentHash, USAGE_SAMPLE_MS, type MachineUse, type QueueChange, type Store } from "../src/db.ts";
+import { machineViews } from "../src/views.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -188,6 +190,19 @@ export function machineSpecs(now: number): MachineSpec[] {
   set("grace-6", "error", 5 * HOUR);
   for (const name of ["epyc-012", "epyc-013", "epyc-099", "gpu-03"]) set(name, "draining");
   return specs;
+}
+
+/**
+ * What a machine measures while slaim holds this much of it: its tasks use
+ * less or a little more than they declared, each machine's in its own
+ * proportion, and the system takes some too.
+ */
+export function measured(name: string, held: Pick<MachineUse, "usedCores" | "scheduledMemoryMb">, memoryMb: number): { load1: number; memoryInUseMb: number } {
+  const r = random([...name].reduce((n, c) => n * 31 + c.charCodeAt(0), 7));
+  return {
+    load1: Math.round((0.4 + held.usedCores * (0.55 + 0.55 * r.next())) * 100) / 100,
+    memoryInUseMb: Math.min(memoryMb, 0.02 * memoryMb + held.scheduledMemoryMb * (0.4 + 0.55 * r.next())),
+  };
 }
 
 /** Where tasks can go: free resources per machine. Tasks are spread at random, as a scheduler with many jobs ends up doing. */
@@ -472,6 +487,18 @@ export function seed(store: Store, now = Date.now()): Seeded {
 
       // ---- a day of use, every five minutes, ending at what runs now
       const current = store.usageByUser();
+      const held = new Map(machineViews(store, now).map((m) => [m.name, m]));
+      /** What a machine held and measured `ago` hours before now: waves that end at what it holds now, and lower before the big sweep came. */
+      const machineUse = (m: MachineSpec, k: number, t: number, ago: number) => {
+        const v = held.get(m.name)!;
+        // One that takes no tasks now was as busy as the others until it went down, or until it was drained an hour ago.
+        const until = m.downSince ?? (m.state === "draining" ? now - HOUR : now);
+        const full = m.state === "ready" ? v : { usedCores: 0.8 * m.cores, scheduledMemoryMb: 0.6 * m.memoryMb };
+        const share = t > until ? 0 : (ago > 15.3 ? 0.35 : Math.min(1, 0.35 + (15.3 - ago) / 1.5)) * (1 - 0.45 * Math.sin((ago * Math.PI) / (3 + (k % 7))) ** 2);
+        const use = { usedCores: Math.round(full.usedCores * share), scheduledMemoryMb: Math.round(full.scheduledMemoryMb * share) };
+        const down = m.downSince !== undefined && t > until;
+        return { id: v.id, ...use, ...(down ? { load1: null, memoryInUseMb: null } : measured(m.name, use, m.memoryMb)) };
+      };
       const first = Math.ceil((now - DAY) / USAGE_SAMPLE_MS) * USAGE_SAMPLE_MS;
       for (let t = first; t <= now; t += USAGE_SAMPLE_MS) {
         const ago = (now - t) / HOUR;
@@ -482,7 +509,7 @@ export function seed(store: Store, now = Date.now()): Seeded {
           const waitingShare = u.user === "syifan" ? (ago > 15.3 ? 0 : 1) : Math.max(0, 0.5 + 0.5 * Math.sin(t / (5 * HOUR) + k));
           return { user: u.user, cores: Math.round(u.cores * share), running: Math.round(u.running * share), waiting: Math.round(u.waiting * waitingShare) };
         });
-        store.addUsageSample(t, samples.filter((s) => s.cores > 0 || s.waiting > 0));
+        store.addUsageSample(t, samples.filter((s) => s.cores > 0 || s.waiting > 0), machines.map((m, k) => machineUse(m, k, t, ago)));
       }
       clock = now;
       return { machines, bigJobId, jobs: plans.length + 2, tasks: taskCount };

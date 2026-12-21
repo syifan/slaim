@@ -70,7 +70,7 @@ const big = seeded.bigJobId;
 const pages: Record<string, string[]> = {
   "Shell": ["/api/me", "/api/info"],
   "Cluster": ["/api/cluster/summary", "/api/cluster/history?hours=24", "/api/machines"],
-  "Machines": ["/api/machines", "/api/memory"],
+  "Machines": ["/api/machines", "/api/machines/history?hours=6", "/api/memory", "/api/machines/history?hours=24&machine=epyc-031"],
   "Jobs": [
     "/api/jobs?state=unfinished&limit=25",
     "/api/jobs/counts",

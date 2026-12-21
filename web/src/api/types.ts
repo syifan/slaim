@@ -222,6 +222,25 @@ export interface UsageSample {
   cores: Record<string, number>;
 }
 
+/** A machine's use: what slaim has booked on it, and what the whole machine measured, other processes included. */
+export interface MachineUse {
+  usedCores: number;
+  scheduledMemoryMb: number;
+  /** Null, as is the next one, if there was no current measurement. */
+  load1: number | null;
+  memoryInUseMb: number | null;
+}
+
+/**
+ * Machines' use every few minutes: `GET /api/machines/history`. The times,
+ * and for each machine by name a list per value, in the order of the times;
+ * null where there is none.
+ */
+export interface MachineHistory {
+  at: number[];
+  machines: Record<string, { [K in keyof MachineUse]: (number | null)[] }>;
+}
+
 export interface AttentionMachine {
   name: string;
   /** `unprobed`: its probe has failed. */

@@ -20,7 +20,7 @@ import { runDir, type Store } from "../src/db.ts";
 import { FakeExecutor } from "../src/executor/fake.ts";
 import { matches } from "../src/scheduler.ts";
 import { machineViews } from "../src/views.ts";
-import { seed } from "./seed.ts";
+import { measured, seed } from "./seed.ts";
 
 /**
  * What the demo's stand-in agent puts in the machines' queues in a run: each
@@ -114,6 +114,19 @@ for (const t of slaim.store.runningTasks()) {
   });
 }
 
+// What the workers measure follows what runs on them.
+const measure = () => {
+  for (const m of machineViews(slaim.store)) {
+    const worker = executor.workers.get(m.name);
+    if (!worker) continue; // added in the demo
+    const { load1, memoryInUseMb } = measured(m.name, m, worker.probe.memoryMb);
+    worker.load1 = load1;
+    worker.freeMemoryMb = worker.probe.memoryMb - memoryInUseMb;
+  }
+};
+measure();
+const measuring = setInterval(measure, 10_000);
+
 // Every few seconds some running tasks end; about one in a hundred fails.
 const FAILURES = ["Segmentation fault (core dumped)", "Error: config configs/mi300x-096.json not found", "Killed"];
 let n = 0;
@@ -137,6 +150,7 @@ slaim.start();
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.once(signal, () => {
     clearInterval(churn);
+    clearInterval(measuring);
     slaim.closing();
     server.close(() => void slaim.stop().finally(() => process.exit(0)));
   });
