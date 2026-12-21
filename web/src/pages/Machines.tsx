@@ -208,17 +208,42 @@ function Queue({ machine: m }: { machine: Machine }) {
   );
 }
 
-/** Used against available, with a thin bar under the numbers. */
-function Use({ used, total, format, warnWhenFull = false }: { used: number; total: number; format: (n: number) => string; warnWhenFull?: boolean }) {
+/**
+ * What is scheduled against what slaim may use and, under it, what the
+ * machine measured, each with a thin bar; a bar is full when its amount is
+ * more than that. No measured line where there is no measurement.
+ */
+function Use({ scheduled, measured, measuredAs, total, format, warnWhenFull = false }: {
+  scheduled: number;
+  measured: number | null;
+  /** What the measured amount is, written after it: "load", "in use". */
+  measuredAs: string;
+  total: number;
+  format: (n: number) => string;
+  warnWhenFull?: boolean;
+}) {
   if (!total) return <span className="muted">none</span>;
-  const share = Math.min(used / total, 1);
+  const color = warnWhenFull && scheduled / total >= 0.9 ? TONE_COLOR.bad : TONE_COLOR.active;
   return (
     <div style={{ minWidth: 92, whiteSpace: "nowrap" }}>
-      <span>{format(used)}</span> <span className="muted">/ {format(total)}</span>
-      <SegmentBar segments={[{ value: used, color: warnWhenFull && share >= 0.9 ? TONE_COLOR.bad : TONE_COLOR.active, label: "in use" }]} total={total} label={`${format(used)} of ${format(total)}`} />
+      <span>{format(scheduled)}</span> <span className="muted">/ {format(total)} scheduled</span>
+      <SegmentBar segments={[{ value: scheduled, color, label: "scheduled" }]} total={total} label={`${format(scheduled)} of ${format(total)} scheduled`} />
+      {measured !== null && (
+        <>
+          <span>{format(measured)}</span> <span className="muted">{measuredAs}</span>
+          <SegmentBar segments={[{ value: measured, color: TONE_COLOR.neutral, label: measuredAs }]} total={total} label={`${format(measured)} ${measuredAs}, of ${format(total)}`} />
+        </>
+      )}
     </div>
   );
 }
+
+// What the last poll measured on the whole machine, other processes than
+// slaim's included. An unreachable machine has not answered a poll for a
+// while, so what it measured last is not shown.
+const measuredLoad = (m: Machine) => (m.status === "unreachable" ? null : m.load1);
+const measuredMemory = (m: Machine) =>
+  m.status === "unreachable" || m.memoryMb === null || m.freeMemoryMb === null ? null : m.memoryMb - m.freeMemoryMb;
 
 const STATUS_ORDER = ["unreachable", "error", "unprobed", "draining", "ready"];
 const statusOf = (m: Machine) => (m.status !== "ready" ? m.status : m.draining ? "draining" : "ready");
@@ -249,12 +274,19 @@ export function Machines({ me }: { me: User }) {
     // Always there: a column that comes and goes would remount the row's actions, and with them an open note editor.
     { header: "Note", cell: (m) => m.note && <Text className="cell-text" size="xs" maw={320} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{m.note}</Text> },
     { header: "System", nowrap: true, sort: byText((m) => `${m.os} ${m.arch}`), cell: (m) => m.os && <span className="muted">{m.os} {m.arch}</span> },
-    { header: "Cores", sort: byNumber((m) => m.usedCores / (m.capacity.cores || 1)), cell: (m) => <Use used={m.usedCores} total={m.capacity.cores} format={num} /> },
-    { header: "Memory scheduled", sort: byNumber((m) => m.scheduledMemoryMb / (m.capacity.memoryMb || 1)), cell: (m) => <Use used={m.scheduledMemoryMb} total={m.capacity.memoryMb} format={memory} warnWhenFull /> },
+    {
+      header: "Cores",
+      sort: byNumber((m) => m.usedCores / (m.capacity.cores || 1)),
+      cell: (m) => <Use scheduled={m.usedCores} measured={measuredLoad(m)} measuredAs="load" total={m.capacity.cores} format={num} />,
+    },
+    {
+      header: "Memory",
+      sort: byNumber((m) => m.scheduledMemoryMb / (m.capacity.memoryMb || 1)),
+      cell: (m) => <Use scheduled={m.scheduledMemoryMb} measured={measuredMemory(m)} measuredAs="in use" total={m.capacity.memoryMb} format={memory} warnWhenFull />,
+    },
     { header: "GPUs", align: "right", sort: byNumber((m) => m.capacity.gpus), cell: (m) => (m.capacity.gpus ? `${m.usedGpus} / ${m.capacity.gpus}` : "") },
     { header: "Running", align: "right", sort: byNumber((m) => m.runningTasks), cell: (m) => count(m.runningTasks) },
     { header: "Queue", sort: byNumber((m) => m.queue?.tasks ?? 0), cell: (m) => <Queue machine={m} /> },
-    { header: "Load", align: "right", sort: byNumber((m) => m.load1 ?? -1), cell: (m) => m.load1?.toFixed(1) },
     { header: "Free disk", align: "right", nowrap: true, sort: byNumber((m) => m.freeDiskMb ?? -1), cell: (m) => m.freeDiskMb != null && size(m.freeDiskMb) },
     ...(me.isAdmin ? [{ header: "", align: "right" as const, cell: (m: Machine) => <MachineActions machine={m} /> }] : []),
   ];
@@ -286,6 +318,7 @@ export function Machines({ me }: { me: User }) {
           defaultSort={{ by: "Machine", descending: false }}
         />
         <p className="sub" style={{ marginTop: 10 }}>
+          The second line under Cores and Memory is what the machine last measured: its load (the 1-minute load average) and the memory in use, including processes other than slaim's.
           The policy agent puts tasks in each machine's queue; the machine starts them in their order as they fit, and a task that fits goes before one ahead of it that does not fit yet.
           A draining machine starts nothing more from its queue, and its running tasks finish. A machine in the error state could not start a task; it is probed again every few minutes
           {me.isAdmin ? ", or at once with Probe. To remove a machine: drain it, wait for its tasks to finish, then remove it; tasks still in its queue go back to the global queue." : "."}

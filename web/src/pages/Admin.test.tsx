@@ -229,6 +229,32 @@ test("other users see no machine actions", async () => {
   expect(screen.queryByRole("button", { name: "Actions for marin-1" })).toBeNull();
 });
 
+test("a machine shows what is scheduled and, under it, what it measured; an unreachable one only what is scheduled", async () => {
+  const busy: Machine = {
+    ...machine, draining: false, memoryMb: 24_576, capacity: { cores: 8, memoryMb: 24_576, gpus: 0 },
+    runningTasks: 2, usedCores: 2, usedMemoryMb: 20_480, scheduledMemoryMb: 20_480, load1: 4.38, freeMemoryMb: 6_144, measuredAt: 1,
+  };
+  serve({ "GET /api/machines": () => json([busy, { ...busy, id: 2, name: "marin-2", host: "marin-2", status: "unreachable" }]) });
+  renderApp(<Machines me={user(false)} />, "/machines");
+  const row = async (name: string) => within((await screen.findByTitle(`slaim@${name}:~/slaim`)).closest("tr")!);
+
+  const ready = await row("marin-1");
+  expect(ready.getByText("/ 8 scheduled")).toBeTruthy();
+  expect(ready.getByText("/ 24.0 GB scheduled")).toBeTruthy();
+  expect(ready.getByText("4.38")).toBeTruthy();
+  expect(ready.getByText("load")).toBeTruthy();
+  expect(ready.getByText("18.0 GB")).toBeTruthy();
+  expect(ready.getByText("in use")).toBeTruthy();
+
+  const away = await row("marin-2");
+  expect(away.getByText("/ 8 scheduled")).toBeTruthy();
+  expect(away.queryByText("load")).toBeNull();
+  expect(away.queryByText("in use")).toBeNull();
+
+  expect(screen.getByRole("columnheader", { name: "Memory" })).toBeTruthy();
+  expect(screen.queryByRole("columnheader", { name: "Load" })).toBeNull();
+});
+
 test("the memory check that cannot be read says so instead of vanishing", async () => {
   serve({
     "GET /api/machines": () => json([machine]),
