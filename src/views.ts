@@ -47,12 +47,12 @@ export function machineViews(store: Store, now = Date.now()): MachineView[] {
 
 /**
  * The machines' use now, as the history keeps it. An unreachable machine has
- * not answered a poll for a while: what it measured last says nothing of now
- * (the website shows none for it either).
+ * not answered a poll for a while, and an unprobed one is not polled: what
+ * they measured last says nothing of now (the website shows none either).
  */
 export const machineUse = (store: Store, now = Date.now()): (MachineUse & { id: number })[] =>
   machineViews(store, now).map((m) => {
-    const measured = m.status !== "unreachable";
+    const measured = m.status !== "unreachable" && m.status !== "unprobed";
     return {
       id: m.id,
       usedCores: m.usedCores,

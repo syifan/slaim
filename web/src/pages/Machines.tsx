@@ -169,7 +169,7 @@ export function Machines({ me }: { me: User }) {
             <div className="keys" style={{ margin: "0 0 14px" }}>
               <span className="muted">Last {HOURS} hours</span>
               <CapacityKey />
-              <span className="muted">full height: all slaim may use</span>
+              <span className="muted">full height is the capacity slaim may use</span>
             </div>
             <div className="tiles">
               {shown.map((m) => <Tile key={m.id} machine={m} history={history.data} />)}

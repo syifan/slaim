@@ -471,6 +471,17 @@ describe("cluster summary and history", () => {
     expect(store.machineHistory(0, store.getMachine("m3")!.id)).toEqual({ at: [], machines: {} });
     expect(store.usageHistory(0)).toHaveLength(3);
   });
+
+  it("records no measurement of a machine that is not polled since its SSH settings changed and the probe failed", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    Object.assign(c.executor.workers.get("m1")!, { load1: 3, freeMemoryMb: 100 });
+    await c.tick();
+    expect(machineUse(c.slaim.store)).toMatchObject([{ load1: 3, memoryInUseMb: expect.any(Number) }]);
+    c.executor.workers.get("m1")!.reachable = false;
+    expect((await c.api("admin", "POST", "/api/admin/machines/m1/ssh", { sshUser: "other" })).body).toMatchObject({ status: "unprobed", load1: 3, freeMemoryMb: 100 });
+    expect(machineUse(c.slaim.store)).toMatchObject([{ load1: null, memoryInUseMb: null }]);
+  });
 });
 
 /** A job of alice's; its tasks declare 1 core and 100 MB unless they say otherwise. */

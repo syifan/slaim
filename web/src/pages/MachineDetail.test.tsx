@@ -37,12 +37,13 @@ test("a machine's page shows what is scheduled, what it measured, its queue and 
   expect(screen.queryByRole("button", { name: "Actions for marin-1" })).toBeNull();
 });
 
-test("an unreachable machine shows why, and nothing it measured before", async () => {
-  serveMachines([busy({ status: "unreachable", error: "ssh: connection timed out" })]);
+test.each(["unreachable", "unprobed"] as const)("an %s machine shows why, and nothing it measured before", async (status) => {
+  serveMachines([busy({ status, error: "ssh: connection timed out" })]);
   renderApp(page(), "/machines/marin-1");
   expect(await screen.findByText("ssh: connection timed out")).toBeTruthy();
-  expect(screen.getByText("unreachable")).toBeTruthy();
+  expect(screen.getByText(status)).toBeTruthy();
   expect((await fact("Cores")).textContent).toBe("2 / 8 scheduled");
+  expect((await fact("Memory")).textContent).toBe("20.0 GB / 24.0 GB scheduled");
   expect(screen.getByText(/2 cores scheduled, load not measured/)).toBeTruthy();
 });
 

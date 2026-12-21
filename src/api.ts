@@ -111,7 +111,8 @@ function newTasks(tasks: z.infer<typeof taskSchema>[], defaults: z.infer<typeof 
 }
 
 const machineSchema = z.strictObject({
-  name: z.string().regex(/^[\w.-]+$/),
+  // Names stand in addresses, where "." and ".." mean something else.
+  name: z.string().regex(/^[\w.-]+$/).refine((n) => n !== "." && n !== "..", { message: 'must not be "." or ".."' }),
   host: z.string().regex(/^[\w.:-]+$/).optional(),
   port: z.number().int().positive().optional(),
   sshUser: sshUserSchema.optional(),
