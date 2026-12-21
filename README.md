@@ -9,12 +9,17 @@ members submit work through AI agents.
 - **Agents are the users.** Work comes in through a REST API. The site serves
   an [llms.txt](src/instructions.ts) that tells a user's agent how to submit
   jobs, upload inputs and fetch outputs.
-- **Two layers of scheduling.** An LLM policy agent reads what people want
-  in their own words (the admins' global note, sessions such as "do not run my jobs
-  on marin-5 between 8 am and 10 pm", the intents of jobs) and decides which
-  jobs may start, when and on which machines. A deterministic scheduler then
-  places their tasks (priorities, a resource ledger per worker, memory
-  learning with slow start). Without an API key there is only the scheduler.
+- **Two levels of scheduling.** New tasks wait in a global queue. An LLM
+  policy agent reads what people want in their own words (the admins' global
+  note, machines' notes, sessions such as "do not run my jobs on marin-5
+  between 8 am and 10 pm", the intents of jobs) and moves tasks in bulk into
+  per-machine queues, in the order they should start. On each machine a
+  deterministic dispatcher starts the tasks of its queue as they fit (a
+  resource ledger per worker, memory learning with slow start, a load
+  limit). Without the agent, and so without an API key, nothing new starts.
+
+A task is `queued` (in the global queue), then `pending` (in a machine's
+queue), `running`, and at last `succeeded`, `failed` or `cancelled`.
 
 The full specification is in [docs/requirements.md](docs/requirements.md).
 
@@ -125,19 +130,30 @@ slaim refuses while it still has cancelled or requeued tasks to kill there
 good, the page then offers to force the removal
 (`DELETE /api/admin/machines/<name>?force=true`).
 
-Each machine has a preference (default 0); a task goes to the fitting machine
-with the highest preference, then by name. Admins set it on the Machines page,
-and the policy agent sets it for words such as "use the x86 machines
-before the arm64 ones".
+Each machine has a **queue**, which the policy agent fills from the global
+queue and may take tasks back from. The machine starts the tasks of its queue
+in their order as they fit; a task that fits goes before one ahead of it
+that does not fit yet. The agent refuses to put there what can never run on
+the machine (another OS, architecture or labels than the job asks for, or
+more cores, memory, GPUs or free disk than the machine has). The queues have
+no size limit: the agent keeps each machine supplied, and every task that
+ends wakes it. The Machines page shows each queue: its tasks, the cores they
+declare, and how long the oldest has waited.
 
 A machine can have a **note**, in plain language: "Note" in its menu on the
 Machines page. Every user sees it there, and the policy agent keeps to it as to
 the global note: write there what holds for this machine only, e.g. "someone works
 at it during the day, use it only from 8 pm to 8 am". If an admin says such a
 thing in a session, the agent may write it into the note itself.
-For times at which nobody's tasks may start on a machine the agent **pauses**
-it, and resumes it later; the Machines page shows that and why. Tasks that run
-when such a time begins are not stopped.
+For times at which nobody's tasks may start on a machine the agent takes the
+tasks out of its queue, by a wake-up it schedules for that time, and puts
+them back later. Tasks that run when such a time begins are not stopped.
+
+**Draining** a machine (Machines page) makes it start nothing more from its
+queue; what runs there finishes. Its pending tasks stay in the queue until
+the agent takes them back to the global queue. A machine that becomes
+unreachable keeps its queue too; its running tasks go back to the global
+queue for a new attempt, and the agent is told.
 
 A machine gets tasks only while it is `ready`, which takes a successful probe
 (the probe also measures its load and free memory). If a task cannot be
@@ -163,12 +179,19 @@ finishes with the settings it started with. Removing the key, however, stops
 it at once: it changes nothing any more, and what it was given waits until the
 agent is on again.
 
-While the agent is on, **every new job waits for it**: the job's tasks start
-only after the agent has released the job, however long that takes. Every
-submission thus costs a run of the model, or a share of one, as what arrives
-during a run is handled together in the next. The agent may also hold a job,
-limit the machines its tasks may start on, set its priority, reserve machines
-and set quotas. It cancels a job only if a session of the job's owner, a
+**Every task waits for the agent**: it starts only after the agent has put it
+in a machine's queue, however long that takes. Every submission thus costs a
+run of the model, or a share of one, as what arrives during a run is handled
+together in the next; so does every finished task, as the agent keeps the
+queues fed. Events about tasks of the same job on the same machine add up
+while they wait for a run. The agent's tools: put tasks of a job in a
+machine's queue (a count, in submission order, optionally a range of
+indices), take them back, move a job's tasks to the front or the back of a
+queue, query the state, a job, a machine or a session, write notes and
+messages, schedule wake-ups (once, or every day or some weekdays at a time
+of day), and cancel a job. It never writes SQL; each tool is one statement
+or transaction, also on a job of 100,000 tasks, and every change is logged
+with its reason. It cancels a job only if a session of the job's owner, a
 message, the global note or the job's own intent calls for it, which it names. slaim
 checks that this exists, that a session is the job owner's own and still counts, that
 a message was written in a session of the owner's, and
@@ -194,7 +217,7 @@ unfinished. The agent may ask something back: the session
 is then marked as waiting for a reply, its user finds it at the top of the
 Policy agent page. Until the reply the agent writes nothing more there, does
 not answer the session, and cancels nothing because of it. The
-run that asked may still do what can be undone, e.g. limit a job's machines; the
+run that asked may still do what can be undone, e.g. put tasks in a queue; the
 reply wakes another run. slaim sends no e-mail: one has to look, or have one's agent wait for
 messages (`GET /api/messages`). After 20 messages sent with personal API
 tokens since the last one from a login session, i.e. on the website, a
@@ -222,19 +245,21 @@ a session, the agent may write it into the global note itself. What concerns
 one machine belongs in that machine's note instead.
 
 For rules that depend on the time, the agent
-schedules its own wake-ups; they are listed there too. It takes times as
-meant in the time zone of the head's process, unless the text says otherwise;
-set `TZ` for the service if that is not the team's.
+schedules its own wake-ups, once or repeating; they are listed there too. It
+takes times as meant in the time zone of the head's process, unless the text
+says otherwise; set `TZ` for the service if that is not the team's. A
+repeating wake-up keeps to the local time across changes of daylight saving
+time: a time that the clocks skip fires when they jump, one that occurs twice
+fires once. After the head was down it fires once, not once per missed time.
 
-Times are not exact. When a wake-up is due, also one missed while the head was
-down, tasks of jobs that were already released may still start under the old
-settings until the agent has answered, which takes longer while its provider
-fails. Such tasks then run to their end.
+Times are not exact. When a wake-up is due, tasks already in a machine's
+queue may still start there until the agent has answered, which takes longer
+while its provider fails. Such tasks then run to their end.
 
-Without a key, jobs start at once, and sessions get no answer.
-Turning the agent off also suspends its holds, machine limits and pauses, as nobody
-could lift them; they apply again when it is turned on, and jobs that still
-wait for a first decision are handed to it again.
+**Without a key nothing new runs**: tasks stay in the global queue, and
+sessions get no answer. There is no fallback. While the agent is off or
+failing, machines go on starting what is already in their queues. When it is
+turned on, it is told about the jobs that came meanwhile.
 
 What wakes the agent (a new job, a new session, a message, the end of a session, a
 global note or a machine's note changed by an admin, a wake-up, a job's first failure, ...) waits in the database until a run that was given it succeeds, also across a
@@ -247,14 +272,14 @@ already changed, at most the 200 latest changes. A run that uses up its
 steps, or whose answer is cut off, counts as failed too. While attempts fail,
 the Policy agent page says so, since when and why.
 
-New jobs wait as long as attempts fail. If the same error comes back for ever
+New tasks wait in the global queue as long as attempts fail. If the same error comes back for ever
 because of a text, e.g. one the provider refuses, take that text out of the
 way: withdraw the session, change the global note or the machine's note, or cancel
 the job; for a message, withdraw its session or cancel its job. Where that is no
 longer possible, as the job is finished or the session answered, the text is
 left out after one failed attempt. The next attempt goes without it; the text of a withdrawn session is given to one more
 if the agent has something to undo for it. A copy that the agent made, e.g. in
-a wake-up's note or the reason of a hold or a pause, can outlive its source. Turning the
+a wake-up's note or the reason of a change, can outlive its source. Turning the
 agent off is then the way out, as it is if its model is gone for good.
 
 Every attempt is on record: the events, the exact instructions and prompt,
@@ -264,8 +289,8 @@ error. The definitions of the tools the model was offered are not in it. All
 users can read the record on the Policy agent page. A job's page links to
 the runs that were woken by an event about the job or changed something
 about it; a run that only looked at the job is not among them. Everyone can
-thus read the global note and the list of users with their quotas,
-which the prompt contains. A run blanks out the providers' API keys, those
+thus read the global note and the list of users, which the prompt
+contains. A run blanks out the providers' API keys, those
 configured when it started and those configured at the moment something is
 recorded or sent to the model, in its prompt and record and in the notes and
 messages that the agent writes; what is already recorded or already in the
@@ -313,8 +338,9 @@ The data directory holds:
 | `staging/` | Uploads in progress. |
 
 There are no database migrations yet. A version that changes the schema
-(the latest change, from version 4 to 5, puts all conversations into sessions and
-replaces the admins' policies with the global note)
+(the latest change, from version 5 to 6, adds the machines' queues and
+removes priorities, quotas, reservations, machine preferences, pauses and
+the agent's holds)
 refuses to start on a `slaim.db` of another version, and leaves the file as
 it is: start it with a new data directory.
 
@@ -324,15 +350,15 @@ The Admin page, for admins only:
 
 | Tab | Settings |
 | --- | --- |
-| Users | Who may log in, who is an admin, core quotas. |
-| Scheduler | Slow start, memory margin, load factor. The policy agent may tune these too. |
+| Users | Who may log in, who is an admin. |
+| Scheduler | The dispatcher's hardware safety: slow start, memory margin, load factor. Admins only. |
 | Policy agent | The global note in plain language; the agent's provider, model, base URL, API key and maximum steps per run; a backup provider. |
 | Monitor | Poll interval (default 10 s), failed polls before a worker is unreachable and its tasks are requeued (3), minutes between probes of a machine in the `error` state (5), minutes a job waits before the agent is told (60). |
 | SSH defaults | SSH user (`slaim`) and work directory (`slaim`, relative to that user's home) of newly added machines, and extra arguments for every `ssh` call. |
 | Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings, monitor settings, SSH defaults, the global note, and a machine's SSH settings and note. Changes of users are not recorded, nor the agent's: its changes of notes are in its runs. |
 
-The policy agent cannot change these settings, apart from the scheduler
-parameters and, on an admin's word, the global note.
+The policy agent cannot change these settings, apart from the global note on
+an admin's word.
 
 ## How tasks run
 
@@ -363,8 +389,9 @@ Source layout:
 
 | Path | What |
 | --- | --- |
-| `src/scheduler.ts` | The deterministic scheduler, a pure function from state to placements. |
-| `src/dispatcher.ts` | Feeds the scheduler from the database and starts the placed tasks. |
+| `src/scheduler.ts` | The deterministic dispatcher's rule, a pure function from the machines' queues to the tasks that start. |
+| `src/dispatcher.ts` | Feeds it from the database and starts those tasks. |
+| `src/recurrence.ts` | When a repeating wake-up is due next, in local time. |
 | `src/monitor.ts` | Polls workers, each on its own: finished and lost tasks, memory peaks, load. |
 | `src/executor/` | What the head does on workers: `SshExecutor`, the sh scripts it runs, `FakeExecutor`. |
 | `src/policy/` | Event filter, batches and retries, the agent and its tools. |

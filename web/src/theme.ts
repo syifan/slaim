@@ -108,17 +108,16 @@ const TONES: Record<string, Tone> = {
   // tasks and jobs
   running: "active",
   succeeded: "good",
+  queued: "neutral",
   pending: "neutral",
   held: "neutral",
   idle: "neutral",
-  lost: "neutral",
   failed: "bad",
   cancelled: "warning",
   // machines
   ready: "good",
   unprobed: "neutral",
   draining: "warning",
-  paused: "warning",
   unreachable: "bad",
   error: "bad",
   // sessions

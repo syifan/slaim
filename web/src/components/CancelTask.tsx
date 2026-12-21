@@ -13,7 +13,7 @@ export function CancelTask({ task }: { task: Task }) {
     success: (t) => (t.state === "cancelled" ? `Task #${t.id} cancelled` : `Task #${t.id} had already ${t.state}`),
     invalidates: ["/api/jobs", "/api/tasks"],
   });
-  if (task.state !== "pending" && task.state !== "lost" && task.state !== "running") return null;
+  if (task.state !== "queued" && task.state !== "pending" && task.state !== "running") return null;
   return (
     <Button
       variant="default"

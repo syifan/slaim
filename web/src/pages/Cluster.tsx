@@ -22,7 +22,7 @@ const percent = (part: number, whole: number) => (whole > 0 ? Math.round((part /
 function heatState(m: Machine): { state: "down" | "draining" | "idle"; step: number } {
   if (m.status !== "ready") return { state: "down", step: 0 };
   const busy = m.capacity.cores > 0 ? m.usedCores / m.capacity.cores : 0;
-  return { state: m.draining || m.paused ? "draining" : "idle", step: Math.min(5, Math.floor(busy * 5) + 1) };
+  return { state: m.draining ? "draining" : "idle", step: Math.min(5, Math.floor(busy * 5) + 1) };
 }
 
 /** What most machines of a group are: "256 cores, 1.0 TB, 8 GPUs". */
@@ -55,7 +55,7 @@ function Heatmap({ machines }: { machines: Machine[] }) {
               const { state, step } = heatState(m);
               const what =
                 state === "down" ? `${m.status}${m.error ? `: ${m.error}` : ""}`
-                : `${cores(m.usedCores)} of ${cores(m.capacity.cores)} cores, ${plural(m.runningTasks, "task")}${m.draining ? ", draining" : ""}${m.paused ? `, paused by the policy agent: ${m.paused.reason}` : ""}`;
+                : `${cores(m.usedCores)} of ${cores(m.capacity.cores)} cores, ${plural(m.runningTasks, "task")}${m.queue ? `, ${plural(m.queue.tasks, "task")} in its queue` : ""}${m.draining ? ", draining" : ""}`;
               return (
                 <Tooltip key={m.name} label={`${m.name}: ${what}${m.note ? `. Note: ${m.note}` : ""}`} multiline maw={360} withinPortal openDelay={100}>
                   <Link
@@ -76,29 +76,19 @@ function Heatmap({ machines }: { machines: Machine[] }) {
           <i style={{ background: "var(--s-paper)", boxShadow: "inset 0 0 0 1.5px var(--s-fail)" }} /> unreachable or error
         </span>
         <span style={{ marginLeft: 10, display: "inline-flex", gap: 6, alignItems: "center" }}>
-          <i style={{ background: "repeating-linear-gradient(135deg, var(--s-warn) 0 2px, var(--s-paper) 2px 4px)" }} /> draining or paused
+          <i style={{ background: "repeating-linear-gradient(135deg, var(--s-warn) 0 2px, var(--s-paper) 2px 4px)" }} /> draining
         </span>
       </div>
     </div>
   );
 }
 
-const names = (list: string[], shown = 5) => (list.length <= shown ? list.join(", ") : `${list.slice(0, shown).join(", ")} and ${list.length - shown} more`);
-
 /** How an agent action reads in a sentence. */
 function agentAction(a: Extract<Attention, { kind: "agent" }>): React.ReactNode {
   const d = a.detail as Record<string, unknown>;
   switch (a.action) {
-    case "set_job_priority":
-      return <>Policy agent set <Link href={`/jobs/${String(d.jobId)}`}>#{String(d.jobId)}</Link> to priority {String(d.priority)}</>;
-    case "hold_job":
     case "cancel_job":
-    case "set_job_machines": {
-      const job = <Link href={`/jobs/${String(d.jobId)}`}>#{String(d.jobId)}</Link>;
-      if (a.action === "hold_job") return <>Policy agent holds {job}</>;
-      if (a.action === "cancel_job") return <>Policy agent cancelled {job}</>;
-      return <>Policy agent lets {job} start on {Array.isArray(d.machines) ? names(d.machines) : "any machine"}</>;
-    }
+      return <>Policy agent cancelled <Link href={`/jobs/${String(d.jobId)}`}>#{String(d.jobId)}</Link></>;
     case "resolve_session":
       return <>Policy agent answered <Link href={sessionPath(Number(d.sessionId))}>session #{String(d.sessionId)}</Link></>;
     case "end_session":
@@ -106,23 +96,12 @@ function agentAction(a: Extract<Attention, { kind: "agent" }>): React.ReactNode 
     case "schedule_wakeup":
     case "cancel_wakeup":
       return `Policy agent ${a.action === "schedule_wakeup" ? "scheduled" : "cancelled"} a wake-up`;
-    case "set_user_quota":
-      return d.maxCores == null ? `Policy agent removed ${String(d.user)}'s quota` : `Policy agent capped ${String(d.user)} at ${cores(Number(d.maxCores))} cores`;
-    case "create_reservation":
-      return `Policy agent reserved ${String(d.machine)} for ${String(d.user)}`;
-    case "cancel_reservation":
-      return `Policy agent cancelled reservation ${String(d.reservationId)}`;
     case "set_machine_note":
       return `Policy agent changed the note on ${String(d.machine)}`;
     case "set_global_note":
       return "Policy agent changed the global note";
-    case "pause_machine":
-    case "resume_machine":
-      return `Policy agent ${a.action === "pause_machine" ? "paused" : "resumed"} ${String(d.machine)}`;
-    case "set_machine_preference":
-      return `Policy agent set the preference of ${String(d.machine)}`;
     default:
-      return `Policy agent changed the scheduler parameters`;
+      return `Policy agent: ${a.action.replaceAll("_", " ")}`;
   }
 }
 
@@ -146,7 +125,7 @@ function AttentionItem({ item, machines }: { item: Attention; machines: Machine[
         {item.machines.map((m, i) => <span key={m.name}>{i ? ", " : ""}<Link href={withQuery("/machines", { q: m.name })}>{m.name}</Link></span>).slice(0, 6)}
         {item.machines.length > 6 && ` and ${item.machines.length - 6} more`}.
         {downCores > 0 && ` ${cores(downCores)} cores${gpus ? ` and ${count(gpus)} GPUs` : ""} out of service.`}
-        {lost.some((m) => m.status === "unreachable") && " Tasks of unreachable machines run again elsewhere."}
+        {lost.some((m) => m.status === "unreachable") && " Their running tasks are queued again for the policy agent to place; tasks in their queues wait there."}
         {unprobed[0] && ` The probe of ${unprobed[0].name} failed: ${unprobed[0].error}`}
       </>
     );
@@ -154,16 +133,16 @@ function AttentionItem({ item, machines }: { item: Attention; machines: Machine[
     title = <><Link href={`/jobs/${item.jobId}?tasks=failed`}>Job #{item.jobId}</Link> has {plural(item.failed, "failed task")} in the last day</>;
     detail = `${item.user}: ${item.intent || item.name}. Last one ${ago(item.lastAt)}.`;
   } else if (item.kind === "waiting") {
-    title = <><Link href={`/jobs/${item.jobId}`}>Job #{item.jobId}</Link> has waited {duration(Date.now() - item.since)}</>;
+    title = <><Link href={`/jobs/${item.jobId}`}>Job #{item.jobId}</Link> has waited {duration(Date.now() - item.since)} in machines' queues</>;
     // What even the smallest task needs against the most any single machine has free.
     const least = item.taskResources.min;
-    const free = machines.filter((m) => m.status === "ready" && !m.draining && !m.paused);
+    const free = machines.filter((m) => m.status === "ready" && !m.draining);
     const most = (of: (m: Machine) => number) => Math.max(0, ...free.map(of));
     const short =
       least.gpus > 0 && most((m) => m.capacity.gpus - m.usedGpus) < least.gpus ? `the most free on any machine is ${plural(most((m) => m.capacity.gpus - m.usedGpus), "GPU")}`
       : most((m) => m.capacity.cores - m.usedCores) < least.cores ? `the most free on any machine is ${cores(most((m) => m.capacity.cores - m.usedCores))} ${most((m) => m.capacity.cores - m.usedCores) === 1 ? "core" : "cores"}`
       : null;
-    detail = `${item.user}: ${plural(item.waiting, "task")} waiting, each needs ${resourceRange(item.taskResources)}${short ? `; ${short}` : ""}.`;
+    detail = `${item.user}: ${plural(item.waiting, "task")} pending, each needs ${resourceRange(item.taskResources)}${short ? `; ${short}` : ""}.`;
   } else {
     title = agentAction(item);
     detail = `${ago(item.at)}. ${item.reason}`;
@@ -253,7 +232,8 @@ export function Cluster() {
         <h1 className="page-title">{percent(s.cores.used, s.cores.capacity)}% <small>busy, {cores(s.cores.used)} of {cores(s.cores.capacity)} cores</small></h1>
         <Kpi value={`${memory(s.memoryMb.scheduled)} of ${memory(s.memoryMb.capacity)}`}>memory scheduled</Kpi>
         {s.gpus.capacity > 0 && <Kpi value={`${count(s.gpus.used)} of ${count(s.gpus.capacity)}`}>GPUs</Kpi>}
-        <Kpi value={count(s.tasks.waiting)}>tasks waiting</Kpi>
+        <Kpi value={count(s.tasks.pending)}>tasks in machines' queues</Kpi>
+        <Kpi value={count(s.tasks.queued)}>in the global queue</Kpi>
         <Kpi value={`${count(s.machines.ready)} of ${count(s.machines.total)}`}>machines in service</Kpi>
       </div>
       <SegmentBar className="share" segments={shares} total={Math.max(s.cores.capacity, s.cores.used)} label="Cores in use by user" />

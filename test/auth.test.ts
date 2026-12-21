@@ -124,13 +124,15 @@ describe("users and admins", () => {
 
     expect((await c.api("admin", "PUT", "/api/admin/users/carol", { isAdmin: false })).body).toMatchObject({ login: "carol", isAdmin: false });
     expect((await c.api("carol", "GET", "/api/me")).status).toBe(200);
-    await c.api("admin", "PUT", "/api/admin/users/carol", { isAdmin: true, quotaCores: 16 });
-    expect((await c.api("carol", "GET", "/api/admin/users")).body.map((u: any) => [u.login, u.isAdmin, u.quotaCores])).toEqual([
-      ["admin", true, null],
-      ["alice", false, null],
-      ["bob", false, null],
-      ["carol", true, 16],
+    await c.api("admin", "PUT", "/api/admin/users/carol", { isAdmin: true });
+    expect((await c.api("carol", "GET", "/api/admin/users")).body.map((u: any) => [u.login, u.isAdmin])).toEqual([
+      ["admin", true],
+      ["alice", false],
+      ["bob", false],
+      ["carol", true],
     ]);
+    // Users have no quotas: what each may use is the policy agent's to decide.
+    expect((await c.api("admin", "PUT", "/api/admin/users/carol", { quotaCores: 16 })).status).toBe(400);
   });
 
   it("treats GitHub logins as case-insensitive: one identity per user", async () => {
@@ -144,8 +146,8 @@ describe("users and admins", () => {
 
     // Any spelling logs in as, and manages, the same user.
     expect((await c.api(null, "POST", "/api/auth/dev-login", { login: "ALICE-dev" })).body).toMatchObject({ status: "ok", login: "Alice-Dev" });
-    await c.api("admin", "PUT", "/api/admin/users/alice-DEV", { isAdmin: false, quotaCores: 8 });
-    expect(c.slaim.store.getUser("alice-dev")).toMatchObject({ login: "Alice-Dev", isAdmin: false, quotaCores: 8 });
+    await c.api("admin", "PUT", "/api/admin/users/alice-DEV", { isAdmin: false });
+    expect(c.slaim.store.getUser("alice-dev")).toMatchObject({ login: "Alice-Dev", isAdmin: false });
     expect((await c.api("admin", "DELETE", "/api/admin/users/ALICE-DEV")).status).toBe(200);
     expect(c.slaim.store.listUsers()).toHaveLength(3);
   });
@@ -161,22 +163,23 @@ describe("users and admins", () => {
     expect((await c.api("admin", "PUT", "/api/admin/users/Alice", { isAdmin: false })).body).toMatchObject({ login: "alice", isAdmin: false });
   });
 
-  it("knows a user's jobs, reservations and quota whatever the spelling of the login", async () => {
+  it("knows a user's jobs whatever the spelling of the login", async () => {
     const c = testCluster();
     await c.addMachine("m1");
     const { body: j } = await c.api("alice", "POST", "/api/jobs", job(2, { hold: true }));
     await c.api("admin", "DELETE", "/api/admin/users/alice");
-    await c.api("admin", "PUT", "/api/admin/users/Alice", { quotaCores: 1 });
-    c.slaim.store.addReservation({ machine: "m1", user: "ALICE", startsAt: 0, endsAt: Date.now() + 60_000, reason: "test" });
+    await c.api("admin", "PUT", "/api/admin/users/Alice", {});
 
-    // The job submitted as "alice" is still hers: she may release it,
+    // The job submitted as "alice" is still hers: she may start it,
     const login = (await c.api(null, "POST", "/api/auth/dev-login", { login: "Alice" })).body;
     expect(login.login).toBe("Alice");
     const asAlice = { authorization: `Bearer ${login.token}` };
     expect((await c.api(null, "POST", `/api/jobs/${j.id}/start`, undefined, asAlice)).status).toBe(200);
+    c.enqueue(j.id, "m1", 1);
     await c.slaim.dispatcher.settled();
-    // it runs on the machine reserved for her, and her quota of one core holds.
-    expect((await c.api("admin", "GET", `/api/jobs/${j.id}/tasks`)).body.map((t: any) => t.state)).toEqual(["running", "pending"]);
+    expect((await c.api("admin", "GET", `/api/jobs/${j.id}/tasks`)).body.map((t: any) => t.state)).toEqual(["running", "queued"]);
+    expect((await c.api(null, "GET", "/api/jobs?user=alice", undefined, asAlice)).body.map((x: any) => x.id)).toEqual([j.id]);
+    // and cancel it.
     expect((await c.api(null, "POST", `/api/jobs/${j.id}/cancel`, undefined, asAlice)).status).toBe(200);
   });
 

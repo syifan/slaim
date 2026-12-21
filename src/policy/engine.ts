@@ -1,6 +1,6 @@
 import type { AgentEvent, Store } from "../db.ts";
 import { INTERRUPTED, TURNED_OFF } from "./agent.ts";
-import { outlastsOff, redactEvent, wakesAgent, type PolicyEvent } from "./events.ts";
+import { outlastsOff, redactEvent, type PolicyEvent } from "./events.ts";
 import type { Redact } from "./redact.ts";
 
 /** One attempt at a batch of events with one provider; resolves to whether it succeeded. */
@@ -31,11 +31,10 @@ export interface AgentStatus {
 }
 
 /**
- * Decides when the policy agent runs. Events that pass the rule-based
- * filter are recorded in the database and wait there until a run that was
- * given them succeeds. At most one run is in progress; everything that
- * arrives meanwhile joins the next one, also if that is another attempt
- * after a failed one.
+ * Decides when the policy agent runs. Events are recorded in the database
+ * and wait there until a run that was given them succeeds. At most one run
+ * is in progress; everything that arrives meanwhile joins the next one, also
+ * if that is another attempt after a failed one.
  */
 export class PolicyEngine {
   private running: Promise<void> | null = null;
@@ -45,6 +44,8 @@ export class PolicyEngine {
   private failed = 0;
   /** Counts the changes of the agent's settings. */
   private generation = 0;
+  /** Whether the agent was on at the last change of its settings. */
+  private wasOn: boolean;
   private stopped = false;
   private whenIdle: (() => void)[] = [];
 
@@ -59,7 +60,7 @@ export class PolicyEngine {
    *   first, or none if it is off. It is asked for every event and at the start of every run, so
    *   a change of its settings applies from the next run, and a run in progress finishes as it
    *   started; but turning the agent off stops it.
-   * @param onChange called after each run, since the agent may have changed scheduler parameters.
+   * @param onChange called after each run, since the agent may have changed the machines' queues.
    * @param options.redact takes the agent's API keys out of the events that are recorded.
    */
   constructor(store: Store, agent: () => AgentRunner[], onChange: () => void, options: { redact: Redact; retry?: typeof RETRY | undefined }) {
@@ -68,7 +69,7 @@ export class PolicyEngine {
     this.onChange = onChange;
     this.redact = options.redact;
     this.retry = options.retry ?? RETRY;
-    store.agentOn = this.enabled;
+    this.wasOn = this.enabled;
   }
 
   get enabled(): boolean {
@@ -82,13 +83,13 @@ export class PolicyEngine {
   }
 
   /**
-   * Records the event for the agent. While the agent is off, most events are
+   * Records the event for the agent. While the agent is off, some events are
    * dropped (see `outlastsOff`). To be called in the transaction that makes
    * the change the event is about; a run starts only after that, as
    * transactions are synchronous.
    */
   emit(event: PolicyEvent): void {
-    if (!wakesAgent(event) || !(this.enabled || outlastsOff(event))) return;
+    if (!(this.enabled || outlastsOff(event))) return;
     this.store.addAgentEvent(redactEvent(event, this.redact));
     this.wake();
   }
@@ -102,14 +103,14 @@ export class PolicyEngine {
 
   /** Call after a change of the agent's settings: what waits is tried with the new ones at once, from the main provider on. */
   settingsChanged(): void {
-    const wasEnabled = this.store.agentOn;
-    this.store.agentOn = this.enabled;
+    const wasOn = this.wasOn;
+    this.wasOn = this.enabled;
     this.generation++;
     this.failed = 0;
     this.pause?.end();
     // Its events wait until the agent is on again, also if that is at once.
-    if (!this.store.agentOn) this.attempt?.abort(TURNED_OFF);
-    if (!wasEnabled) this.handOver();
+    if (!this.wasOn) this.attempt?.abort(TURNED_OFF);
+    if (!wasOn) this.handOver();
     this.wake();
   }
 
@@ -126,10 +127,10 @@ export class PolicyEngine {
     return this.running && !this.pause ? new Promise((resolve) => this.whenIdle.push(resolve)) : Promise.resolve();
   }
 
-  /** Hands over what the agent has to answer, whatever became of its events: open standalone sessions, some from while it was off, but not those that await a reply; and undecided jobs. */
+  /** Hands over what the agent has to answer, whatever became of its events: open standalone sessions, some from while it was off, but not those that await a reply; and the jobs it was never told about. */
   private handOver(): void {
     this.store.transaction(() => {
-      for (const j of this.store.undecidedJobs()) this.emit(this.store.jobSubmitted(j));
+      for (const j of this.store.unannouncedJobs()) this.emit(this.store.jobSubmitted(j));
       for (const s of this.store.openSessions()) if (!s.awaitingReply) this.emit(this.store.sessionStarted(s));
     });
   }

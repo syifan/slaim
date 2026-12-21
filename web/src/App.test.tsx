@@ -6,7 +6,7 @@ import { setToken } from "./api/client.ts";
 import { renderWholeApp } from "./test/render.tsx";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-const user = (login: string) => ({ login, isAdmin: false, quotaCores: null, createdAt: 0 });
+const user = (login: string) => ({ login, isAdmin: false, createdAt: 0 });
 const tokenRow = (id: number, name: string) => ({ id, user: "", name, kind: "api", createdAt: 1, lastUsedAt: null });
 
 test("a change of token starts over: nothing of the old login is shown under the new one", async () => {

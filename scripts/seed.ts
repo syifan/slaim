@@ -1,13 +1,14 @@
 /**
  * Fills a Store with a cluster at the scale the website is built for: 200
  * machines, about 40 users, about 2,500 jobs over the last month (one of
- * 100,000 tasks), what the policy agent did, and a day of use history. Only
+ * 100,000 tasks), tasks in the global queue and in machines' queues, what
+ * the policy agent did, and a day of use history. Only
  * the Store's own methods write; a fake clock stands in for the time each
  * step happened. Deterministic: the same `now` gives the same data.
  */
 import type { PolicyEvent } from "../src/policy/events.ts";
 import { fingerprint, type Resources } from "../src/scheduler.ts";
-import { contentHash, USAGE_SAMPLE_MS, type Store } from "../src/db.ts";
+import { contentHash, USAGE_SAMPLE_MS, type QueueChange, type Store } from "../src/db.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -160,8 +161,10 @@ const BIG: Project = {
 };
 
 export const BIG_TASKS = 100_000;
-/** The cores its owner may hold, set by the policy agent. */
-const BIG_QUOTA = 16_384;
+/** The cores the policy agent lets the big sweep hold, so that others' jobs go on. */
+const BIG_SHARE = 16_384;
+/** No limit: the seed puts tasks only where they fit. */
+const ANY: Resources = { cores: 1e9, memoryMb: 1e12, gpus: 1e6, diskMb: 1e12 };
 
 export function machineSpecs(now: number): MachineSpec[] {
   const specs: MachineSpec[] = [];
@@ -240,6 +243,14 @@ export function seed(store: Store, now = Date.now()): Seeded {
     return fn();
   };
   let taskCount = 0;
+  /** Puts a queued task in a machine's queue. */
+  const enqueue = (jobId: number, t: { idx: number }, machine: string) => store.enqueue({ machine, jobId, count: 1, firstIndex: t.idx, lastIndex: t.idx, fit: ANY });
+  /** Starts a queued task on a machine as the agent and the dispatcher do: through the machine's queue. */
+  const start = (jobId: number, t: { id: number; idx: number }, machine: string) => {
+    enqueue(jobId, t, machine);
+    if (!store.startTask(t.id)) throw new Error(`task ${t.id} did not start`);
+    store.confirmTaskStart(t.id);
+  };
   try {
     return store.transaction(() => {
       // ---- users and machines
@@ -249,7 +260,7 @@ export function seed(store: Store, now = Date.now()): Seeded {
       const machines = machineSpecs(now);
       for (const m of machines) {
         at(now - 30 * DAY, () => {
-          store.addMachine({ name: m.name, host: m.name, port: null, sshUser: "slaim", workDir: "slaim", labels: [m.label], preference: 0, capCores: null, capMemoryMb: null, capGpus: null });
+          store.addMachine({ name: m.name, host: m.name, port: null, sshUser: "slaim", workDir: "slaim", labels: [m.label], capCores: null, capMemoryMb: null, capGpus: null });
         });
         const seen = m.downSince ?? now - r.int(2, 9) * 1000;
         store.updateMachine(m.name, {
@@ -274,7 +285,8 @@ export function seed(store: Store, now = Date.now()): Seeded {
         tasks: number;
         /** When all tasks would be done at the job's pace. */
         doneAt: number;
-        priority: number;
+        /** Goes before the others in the machines' queues. */
+        urgent: boolean;
         held: boolean;
         cancelled: boolean;
         failRate: number;
@@ -292,14 +304,14 @@ export function seed(store: Store, now = Date.now()): Seeded {
         const failRate = r.weighted([[0, 70], [r.log(0.002, 0.05), 22], [r.log(0.2, 1), 8]] as const);
         plans.push({
           project, user: r.weighted(users), createdAt: now - age, tasks, doneAt: now - age + span,
-          priority: r.weighted([[0, 85], [r.pick([10, 20, 50]), 10], [r.pick([-10, -50]), 5]] as const),
+          urgent: r.next() < 0.1,
           held: r.next() < 0.012, cancelled: r.next() < 0.02, failRate, width,
         });
       }
-      // The big sweep runs within its owner's quota (see the agent's actions below).
+      // The big sweep holds a share of the cluster (see the agent's actions below).
       plans.push({
         project: BIG, user: "syifan", createdAt: now - 15 * HOUR - 20 * MINUTE, tasks: BIG_TASKS, doneAt: now + 26 * HOUR,
-        priority: 0, held: false, cancelled: false, failRate: 0.008, width: BIG_QUOTA - 400,
+        urgent: false, held: false, cancelled: false, failRate: 0.008, width: BIG_SHARE - 400,
       });
       plans.sort((a, b) => a.createdAt - b.createdAt);
 
@@ -310,7 +322,7 @@ export function seed(store: Store, now = Date.now()): Seeded {
         const commands = Array.from({ length: plan.tasks }, (_, i) => p.command(i, r));
         const jobId = at(plan.createdAt, () =>
           store.createJob({
-            user: plan.user, name: `${p.name}-${r.int(100, 999)}`, intent: p.intent(r), priority: plan.priority,
+            user: plan.user, name: `${p.name}-${r.int(100, 999)}`, intent: p.intent(r),
             os: "linux", arch: p.arch ?? null,
             labels: p.label ? [p.label] : [], token: `slaim_job_demo_${plans.indexOf(plan)}`, held: plan.held,
             tasks: commands.map((command, i) => ({ command, env: {}, fingerprint: fingerprint(command), ...declares(p, i) })),
@@ -333,10 +345,7 @@ export function seed(store: Store, now = Date.now()): Seeded {
         for (const t of ids.slice(0, finished)) {
           const doneAt = plan.createdAt + ((t.idx + r.next()) / Math.max(finished, 1)) * (stopAt - plan.createdAt);
           const ranFor = r.log(p.minutes[0], p.minutes[1]) * MINUTE;
-          at(Math.max(plan.createdAt, doneAt - ranFor), () => {
-            store.placeTask(t.id, r.pick(pool));
-            store.confirmTaskStart(t.id);
-          });
+          at(Math.max(plan.createdAt, doneAt - ranFor), () => start(jobId, t, r.pick(pool)));
           at(doneAt, () => {
             store.recordTaskPeak(t.id, declares(p, t.idx).memoryMb * r.log(0.3, 0.9));
             const fails = r.next() < plan.failRate;
@@ -351,9 +360,10 @@ export function seed(store: Store, now = Date.now()): Seeded {
         if (finished < plan.tasks) live.push({ plan, jobId, waiting: ids.slice(finished) });
       }
 
-      // ---- what runs now: the oldest unfinished jobs first, the big one last
-      live.sort((a, b) => (a.plan.project === BIG ? 1 : 0) - (b.plan.project === BIG ? 1 : 0) || b.plan.priority - a.plan.priority || a.plan.createdAt - b.plan.createdAt);
-      for (const { plan, waiting } of live) {
+      // ---- what runs now: urgent jobs first, then the oldest, the big one last
+      live.sort((a, b) => (a.plan.project === BIG ? 1 : 0) - (b.plan.project === BIG ? 1 : 0) || Number(b.plan.urgent) - Number(a.plan.urgent) || a.plan.createdAt - b.plan.createdAt);
+      const left: { plan: Plan; jobId: number; waiting: { id: number; idx: number }[] }[] = [];
+      for (const { plan, jobId, waiting } of live) {
         if (plan.held) continue;
         const p = plan.project;
         let running = 0;
@@ -362,13 +372,32 @@ export function seed(store: Store, now = Date.now()): Seeded {
           const machine = ledger.place(p, declares(p, t.idx));
           if (!machine) break;
           const startedAt = now - r.next() * Math.min(p.minutes[1] * MINUTE, now - plan.createdAt);
-          at(startedAt, () => {
-            store.placeTask(t.id, machine);
-            store.confirmTaskStart(t.id);
-          });
+          at(startedAt, () => start(jobId, t, machine));
           if (r.next() < 0.7) store.recordTaskPeak(t.id, declares(p, t.idx).memoryMb * r.log(0.3, 0.9));
           running++;
         }
+        if (running < waiting.length) left.push({ plan, jobId, waiting: waiting.slice(running) });
+      }
+
+      // ---- what waits in the machines' queues: most other jobs have some tasks
+      // there, on machines that suit them; the rest waits in the global queue.
+      const ready = new Set(machines.filter((m) => m.state === "ready").map((m) => m.name));
+      const inQueues = new Set<number>();
+      for (const { plan, jobId, waiting } of left) {
+        if (plan.project === BIG || r.next() < 0.3) continue;
+        inQueues.add(jobId);
+        const pool = pools.get(plan.project.label ?? "epyc")!.filter((m) => ready.has(m));
+        const machine = r.pick(pool);
+        const n = Math.min(waiting.length, r.int(1, 40));
+        at(now - r.next() * Math.min(HOUR, now - plan.createdAt), () => {
+          for (const t of waiting.slice(0, n)) enqueue(jobId, t, machine);
+        });
+      }
+      // The big sweep's next tasks, spread over the epyc machines that are ready.
+      const bigQueues: QueueChange[] = [];
+      for (const machine of pools.get("epyc")!.filter((m) => ready.has(m))) {
+        const tasks = at(now - r.next() * HOUR, () => store.enqueue({ machine, jobId: bigJobId, count: r.int(20, 120), fit: ANY }));
+        bigQueues.push({ machine, jobId: bigJobId, tasks });
       }
 
       // Two open jobs of a dispatcher that picks its next runs from the last results: one waits for it, one still runs.
@@ -377,7 +406,7 @@ export function seed(store: Store, now = Date.now()): Seeded {
         const createdAt = now - hoursAgo * HOUR;
         const jobId = at(createdAt, () =>
           store.createJob({
-            user: "syifan", name, intent: "Search the cache design space, each round around the best of the last one", priority: 0,
+            user: "syifan", name, intent: "Search the cache design space, each round around the best of the last one",
             os: "linux", arch: null, labels: [], token: `slaim_job_demo_${name}`, held: false, acceptsTasks: true, tasks: [],
           }),
         );
@@ -392,8 +421,7 @@ export function seed(store: Store, now = Date.now()): Seeded {
             const machine = ledger.place(project, t);
             if (!machine) break;
             at(addedAt + MINUTE, () => {
-              store.placeTask(t.id, machine);
-              store.confirmTaskStart(t.id);
+              start(jobId, t, machine);
               store.recordTaskPeak(t.id, t.memoryMb * 0.6);
             });
             if (!last || !runningOfLast) at(addedAt + (10 + t.idx % 40) * MINUTE, () => store.finishTask(t.id, 0, null));
@@ -405,10 +433,10 @@ export function seed(store: Store, now = Date.now()): Seeded {
       openJob(5, "cache-search-a", [16, 8, 8], 0);
       openJob(2.5, "cache-search-b", [16, 12, 12], 6);
 
-      // A few tasks of the big job were lost with epyc-112 and wait to run again.
-      const lost = store.listTasks({ jobId: bigJobId, state: "pending", limit: 2, order: "index" });
+      // A few tasks of the big job were lost with epyc-112 and are queued again.
+      const lost = store.listTasks({ jobId: bigJobId, state: "queued", limit: 2, order: "index" });
       for (const t of lost) {
-        at(now - 3 * HOUR - 20 * MINUTE, () => store.placeTask(t.id, "epyc-112"));
+        at(now - 3 * HOUR - 20 * MINUTE, () => start(bigJobId, t, "epyc-112"));
         at(now - 3 * HOUR - 12 * MINUTE, () => store.loseTask(t, { kill: false }));
       }
 
@@ -427,17 +455,20 @@ export function seed(store: Store, now = Date.now()): Seeded {
           for (const [action, detail, reason] of actions) store.logAgentAction(run, action, detail, reason);
           store.finishAgentRun(run, { summary });
         });
-      const someJob = (user: string) => live.find((l) => l.plan.user === user && !l.plan.held)?.jobId ?? bigJobId;
-      const jleeJob = someJob("jlee");
-      store.setJobPriority(jleeJob, 20);
-      store.setJobPriority(bigJobId, -5);
-      store.setUserQuota("syifan", BIG_QUOTA);
-      agent(now - 15 * HOUR, store.jobSubmitted(store.getJob(bigJobId)!), [["set_user_quota", { user: "syifan", maxCores: BIG_QUOTA, before: null }, "The 100,000-task sweep would take the whole cluster for two days; its intent allows others to go first"]], "Capped syifan at 16,384 cores.");
-      const reserved = { machine: "gpu-05", user: "kzhou", startsAt: now - 9 * HOUR, endsAt: now + 39 * HOUR, reason: "kzhou needs gpu-05 alone for timing measurements until Friday" };
-      const reservationId = at(reserved.startsAt, () => store.addReservation(reserved));
-      agent(reserved.startsAt, { type: "global_note_changed" }, [["create_reservation", { reservationId, machine: reserved.machine, user: reserved.user, startsAt: reserved.startsAt, endsAt: reserved.endsAt }, reserved.reason]], "Reserved gpu-05 for kzhou.");
-      agent(now - 2 * HOUR - 5 * MINUTE, { type: "job_waiting_long", jobId: jleeJob }, [["set_job_priority", { jobId: jleeJob, priority: 20, before: 0 }, "jlee's job has waited over an hour and its intent mentions tomorrow's deadline"]], "Raised one job's priority.");
-      agent(now - 25 * MINUTE, { type: "global_note_changed" }, [["set_job_priority", { jobId: bigJobId, priority: -5, before: 0 }, "Its intent says other people's short jobs may go first; three users have been waiting for over an hour"]], "Lowered the big sweep slightly.");
+      const changes = (action: string, list: QueueChange[], reason: string): [string, unknown, string][] =>
+        list.filter((c) => c.tasks > 0).map((c) => [action, c, reason]);
+      agent(
+        now - 15 * HOUR, store.jobSubmitted(store.getJob(bigJobId)!),
+        changes("enqueue", bigQueues.slice(0, 12), "The 100,000-task sweep would take the whole cluster for two days; its intent allows others to go first, so it gets about 16,000 cores"),
+        "Put the sweep in the epyc machines' queues, a share of each.",
+      );
+      const jlee = left.find((l) => l.plan.user === "jlee" && inQueues.has(l.jobId));
+      if (jlee) {
+        const moved = at(now - 2 * HOUR - 5 * MINUTE, () => store.reorder({ jobId: jlee.jobId, to: "front" }));
+        agent(now - 2 * HOUR - 5 * MINUTE, { type: "job_waiting_long", jobId: jlee.jobId }, changes("reorder", moved, "jlee's job has waited over an hour and its intent mentions tomorrow's deadline"), "Put one job first in its machine's queue.");
+      }
+      const back = at(now - 25 * MINUTE, () => store.dequeue({ machine: bigQueues[0]!.machine, jobId: bigJobId, count: 10 }));
+      agent(now - 25 * MINUTE, { type: "global_note_changed" }, changes("dequeue", back, "Its intent says other people's short jobs may go first; three users have been waiting for over an hour"), "Took some of the big sweep back to the global queue.");
 
       // ---- a day of use, every five minutes, ending at what runs now
       const current = store.usageByUser();

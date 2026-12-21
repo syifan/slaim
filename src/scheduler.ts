@@ -1,6 +1,9 @@
 /**
  * The deterministic scheduler: a pure function from cluster state to
- * placements. It owns no state and performs no I/O; `Dispatcher` feeds it and
+ * placements. Which tasks go to which machine, and in which order, the
+ * policy agent decides by putting them in the machines' queues; this starts
+ * the tasks in each queue that fit the machine now, and keeps the machine
+ * safe. It owns no state and performs no I/O; `Dispatcher` feeds it and
  * carries out its decisions.
  */
 
@@ -43,13 +46,8 @@ export interface Constraints {
 
 export interface MachineState {
   name: string;
-  /** Ready, not draining and measured. */
+  /** Ready, not draining and measured: it may start tasks from its queue. */
   schedulable: boolean;
-  os: string;
-  arch: string;
-  labels: string[];
-  /** Machines with a higher preference are tried first. */
-  preference: number;
   /** What slaim may use: probed size limited by the admin's caps; disk is free disk. */
   capacity: Resources;
   /** Physical core count, for judging measured load. */
@@ -81,18 +79,9 @@ export interface RunningTask extends TaskBase {
   peakMemoryMb: number | null;
 }
 
+/** A task in a machine's queue. */
 export interface PendingTask extends TaskBase {
-  priority: number;
-  constraints: Constraints;
-  /** The machines it may start on, by name; null for any. */
-  machines: string[] | null;
-}
-
-export interface Reservation {
   machine: string;
-  user: string;
-  startsAt: number;
-  endsAt: number;
 }
 
 /** What a set of tasks of one program was seen to use. */
@@ -126,10 +115,8 @@ export interface SchedulerInput {
   now: number;
   machines: MachineState[];
   running: RunningTask[];
+  /** Each machine's queue in its order. */
   pending: PendingTask[];
-  reservations: Reservation[];
-  /** Maximum cores a user's running tasks may hold in total. */
-  quotaCores: Map<string, number>;
   history: MemoryHistory;
   params: SchedulerParams;
 }
@@ -246,17 +233,19 @@ export function runningUsage(input: SchedulerInput, memory = learntMemory(input)
 }
 
 /**
- * Greedy placement in priority order, trying machines by preference (higher
- * first), then by name. For every worker:
+ * Starts the tasks in each machine's queue that fit there now, in queue
+ * order: a task that does not fit waits, and later ones that fit start
+ * before it (backfill). For every machine:
  *
- *   available = capacity − Σ(scheduled usage of running tasks) − reservations
+ *   available = capacity − Σ(scheduled usage of running tasks)
  *
- * A reservation makes the whole machine unavailable to everyone but its
- * holder while its window is open. A task that fits nowhere is skipped, so a
- * lower-priority task may take resources a higher-priority one cannot use.
+ * and no more than its measured load and free memory leave room for. A task
+ * of a program whose memory use is unknown waits while `slowStartTasks` of
+ * that program run, wherever they run. Machines are served by name; the
+ * order matters only for slow start.
  */
 export function schedule(input: SchedulerInput): Placement[] {
-  const { params, now } = input;
+  const { params } = input;
   const memory = learntMemory(input);
 
   // Ledger, plus the headroom the worker actually has according to the last
@@ -272,11 +261,9 @@ export function schedule(input: SchedulerInput): Placement[] {
       memoryMb: m.freeMemoryMb ?? Infinity,
     });
   }
-  const userCores = new Map<string, number>();
-  // Slow start counts the running tasks of a fingerprint across all jobs.
+  // Slow start counts the running tasks of a fingerprint across all jobs and machines.
   const fingerprintRunning = new Map<string, number>();
   const book = (t: TaskBase, machine: MachineState | undefined, used: Resources, startedAt: number | null) => {
-    userCores.set(t.user, (userCores.get(t.user) ?? 0) + used.cores);
     fingerprintRunning.set(t.fingerprint, (fingerprintRunning.get(t.fingerprint) ?? 0) + 1);
     if (!machine) return;
     subtract(free.get(machine.name)!, used);
@@ -290,31 +277,25 @@ export function schedule(input: SchedulerInput): Placement[] {
   const usage = runningUsage(input, memory);
   for (const t of input.running) book(t, byName.get(t.machine), usage.get(t.id)!, t.startedAt);
 
-  const holders = new Map<string, Set<string>>();
-  for (const r of input.reservations) {
-    if (r.startsAt > now || r.endsAt <= now) continue;
-    if (!holders.has(r.machine)) holders.set(r.machine, new Set());
-    holders.get(r.machine)!.add(r.user);
+  const queues = new Map<string, PendingTask[]>();
+  for (const t of input.pending) {
+    if (!queues.has(t.machine)) queues.set(t.machine, []);
+    queues.get(t.machine)!.push(t);
   }
-
-  const machines = [...input.machines].sort((a, b) => b.preference - a.preference || a.name.localeCompare(b.name));
-  const queue = [...input.pending].sort((a, b) => b.priority - a.priority || a.jobId - b.jobId || a.id - b.id);
   const placements: Placement[] = [];
-  for (const t of queue) {
-    if (!memory.knowsProgram(t) && (fingerprintRunning.get(t.fingerprint) ?? 0) >= params.slowStartTasks) continue;
-    const quota = input.quotaCores.get(t.user);
-    if (quota !== undefined && (userCores.get(t.user) ?? 0) + t.declared.cores > quota) continue;
-    const need = { ...t.declared, memoryMb: memory.bookedMb(t) };
-    const machine = machines.find((m) => {
-      if (!m.schedulable || !matches(m, t.constraints) || (t.machines && !t.machines.includes(m.name))) return false;
-      const reservedFor = holders.get(m.name);
-      if (reservedFor && !reservedFor.has(t.user)) return false;
-      const h = headroom.get(m.name)!;
-      return fits(need, free.get(m.name)!) && need.cores <= h.cores && need.memoryMb <= h.memoryMb;
-    });
-    if (!machine) continue;
-    book(t, machine, need, null);
-    placements.push({ taskId: t.id, machine: machine.name });
+  for (const machine of [...input.machines].sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!machine.schedulable) continue;
+    const room = free.get(machine.name)!;
+    const h = headroom.get(machine.name)!;
+    for (const t of queues.get(machine.name) ?? []) {
+      // Nothing more fits once the machine is full.
+      if (room.cores <= 0 || h.cores <= 0) break;
+      if (!memory.knowsProgram(t) && (fingerprintRunning.get(t.fingerprint) ?? 0) >= params.slowStartTasks) continue;
+      const need = { ...t.declared, memoryMb: memory.bookedMb(t) };
+      if (!fits(need, room) || need.cores > h.cores || need.memoryMb > h.memoryMb) continue;
+      book(t, machine, need, null);
+      placements.push({ taskId: t.id, machine: machine.name });
+    }
   }
   return placements;
 }

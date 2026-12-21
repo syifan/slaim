@@ -25,16 +25,18 @@ const PAGE_SIZE = 25;
 const shorten = (line: string, length = 200) => (line.length > length ? `${line.slice(0, length)}…` : line);
 
 /** The task filters, as the `state` the API takes; `all` takes none. */
-type TaskFilter = "all" | "running" | "waiting" | "failed" | "succeeded" | "lost" | "cancelled";
+type TaskFilter = "all" | TaskState;
 const TASK_FILTERS: { value: TaskFilter; label: string; of: TaskState[] }[] = [
   { value: "all", label: "All", of: [] },
   { value: "running", label: "Running", of: ["running"] },
-  { value: "waiting", label: "Waiting", of: ["pending", "lost"] },
+  { value: "pending", label: "Pending", of: ["pending"] },
+  { value: "queued", label: "Queued", of: ["queued"] },
   { value: "failed", label: "Failed", of: ["failed"] },
   { value: "succeeded", label: "Succeeded", of: ["succeeded"] },
-  { value: "lost", label: "Lost", of: ["lost"] },
   { value: "cancelled", label: "Cancelled", of: ["cancelled"] },
 ];
+/** Shown also when the job has none of them. */
+const ALWAYS: TaskFilter[] = ["all", "running", "pending", "queued", "failed", "succeeded"];
 
 /**
  * Address parameters of the task list: `tasks` (the filter), `machine`, `q`,
@@ -91,7 +93,7 @@ function Tasks({ job, p, groups, mayChange }: { job: Job; p: Params; groups: Fai
   const tasks = usePagedQuery<Task>(path);
   useLastPageAtMost(p.page, PAGE_SIZE, tasks, (page) => p.set({ page: page > 1 ? String(page) : null }));
   const options: ChipOption<TaskFilter>[] = TASK_FILTERS
-    .filter((f) => f.value === "all" || f.value === "running" || f.value === "waiting" || f.value === "failed" || f.value === "succeeded" || f.of.some((s) => job.taskCounts[s]) || f.value === p.filter)
+    .filter((f) => ALWAYS.includes(f.value) || f.of.some((s) => job.taskCounts[s]) || f.value === p.filter)
     .map((f) => ({ value: f.value, label: f.label, count: f.value === "all" ? totalOf(job.taskCounts) : f.of.reduce((n, s) => n + (job.taskCounts[s] ?? 0), 0) }));
 
   const group = p.failure === undefined ? undefined : groups.find((g) => g.key === p.failure);
@@ -139,8 +141,8 @@ function Tasks({ job, p, groups, mayChange }: { job: Job; p: Params; groups: Fai
         columns={[
           { header: "Task", title: true, nowrap: true, cell: (t) => <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ task: String(t.id) })}>{t.id}</Anchor> },
           { header: "Command", ellipsis: "38%", cell: (t) => <span className="mono" title={t.command}>{t.command}</span> },
-          { header: "State", nowrap: true, cell: (t) => <StateChip state={t.state} /> },
-          { header: "Machine", nowrap: true, cell: (t) => t.machine },
+          { header: "State", nowrap: true, cell: (t) => <StateChip state={t.state} label={t.state === "pending" ? `pending on ${t.machine}` : t.state} /> },
+          { header: "Machine", nowrap: true, cell: (t) => t.state !== "pending" && t.machine },
           { header: "Exit", align: "right", cell: (t) => t.exitCode !== null && <span className={t.exitCode ? "fail-text" : undefined}>{t.exitCode}</span> },
           { header: "Peak mem", align: "right", nowrap: true, cell: (t) => t.peakMemoryMb != null && size(t.peakMemoryMb) },
           { header: "Ran for", align: "right", nowrap: true, cell: (t) => t.startedAt && duration((t.finishedAt ?? Date.now()) - t.startedAt) },
@@ -152,9 +154,8 @@ function Tasks({ job, p, groups, mayChange }: { job: Job; p: Params; groups: Fai
   );
 }
 
-function Failures({ progress, counts, p }: { progress: JobProgress; counts: Job["taskCounts"]; p: Params }) {
-  const lost = counts.lost ?? 0;
-  if (!progress.failureGroups.length && !lost) return null;
+function Failures({ progress, p }: { progress: JobProgress; p: Params }) {
+  if (!progress.failureGroups.length) return null;
   return (
     <section className="section">
       <h2>Failures, grouped</h2>
@@ -178,13 +179,6 @@ function Failures({ progress, counts, p }: { progress: JobProgress; counts: Job[
               {count(progress.otherFailures.tasks)} more failed {progress.otherFailures.tasks === 1 ? "task" : "tasks"} in {plural(progress.otherFailures.groups, "other group")}
             </span>
             <Anchor component="button" type="button" fz="sm" aria-label="Show all failed" onClick={() => p.set({ tasks: "failed", failure: null, q: null, machine: null })}>Show</Anchor>
-          </div>
-        )}
-        {lost > 0 && (
-          <div className="group-row">
-            <span className="n" style={{ color: "var(--s-text)" }}>{count(lost)}</span>
-            <span>lost<br /><span className="muted">Their machine became unreachable; they run again.</span></span>
-            <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "lost", failure: null, q: null, machine: null })}>Show</Anchor>
           </div>
         )}
       </div>
@@ -238,21 +232,41 @@ function Inputs({ path }: { path: string }) {
   );
 }
 
-/** What the policy agent has decided about the job and is in force: that it waits, and where it may run. */
-function AgentDecision({ job }: { job: Job }) {
-  const { agentHold: hold, machines } = job;
-  const status = useApiQuery<AgentStatus>("/api/agent/status", { enabled: !!hold });
-  if (!hold && !machines) return null;
+/**
+ * Where the job's tasks wait: in which machines' queues, to be started there
+ * as they fit, and how many in the global queue, for the policy agent to put
+ * in machines' queues; and that nothing is put there while the agent is off
+ * or failing.
+ */
+function Waiting({ job, p }: { job: Job; p: Params }) {
+  const queued = job.taskCounts.queued ?? 0;
+  const status = useApiQuery<AgentStatus>("/api/agent/status", { enabled: queued > 0 && !job.held, poll: POLL.slow });
+  if (!queued && !job.pendingOn.length) return null;
+  const shown = job.pendingOn.slice(0, 8);
   return (
     <Stack gap="xs" mt="sm">
-      {hold && (
-        <Notice tone="warning" title={hold.state === "waiting" ? `Waits for the policy agent since ${when(hold.since)}` : `Held by the policy agent since ${when(hold.since)}`}>
-          {hold.state === "waiting" ? "The agent decides about every new job before it starts." : hold.reason}
-          <div>Tasks that run already go on.</div>
-        </Notice>
+      <div className="sub">
+        {job.pendingOn.length > 0 && (
+          <>
+            Pending in the queue of{" "}
+            {shown.map((q, i) => (
+              <span key={q.machine}>
+                {i > 0 && ", "}
+                <Anchor component="button" type="button" fz="sm" onClick={() => p.set({ tasks: "pending", machine: q.machine, failure: null })}>{q.machine}</Anchor> ({count(q.tasks)})
+              </span>
+            ))}
+            {job.pendingOn.length > shown.length && ` and ${plural(job.pendingOn.length - shown.length, "more machine")}`}
+            : started there as they fit.{" "}
+          </>
+        )}
+        {queued > 0 && (job.held
+          ? `${plural(queued, "task")} held: queued once the job is started.`
+          : `${plural(queued, "task")} in the global queue, until the policy agent puts them in a machine's queue.`)}
+      </div>
+      {queued > 0 && !job.held && status.data && !status.data.enabled && (
+        <Notice tone="warning" title="No policy agent is set up">Nothing is put in machines' queues, so queued tasks do not start until an admin sets up its provider and API key.</Notice>
       )}
-      {hold && status.data?.failing && <Failing failing={status.data.failing} />}
-      {machines && <Notice title={`May start only on ${machines.join(", ")}`}>{job.machinesReason}</Notice>}
+      {queued > 0 && !job.held && status.data?.failing && <Failing failing={status.data.failing} />}
     </Stack>
   );
 }
@@ -304,10 +318,10 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
   const j = job.data;
   const c = j.taskCounts;
   const total = totalOf(c);
-  const waiting = (c.pending ?? 0) + (c.lost ?? 0);
+  const waiting = (c.pending ?? 0) + (c.queued ?? 0);
   const mayChange = me.isAdmin || sameUser(j.user, me.login);
   const idle = j.state === "idle";
-  const unfinished = idle || j.state === "held" || j.state === "pending" || j.state === "running";
+  const unfinished = idle || j.state === "held" || j.state === "queued" || j.state === "pending" || j.state === "running";
   const constraints = [j.os, j.arch, ...j.labels].filter((x): x is string => !!x);
   const eta = progress.data?.etaMs;
 
@@ -321,7 +335,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
           <div className="muted">
             {j.name && j.intent ? <><b style={{ color: "var(--s-text)" }}>{j.name}</b>. </> : null}
             Submitted by <UserName user={j.user} /> {ago(j.createdAt)}. {j.taskResources ? `${resourceRange(j.taskResources)} per task` : "No tasks yet"}
-            {constraints.length ? `, on ${constraints.join(", ")}` : ""}, priority {j.priority}{j.acceptsTasks && ", open for more tasks"}. <StateChip state={j.state} />
+            {constraints.length ? `, on ${constraints.join(", ")}` : ""}{j.acceptsTasks && ", open for more tasks"}. <StateChip state={j.state} />
           </div>
         </div>
         {mayChange && (
@@ -366,12 +380,13 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
       {j.awaitingReply && (
         <Stack mt="sm"><Notice tone="warning" title="The policy agent has a question about this job"><a href="#conversation">Read it and reply</a></Notice></Stack>
       )}
-      {unfinished && <AgentDecision job={j} />}
+      {unfinished && <Waiting job={j} p={p} />}
 
       <div className="counts">
         <div><b>{count(c.succeeded ?? 0)}</b><span>succeeded</span></div>
         <div><b>{count(c.running ?? 0)}</b><span>running</span></div>
-        <div><b>{count(waiting)}</b><span>{j.held ? "held" : "waiting"}</span></div>
+        <div><b>{count(c.pending ?? 0)}</b><span>pending</span></div>
+        <div><b>{count(c.queued ?? 0)}</b><span>{j.held ? "held" : "queued"}</span></div>
         <div><b className={c.failed ? "fail-text" : undefined}>{count(c.failed ?? 0)}</b><span>failed</span></div>
         {c.cancelled ? <div><b>{count(c.cancelled)}</b><span>cancelled</span></div> : null}
         <div>
@@ -398,7 +413,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
             mayWrite={mayChange}
             closed={unfinished ? null : "This job is finished. For anything else, ask on the Policy agent page."}
           />
-          {progress.data && <Failures progress={progress.data} counts={c} p={p} />}
+          {progress.data && <Failures progress={progress.data} p={p} />}
           {progress.data && <WhereItRuns progress={progress.data} p={p} />}
           <AgentRuns jobId={j.id} />
           <Inputs path={path} />

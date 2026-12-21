@@ -1,17 +1,18 @@
 /**
  * What the website shows of the cluster as a whole: the machines with what
- * their running tasks hold, and the cluster summary. Built from the Store's
+ * their running tasks hold and what waits in their queues, and the cluster
+ * summary. Built from the Store's
  * queries and the scheduler's rule for booked memory; route handlers only
  * pass these on.
  */
-import { capacity, type AgentLogEntry, type FailingJob, type Machine, type Store, type UserUsage, type WaitingJob } from "./db.ts";
+import { capacity, type AgentLogEntry, type FailingJob, type Machine, type MachineQueue, type Store, type UserUsage, type WaitingJob } from "./db.ts";
 import { usageInput } from "./dispatcher.ts";
 import { runningUsage } from "./scheduler.ts";
 
 /**
- * A machine with what slaim may use of it (`capacity`) and what its running
+ * A machine with what slaim may use of it (`capacity`), what its running
  * tasks hold: as declared, and `scheduledMemoryMb` as the scheduler books it
- * after learning the tasks' real memory use.
+ * after learning the tasks' real memory use; and its queue, null if empty.
  */
 export type MachineView = Machine & {
   capacity: { cores: number; memoryMb: number; gpus: number };
@@ -20,6 +21,7 @@ export type MachineView = Machine & {
   usedMemoryMb: number;
   scheduledMemoryMb: number;
   usedGpus: number;
+  queue: Omit<MachineQueue, "jobs"> | null;
 };
 
 export function machineViews(store: Store, now = Date.now()): MachineView[] {
@@ -36,7 +38,11 @@ export function machineViews(store: Store, now = Date.now()): MachineView[] {
     u.usedGpus += t.declared.gpus;
     use.set(t.machine, u);
   }
-  return store.listMachines().map((m) => ({ ...m, capacity: capacity(m), ...(use.get(m.name) ?? zero()) }));
+  const queues = store.queues();
+  return store.listMachines().map((m) => {
+    const q = queues.get(m.name);
+    return { ...m, capacity: capacity(m), ...(use.get(m.name) ?? zero()), queue: q ? { tasks: q.tasks, cores: q.cores, since: q.since } : null };
+  });
 }
 
 /** `unprobed` here: its probe has failed, so it takes no tasks until someone acts. */
@@ -55,12 +61,13 @@ export type Attention =
 
 /** What `GET /api/cluster/summary` returns. */
 export interface ClusterSummary {
-  /** Of ready machines (draining and paused ones too: their tasks still run), against what running tasks hold. */
+  /** Of ready machines (draining ones too: their tasks still run), against what running tasks hold. */
   cores: { capacity: number; used: number };
   memoryMb: { capacity: number; scheduled: number };
   gpus: { capacity: number; used: number };
   machines: { total: number; ready: number; draining: number; down: number };
-  tasks: { running: number; waiting: number };
+  /** `pending`: in machines' queues; `queued`: in the global queue, of jobs their owners do not hold. */
+  tasks: { running: number; pending: number; queued: number };
   users: UserUsage[];
   attention: Attention[];
 }
@@ -72,6 +79,7 @@ export function clusterSummary(store: Store, now = Date.now()): ClusterSummary {
   const ready = machines.filter((m) => m.status === "ready");
   const sum = <T>(list: T[], of: (x: T) => number) => list.reduce((n, x) => n + of(x), 0);
   const users = store.usageByUser();
+  const pending = store.countTasks({ state: "pending" });
   const down = machines.filter(isDown);
 
   const attention: Attention[] = [];
@@ -87,8 +95,8 @@ export function clusterSummary(store: Store, now = Date.now()): ClusterSummary {
     cores: { capacity: sum(ready, (m) => m.capacity.cores), used: sum(machines, (m) => m.usedCores) },
     memoryMb: { capacity: sum(ready, (m) => m.capacity.memoryMb), scheduled: sum(machines, (m) => m.scheduledMemoryMb) },
     gpus: { capacity: sum(ready, (m) => m.capacity.gpus), used: sum(machines, (m) => m.usedGpus) },
-    machines: { total: machines.length, ready: ready.filter((m) => !m.draining && !m.paused).length, draining: ready.filter((m) => m.draining).length, down: down.length },
-    tasks: { running: sum(users, (u) => u.running), waiting: sum(users, (u) => u.waiting) },
+    machines: { total: machines.length, ready: ready.filter((m) => !m.draining).length, draining: ready.filter((m) => m.draining).length, down: down.length },
+    tasks: { running: sum(users, (u) => u.running), pending, queued: sum(users, (u) => u.waiting) - pending },
     users,
     attention,
   };

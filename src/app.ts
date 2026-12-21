@@ -36,7 +36,7 @@ export interface Slaim {
   policy: PolicyEngine;
   /** Starts the monitor; its first tick reconciles the database with the workers. */
   start(): void;
-  /** Call before the HTTP server is closed: no task is placed from here on, and nobody is kept waiting for messages. */
+  /** Call before the HTTP server is closed: no task is started from here on, and nobody is kept waiting for messages. */
   closing(): void;
   stop(): Promise<void>;
 }
@@ -48,7 +48,7 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
   const settings = new Settings(store);
   const { executor } = deps;
 
-  const dispatcher = new Dispatcher(store, executor, config.publicUrl);
+  const dispatcher = new Dispatcher(store, executor, config.publicUrl, (e) => policy.emit(e));
   const model = deps.agentModel ?? ((provider: ProviderSettings) => agentModel(provider));
   const apiKeys = () => [settings.get("agent").apiKey, settings.get("agentBackup").apiKey];
   /** Takes out the API keys of this moment, also once they have been replaced. */
@@ -62,7 +62,10 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     const atStart = apiKeys();
     const redact: Redact = (value) => redactor([...atStart, ...apiKeys()])(value);
     return [main, ...(backup.apiKey ? [backup] : [])].map((p) => (events, signal) =>
-      runAgent(store, events, { model: model(p)!, provider: p.provider, modelName: modelName(p), maxSteps: main.maxSteps, redact, signal }),
+      runAgent(store, events, {
+        model: model(p)!, provider: p.provider, modelName: modelName(p), maxSteps: main.maxSteps, redact, signal,
+        queuesChanged: () => dispatcher.schedule(),
+      }),
     );
   };
   const policy = new PolicyEngine(store, runners, () => dispatcher.schedule(), { redact: (value) => currentRedactor()(value), retry: deps.agentRetry });

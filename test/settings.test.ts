@@ -413,6 +413,7 @@ describe("a machine's SSH settings", () => {
     const c = testCluster();
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/jobs", job(1));
+    c.enqueue(1, "m1");
     await c.slaim.dispatcher.settled();
     const edit = (body: unknown) => c.api("admin", "POST", "/api/admin/machines/m1/ssh", body);
 
@@ -444,6 +445,7 @@ describe("a machine's SSH settings", () => {
     c.executor.startTask = (target, ...rest) => (targets.push(target), realStart(target, ...rest));
     await c.api("admin", "POST", "/api/admin/machines/m1/drain", { draining: false });
     await c.api("alice", "POST", "/api/jobs", job(1));
+    c.enqueue(2, "m1");
     await c.slaim.dispatcher.settled();
     expect(targets).toEqual([{ host: "m1", port: null, user: "runner", workDir: "elsewhere" }]);
   });
@@ -546,8 +548,9 @@ describe("a machine's SSH settings", () => {
     const saved = await c.api("admin", "POST", "/api/admin/machines/m1/ssh", { sshUser: "nobody" });
     expect(saved.body).toMatchObject({ sshUser: "nobody", status: "unprobed", error: "cannot reach m1" });
     await c.api("alice", "POST", "/api/jobs", job(1));
+    c.enqueue(1, "m1");
     await c.tick();
-    expect((await c.api("alice", "GET", "/api/tasks/1")).body.state).toBe("pending");
+    expect((await c.api("alice", "GET", "/api/tasks/1")).body).toMatchObject({ state: "pending", machine: "m1" });
   });
 });
 

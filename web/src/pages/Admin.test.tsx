@@ -34,7 +34,7 @@ function serve(routes: Record<string, () => Response> = {}) {
     }
     if (section) return json(Object.assign(settings, { [section]: { ...settings[section], ...body } }));
     if (key === "GET /api/admin/settings") return json(settings);
-    if (key === "GET /api/admin/users") return json([{ login: "admin", isAdmin: true, quotaCores: null, createdAt: 1 }]);
+    if (key === "GET /api/admin/users") return json([{ login: "admin", isAdmin: true, createdAt: 1 }]);
     if (key === "GET /api/note") return json({ note: "" });
     return json({ error: "not found" }, 404);
   });
@@ -185,12 +185,12 @@ test("the audit log lists the changes", async () => {
 });
 
 const machine: Machine = {
-  id: 1, name: "marin-1", host: "marin-1", port: null, sshUser: "slaim", workDir: "slaim", labels: [], capCores: null, capMemoryMb: null, capGpus: null, preference: 0,
-  status: "ready", draining: true, note: "", paused: null, error: null, os: "linux", arch: "arm64", cores: 8, memoryMb: 1024, gpus: 0, load1: null, freeMemoryMb: null,
+  id: 1, name: "marin-1", host: "marin-1", port: null, sshUser: "slaim", workDir: "slaim", labels: [], capCores: null, capMemoryMb: null, capGpus: null,
+  status: "ready", draining: true, note: "", error: null, os: "linux", arch: "arm64", cores: 8, memoryMb: 1024, gpus: 0, load1: null, freeMemoryMb: null,
   freeDiskMb: null, measuredAt: null, createdAt: 1, capacity: { cores: 8, memoryMb: 1024, gpus: 0 }, runningTasks: 0, usedCores: 0, usedMemoryMb: 0,
-  scheduledMemoryMb: 0, usedGpus: 0,
+  scheduledMemoryMb: 0, usedGpus: 0, queue: null,
 };
-const user = (isAdmin: boolean): User => ({ login: "me", isAdmin, quotaCores: null, createdAt: 0 });
+const user = (isAdmin: boolean): User => ({ login: "me", isAdmin, createdAt: 0 });
 
 test("an admin changes a machine's SSH settings on the Machines page; the server's refusal is shown", async () => {
   let refuse = true;
@@ -227,30 +227,29 @@ test("other users see no machine actions", async () => {
   expect(screen.queryByRole("button", { name: "Actions for marin-1" })).toBeNull();
 });
 
-test("reservations and the memory check that cannot be read say so instead of vanishing", async () => {
+test("the memory check that cannot be read says so instead of vanishing", async () => {
   serve({
     "GET /api/machines": () => json([machine]),
-    "GET /api/reservations": () => json({ error: "reservations are down" }, 403),
     "GET /api/memory": () => json({ error: "memory check is down" }, 403),
   });
   renderApp(<Machines me={user(false)} />, "/machines");
-  expect(await screen.findByText("reservations are down")).toBeTruthy();
   expect(await screen.findByText("memory check is down")).toBeTruthy();
-  expect(screen.getByRole("heading", { name: "Reservations" })).toBeTruthy();
 });
 
-test("everybody sees a machine's note and why it is paused; an admin edits the note", async () => {
-  const paused: Machine = { ...machine, draining: false, note: "only from 8 pm", paused: { since: 1_800_000_000_000, reason: "note of marin-1" } };
+test("everybody sees a machine's note and its queue; an admin edits the note", async () => {
+  const noted: Machine = { ...machine, draining: false, note: "only from 8 pm", queue: { tasks: 12, cores: 24, since: Date.now() - 3 * 3_600_000 } };
   const writes = serve({
-    "GET /api/machines": () => json([paused]),
+    "GET /api/machines": () => json([noted, { ...machine, id: 2, name: "marin-2", host: "marin-2", draining: false }]),
     "GET /api/admin/join": () => json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", workDir: "slaim", command: "curl | sudo sh" }),
-    "PUT /api/admin/machines/marin-1/note": () => json(paused),
+    "PUT /api/admin/machines/marin-1/note": () => json(noted),
   });
   const { unmount } = renderApp(<Machines me={user(false)} />, "/machines");
   expect(await screen.findByText("only from 8 pm")).toBeTruthy();
-  expect(screen.getByText("paused")).toBeTruthy();
-  expect(screen.getByText(/^Paused by the policy agent since .*: note of marin-1$/)).toBeTruthy();
-  expect(screen.getByText("0 of 1 in service")).toBeTruthy();
+  expect(screen.getByText("12 tasks")).toBeTruthy();
+  expect(screen.getByText("24 cores")).toBeTruthy();
+  expect(screen.getByText("oldest waits 3 h")).toBeTruthy();
+  expect(screen.getByText("empty")).toBeTruthy();
+  expect(screen.getByText("2 of 2 in service")).toBeTruthy();
   unmount();
   renderApp(<Machines me={user(true)} />, "/machines");
   await userEvent.click(await screen.findByRole("button", { name: "Actions for marin-1" }));

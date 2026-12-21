@@ -1,5 +1,6 @@
-import { capacity, runDir, userKey, type Machine, type ScheduledTask, type Store, type Task } from "./db.ts";
+import { limits, runDir, userKey, type Machine, type ScheduledTask, type Store, type Task } from "./db.ts";
 import type { Executor, Target } from "./executor/types.ts";
+import type { PolicyEvent } from "./policy/events.ts";
 import { schedule, type MachineState, type Resources, type SchedulerInput } from "./scheduler.ts";
 
 export const targetOf = (m: Machine): Target => ({ host: m.host, port: m.port, user: m.sshUser, workDir: m.workDir });
@@ -7,19 +8,15 @@ export const targetOf = (m: Machine): Target => ({ host: m.host, port: m.port, u
 const declared = ({ cores, memoryMb, gpus, diskMb }: Resources): Resources => ({ cores, memoryMb, gpus, diskMb });
 
 /**
- * What the scheduler needs to know about a machine. A machine takes tasks
- * only when it is ready, neither draining nor paused by the policy agent, and
- * its load and free memory have been measured.
+ * What the scheduler needs to know about a machine. A machine starts tasks
+ * from its queue only when it is ready, not draining, and its load and free
+ * memory have been measured.
  */
 function machineState(m: Machine): MachineState {
   return {
     name: m.name,
-    schedulable: m.status === "ready" && !m.draining && !m.paused && m.measuredAt !== null,
-    os: m.os ?? "",
-    arch: m.arch ?? "",
-    labels: m.labels,
-    preference: m.preference,
-    capacity: { ...capacity(m), diskMb: m.freeDiskMb ?? 0 },
+    schedulable: m.status === "ready" && !m.draining && m.measuredAt !== null,
+    capacity: limits(m),
     cores: m.cores ?? 0,
     load1: m.load1,
     freeMemoryMb: m.freeMemoryMb,
@@ -30,16 +27,16 @@ function machineState(m: Machine): MachineState {
 const base = (t: ScheduledTask) => ({
   id: t.id,
   jobId: t.jobId,
-  user: userKey(t.job.user),
+  user: userKey(t.user),
   fingerprint: t.fingerprint,
   commandKey: t.commandKey,
   declared: declared(t),
 });
 
 /**
- * The scheduler's input without the waiting tasks: enough to work out what
- * the running tasks hold (`runningUsage`), and much cheaper to read when
- * many tasks wait.
+ * The scheduler's input without the pending tasks: enough to work out what
+ * the running tasks hold (`runningUsage`), and cheaper to read when many
+ * tasks wait in the machines' queues.
  */
 export function usageInput(store: Store, now: number, history = store.memoryHistory({ runningOnly: true })): SchedulerInput {
   return {
@@ -52,8 +49,6 @@ export function usageInput(store: Store, now: number, history = store.memoryHist
       peakMemoryMb: t.peakMemoryMb,
     })),
     pending: [],
-    reservations: store.activeReservations().map((r) => ({ ...r, user: userKey(r.user) })),
-    quotaCores: new Map(store.listUsers().flatMap((u) => (u.quotaCores === null ? [] : [[userKey(u.login), u.quotaCores]]))),
     history,
     params: store.getParams(),
   };
@@ -71,18 +66,14 @@ export function schedulerInput(store: Store, now: number): SchedulerInput {
   return {
     ...input,
     machines: input.machines.map((m) => (killing.has(m.name) ? { ...m, schedulable: false } : m)),
-    pending: store.tasksToSchedule("waiting").map((t) => ({
-      ...base(t),
-      priority: t.job.priority,
-      constraints: { os: t.job.os, arch: t.job.arch, labels: t.job.labels },
-      machines: t.job.machines,
-    })),
+    pending: store.tasksToSchedule("pending").map((t) => ({ ...base(t), machine: t.machine! })),
   };
 }
 
 /**
- * Carries out the scheduler's decisions: asks it for placements, records
- * them and starts the tasks on their workers.
+ * Carries out the scheduler's decisions: asks it which pending tasks start,
+ * records that and starts them on their workers. A start that fails sends
+ * the task back to the global queue, and the policy agent is told.
  */
 export class Dispatcher {
   /**
@@ -96,23 +87,26 @@ export class Dispatcher {
   private store: Store;
   private executor: Executor;
   private publicUrl: string;
+  /** Called in one transaction with the change it reports. */
+  private emit: (event: PolicyEvent) => void;
 
-  constructor(store: Store, executor: Executor, publicUrl: string) {
+  constructor(store: Store, executor: Executor, publicUrl: string, emit: (event: PolicyEvent) => void) {
     this.store = store;
     this.executor = executor;
     this.publicUrl = publicUrl;
+    this.emit = emit;
   }
 
   /**
    * Runs one scheduling pass. Call it whenever something changed that could
-   * let a waiting task run. Placements are recorded before this returns;
-   * the tasks start in the background.
+   * let a pending task start. Starts are recorded before this returns; the
+   * tasks start on their workers in the background.
    */
   schedule(): void {
     if (this.paused) return;
     const machines = new Map(this.store.listMachines().map((m) => [m.name, m]));
     for (const p of schedule(schedulerInput(this.store, Date.now()))) {
-      if (!this.store.placeTask(p.taskId, p.machine)) continue;
+      if (!this.store.startTask(p.taskId)) continue;
       const task = this.store.getTask(p.taskId)!;
       const dir = runDir(this.store.getJob(task.jobId)!, task);
       const done = this.start(task, machines.get(p.machine)!).finally(() => this.starting.delete(dir));
@@ -121,9 +115,9 @@ export class Dispatcher {
   }
 
   /**
-   * Stops placing tasks, for good: the head is shutting down. Start commands
+   * Stops starting tasks, for good: the head is shutting down. Start commands
    * already sent are seen through; starts not sent yet are given up, and
-   * their tasks, like all waiting tasks, are left for the next run of the head.
+   * their tasks go back to their machines' queues for the next run of the head.
    */
   pause(): void {
     this.paused = true;
@@ -155,16 +149,10 @@ export class Dispatcher {
       const now = this.store.getTask(task.id);
       return now?.state === "running" && now.attempt === task.attempt;
     };
-    /** The policy agent may have held the job, taken the machine off its list or paused the machine meanwhile. */
-    const allowed = () => {
-      const { agentHold, machines } = this.store.getJob(task.jobId)!;
-      return !agentHold && (!machines || machines.includes(machine.name)) && !this.store.getMachine(machine.name)?.paused;
-    };
     try {
       // A start can wait for a connection to its worker. If the task was
-      // cancelled or requeued by the time its turn comes, the policy agent no
-      // longer lets it start there, or the head is shutting down (the task
-      // could not fetch its inputs), nothing is sent.
+      // cancelled by the time its turn comes, or the head is shutting down
+      // (the task could not fetch its inputs), nothing is sent.
       const sent = await this.executor.startTask(
         targetOf(machine),
         {
@@ -181,20 +169,25 @@ export class Dispatcher {
             SLAIM_ARCH: machine.arch ?? "",
           },
         },
-        () => !this.paused && current() && allowed(),
+        () => !this.paused && current(),
       );
       if (!sent) {
-        // Nothing ran. If the task is still on this attempt, it waits again.
-        this.store.loseTask(task, { kill: false, state: "pending" });
+        // Nothing ran. If the task is still on this attempt, it waits in the machine's queue again.
+        this.store.putBack(task);
         return;
       }
     } catch (e) {
       const message = `starting task ${task.id} failed: ${(e as Error).message}`;
       console.error(`${machine.name}: ${message}`);
       // The start may have half happened, so whatever is left of it is
-      // killed. If the task is still on this attempt it waits for another;
-      // if it was cancelled or requeued meanwhile, it is left alone.
-      const lost = this.store.loseTask(task, { kill: true });
+      // killed. If the task is still on this attempt it is queued again, for
+      // the policy agent to place anew; if it was cancelled or lost
+      // meanwhile, it is left alone.
+      const lost = this.store.transaction(() => {
+        const lost = this.store.loseTask(task, { kill: true });
+        if (lost) this.emit({ type: "tasks_lost", jobId: task.jobId, machine: machine.name, tasks: 1 });
+        return lost;
+      });
       if (!this.store.isRegistered(machine)) return; // removed meanwhile: nothing to clean up or blame
       if (!lost) this.store.addKill(machine.name, dir);
       // The machine takes no more tasks until a probe of it succeeds, so a
@@ -205,6 +198,6 @@ export class Dispatcher {
       return;
     }
     if (current()) this.store.confirmTaskStart(task.id);
-    else if (this.store.isRegistered(machine)) this.store.addKill(machine.name, dir); // cancelled or requeued while it was starting
+    else if (this.store.isRegistered(machine)) this.store.addKill(machine.name, dir); // cancelled or lost while it was starting
   }
 }

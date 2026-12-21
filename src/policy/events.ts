@@ -1,18 +1,28 @@
 import type { Redact } from "./redact.ts";
 
 /**
- * Things that happen in the cluster and that the policy agent may care about.
- * An event that carries a message (`messageId`) gives it to the run that is
- * given the event: the first words of a session, a job's intent, or a later
- * message.
+ * Things that happen in the cluster and that the policy agent may care about;
+ * every one wakes it. An event that carries a message (`messageId`) gives it
+ * to the run that is given the event: the first words of a session, a job's
+ * intent, or a later message.
+ *
+ * Tasks are counted: an event about tasks is about those of one job, on one
+ * machine, and those that come before a run is given it add up (see
+ * `Store.addAgentEvent`).
  */
 export type PolicyEvent =
   | { type: "session_started"; sessionId: number; messageId: number; user: string; text: string }
   // `messageId` and `intent`: its intent, the first message of its session, if it has one.
   | { type: "job_submitted"; jobId: number; sessionId: number; messageId?: number; user: string; intent: string }
   | { type: "global_note_changed" }
-  | { type: "task_finished"; taskId: number; jobId: number; exitCode: number; firstFailureOfJob: boolean }
-  | { type: "reservation_expired"; reservationId: number; machine: string; user: string }
+  // Tasks joined the global queue: added to an open job, or of a held job that its owner started.
+  | { type: "tasks_queued"; jobId: number; tasks: number }
+  // Tasks ended: on a machine, or in the global queue (`machine` null: cancelled before they were put in a machine's queue).
+  | { type: "tasks_finished"; jobId: number; machine: string | null; succeeded: number; failed: number; cancelled: number }
+  // Running tasks that were lost with their machine, whose process vanished, or that could not be started: they are queued again.
+  | { type: "tasks_lost"; jobId: number; machine: string; tasks: number }
+  // `status` as the agent sees it: "ready", "draining", "unreachable", "error", or "removed".
+  | { type: "machine_changed"; machine: string; status: string }
   | { type: "job_waiting_long"; jobId: number }
   | { type: "session_ended"; sessionId: number; user: string }
   // `user` is whose session it is; `jobId` that of its job, if it is a job's. The text is in the session.
@@ -20,37 +30,33 @@ export type PolicyEvent =
   | { type: "machine_note_changed"; machine: string }
   | { type: "wakeup_due"; wakeupId: number; at: number; note: string };
 
-/**
- * The rule-based filter: does this event wake the policy agent?
- *
- * Ordinary task completion never does. Of a job's failures only the first
- * does, so a sweep in which every task fails costs one agent run, not
- * thousands.
- */
-export function wakesAgent(event: PolicyEvent): boolean {
-  switch (event.type) {
-    case "session_started":
-    case "global_note_changed":
-    case "reservation_expired":
-    case "job_waiting_long":
-    case "job_submitted":
-    case "session_ended":
-    case "wakeup_due":
-    case "message_posted":
-    case "machine_note_changed":
-      return true;
-    case "task_finished":
-      return event.exitCode !== 0 && event.firstFailureOfJob;
+/** The events that count tasks. */
+export const COUNT_EVENTS = ["tasks_queued", "tasks_finished", "tasks_lost"] as const;
+export type CountEvent = Extract<PolicyEvent, { type: (typeof COUNT_EVENTS)[number] }>;
+
+export const isCount = (event: PolicyEvent): event is CountEvent => (COUNT_EVENTS as readonly string[]).includes(event.type);
+
+/** The counts of two events of the same kind, job and machine, added up. */
+export function addCounts<T extends CountEvent>(a: T, b: T): T {
+  const sum: Record<string, unknown> = { ...a };
+  for (const [key, value] of Object.entries(b)) {
+    if (typeof value === "number" && key !== "jobId") sum[key] = ((sum[key] as number | undefined) ?? 0) + value;
   }
+  return sum as T;
 }
 
 /**
  * Whether an event that comes while the agent is off waits for it to be
  * turned on. A change of the rules does, as the agent's decisions apply again
- * then, and so does a message. Open sessions and undecided jobs are handed over again anyway.
+ * then, and so does a message; and what tells about the tasks and the
+ * machines, which the agent must keep supplied. Open sessions and jobs it
+ * was never told about are handed over again anyway.
  */
 export const outlastsOff = (event: PolicyEvent): boolean =>
-  ["global_note_changed", "session_ended", "wakeup_due", "reservation_expired", "message_posted", "machine_note_changed"].includes(event.type);
+  [
+    "global_note_changed", "session_ended", "wakeup_due", "message_posted", "machine_note_changed",
+    "tasks_queued", "tasks_finished", "tasks_lost", "machine_changed",
+  ].includes(event.type);
 
 /** The event with its free text redacted; what it is and whom it is about stay as they are. */
 export function redactEvent(event: PolicyEvent, redact: Redact): PolicyEvent {

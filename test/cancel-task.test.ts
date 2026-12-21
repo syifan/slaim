@@ -10,8 +10,11 @@ const testCluster = () => {
 
 const cancel = (c: TestCluster, id: number, user: string | null = "alice", headers?: Record<string, string>) =>
   c.api(user, "POST", `/api/tasks/${id}/cancel`, undefined, headers);
+/** Submits a job and, if there is a machine m1, puts its tasks in m1's queue, as the agent would. */
 const submit = async (c: TestCluster, n: number, overrides: Record<string, unknown> = {}) => {
-  expect((await c.api("alice", "POST", "/api/jobs", job(n, overrides))).status).toBe(201);
+  const submitted = await c.api("alice", "POST", "/api/jobs", job(n, overrides));
+  expect(submitted.status).toBe(201);
+  if (c.slaim.store.getMachine("m1")) c.enqueue(submitted.body.id, "m1");
   await c.slaim.dispatcher.settled();
 };
 const getJob = async (c: TestCluster) => (await c.api("alice", "GET", "/api/jobs/1")).body;
@@ -41,6 +44,7 @@ describe("cancelling one task", () => {
     expect(await getJob(c)).toMatchObject({ state: "idle", taskCounts: { succeeded: 1, cancelled: 2 } });
 
     expect((await c.api("alice", "POST", "/api/jobs/1/tasks", { batchId: "more", tasks: [{ command: "./sim --seed 9" }] })).status).toBe(201);
+    c.enqueue(1, "m1");
     await c.slaim.dispatcher.settled();
     c.executor.finish(dir("4-0"), 0);
     await c.tick();
@@ -98,7 +102,7 @@ describe("cancelling one task", () => {
     await submit(c, 3);
     expect((await cancel(c, 1, null)).status).toBe(401);
     expect(await cancel(c, 1, "bob")).toMatchObject({ status: 403, body: { error: "not your job" } });
-    expect((await getTask(c, 1)).state).toBe("pending");
+    expect((await getTask(c, 1)).state).toBe("queued");
     expect((await cancel(c, 99)).status).toBe(404);
     expect((await cancel(c, 1, "admin")).body.state).toBe("cancelled");
     expect((await cancel(c, 2, "ALICE")).body.state).toBe("cancelled");
@@ -128,7 +132,7 @@ describe("cancelling one task while something else happens", () => {
     expect((await getTask(c, 1)).state).toBe("cancelled");
   });
 
-  it("cancels a lost task: it gets no new attempt, and its old one is still killed", async () => {
+  it("cancels a lost task, back in the global queue: it gets no new attempt, and its old one is still killed", async () => {
     const c = testCluster();
     await c.addMachine("m1");
     const m1 = c.executor.workers.get("m1")!;
@@ -136,7 +140,7 @@ describe("cancelling one task while something else happens", () => {
     m1.reachable = false;
     await c.tick();
     await c.tick();
-    expect((await getTask(c, 1)).state).toBe("lost");
+    expect((await getTask(c, 1)).state).toBe("queued");
     await cancel(c, 1);
     m1.reachable = true;
     await c.addMachine("m2");
@@ -157,6 +161,7 @@ describe("cancelling one task while something else happens", () => {
       return realStart(target, spec); // sent already when the task is cancelled
     };
     expect((await c.api("alice", "POST", "/api/jobs", job(2))).status).toBe(201);
+    c.enqueue(1, "m1");
     await cancel(c, 1);
     await c.slaim.monitor.requestTick();
     expect(m1.killed).toEqual([]);

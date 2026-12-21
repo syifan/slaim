@@ -48,14 +48,15 @@ function Preview({ task, file, live }: { task: Task; file: FileEntry; live: bool
 function Details({ task, mayChange }: { task: Task; mayChange: boolean }) {
   // Reading from the worker costs an SSH round trip, so a running task's output is refreshed at the slow rate.
   const live = task.state === "running";
-  // Files exist once the task was placed on a machine; they stay on that machine.
-  const files = useApiQuery<FileEntry[]>(`/api/tasks/${task.id}/files`, { poll: live ? POLL.slow : POLL.never, enabled: !!task.machine, scope: runScope(task) });
+  // Files exist once the task was started on a machine; they stay on that machine.
+  const started = task.machine !== null && task.state !== "queued" && task.state !== "pending";
+  const files = useApiQuery<FileEntry[]>(`/api/tasks/${task.id}/files`, { poll: live ? POLL.slow : POLL.never, enabled: started, scope: runScope(task) });
   const env = Object.entries(task.env);
   return (
     <Stack gap="md">
       <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="sm">
-        <Fact label="State" value={<Group gap="xs"><StateChip state={task.state} />{mayChange && <CancelTask task={task} />}</Group>} />
-        <Fact label="Machine" value={task.machine ?? "not placed"} />
+        <Fact label="State" value={<Group gap="xs"><StateChip state={task.state} label={task.state === "pending" ? `pending on ${task.machine}` : task.state} />{mayChange && <CancelTask task={task} />}</Group>} />
+        <Fact label="Machine" value={task.state === "pending" ? `in the queue of ${task.machine}` : task.machine ?? "in the global queue"} />
         <Fact label="Attempt" value={task.attempt} />
         <Fact label="Exit code" value={task.exitCode ?? "none"} />
         <Fact label="Declared" value={resources(task)} />
@@ -80,7 +81,7 @@ function Details({ task, mayChange }: { task: Task; mayChange: boolean }) {
           <Code block className="mono mono-block">{env.map(([key, value]) => `${key}=${value}`).join("\n")}</Code>
         </div>
       )}
-      {task.machine ? (
+      {started ? (
         <>
           {files.data
             ?.filter((f) => (f.path === "stdout" || f.path === "stderr") && f.size > 0)
@@ -94,7 +95,7 @@ function Details({ task, mayChange }: { task: Task; mayChange: boolean }) {
           </div>
         </>
       ) : (
-        <Text size="sm" c="dimmed">No output for the current attempt yet: it has not been placed on a machine.</Text>
+        <Text size="sm" c="dimmed">No output for the current attempt yet: it has not started on a machine.</Text>
       )}
     </Stack>
   );

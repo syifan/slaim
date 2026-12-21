@@ -5,8 +5,9 @@
  *     npm run perf
  *
  * Reports p50, p95 and the slowest of each call; the goal is a p95 under
- * 200 ms. Also times one pass of the scheduler over the seeded state, which
- * is not a page's call but runs on every monitor tick. Not part of `npm test`.
+ * 200 ms. Also times one pass of the dispatcher over the machines' queues,
+ * which is not a page's call but runs on every monitor tick, and the policy
+ * agent's queue operations on the 100,000-task job. Not part of `npm test`.
  */
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -38,19 +39,23 @@ t = performance.now();
 const mixedJobId = slaim.store.transaction(() => {
   const commands = Array.from({ length: 2 * MIXED }, (_, i) => `./configs/c${i % MIXED}/run.sh --fast`);
   const jobId = slaim.store.createJob({
-    user: "syifan", name: "mixed-commands", intent: "One script per configuration", priority: 0,
+    user: "syifan", name: "mixed-commands", intent: "One script per configuration",
     os: "linux", arch: null, labels: [], token: "slaim_job_perf_mixed", held: false,
     tasks: commands.map((command) => ({ command, env: {}, fingerprint: fingerprint(command), cores: 1, memoryMb: 1024, gpus: 0, diskMb: 0 })),
   });
+  const any = { cores: 1e9, memoryMb: 1e12, gpus: 1e6, diskMb: 1e12 };
   for (const task of slaim.store.listTasks({ jobId, limit: MIXED })) {
-    slaim.store.placeTask(task.id, "epyc-001");
+    slaim.store.enqueue({ machine: "epyc-001", jobId, count: 1, firstIndex: task.idx, lastIndex: task.idx, fit: any });
+    slaim.store.startTask(task.id);
     slaim.store.confirmTaskStart(task.id);
     slaim.store.recordTaskPeak(task.id, 300 + (task.idx % 500));
     slaim.store.finishTask(task.id, 0, null);
   }
+  // The other run of each in the machines' queues, 1,000 to a machine, where the dispatcher needs its memory.
+  for (let k = 0; k * 1000 < MIXED; k++) slaim.store.enqueue({ machine: `epyc-${String((k % 168) + 1).padStart(3, "0")}`, jobId, count: 1000, fit: any });
   return jobId;
 });
-console.log(`Added job #${mixedJobId}: ${MIXED.toLocaleString()} commands, each finished once and waiting once, in ${((performance.now() - t) / 1000).toFixed(1)} s.\n`);
+console.log(`Added job #${mixedJobId}: ${MIXED.toLocaleString()} commands, each finished once and pending once in a machine's queue, in ${((performance.now() - t) / 1000).toFixed(1)} s.\n`);
 
 const login = await slaim.app.request("/api/auth/dev-login", { method: "POST", body: JSON.stringify({ login: "syifan" }) });
 const { token } = (await login.json()) as { token: string };
@@ -59,7 +64,7 @@ const big = seeded.bigJobId;
 const pages: Record<string, string[]> = {
   "Shell": ["/api/me", "/api/info"],
   "Cluster": ["/api/cluster/summary", "/api/cluster/history?hours=24", "/api/machines"],
-  "Machines": ["/api/reservations", "/api/memory"],
+  "Machines": ["/api/machines", "/api/memory"],
   "Jobs": [
     "/api/jobs?state=unfinished&limit=25",
     "/api/jobs/counts",
@@ -84,6 +89,8 @@ const pages: Record<string, string[]> = {
     `/api/jobs/${big}/tasks?q=pyc-03&limit=25`,
     `/api/jobs/${big}/tasks?q=fft&limit=25`,
     `/api/jobs/${big}/tasks?machine=epyc-031&limit=25`,
+    `/api/jobs/${big}/tasks?state=pending&limit=25`,
+    `/api/jobs/${big}/tasks?state=queued&limit=25&offset=40000`,
   ],
   "Task": ["/api/tasks/5000", "/api/tasks?state=failed&limit=25"],
 };
@@ -122,9 +129,20 @@ const [input, readMs] = time(() => schedulerInput(slaim.store, Date.now()));
 const [placements, scheduleMs] = time(() => schedule(input));
 const [, viewsMs] = time(() => machineViews(slaim.store));
 console.log(
-  `\nScheduler, not a page's call: reading its input (${input.pending.length.toLocaleString()} waiting, ${input.running.length.toLocaleString()} running tasks) ${readMs.toFixed(0)} ms, ` +
+  `\nDispatcher, not a page's call: reading its input (${input.pending.length.toLocaleString()} pending in ${input.machines.length} machines' queues, ${input.running.length.toLocaleString()} running tasks) ${readMs.toFixed(0)} ms, ` +
     `one pass ${scheduleMs.toFixed(0)} ms (${placements.length} placements); of the reading, memory history ${historyMs.toFixed(0)} ms ` +
     `(${history.programs.sameJob.size.toLocaleString()} programs and ${history.commands.sameJob.size.toLocaleString()} exact commands with a peak in their job). Machine views ${viewsMs.toFixed(0)} ms.`,
+);
+
+// The policy agent's queue operations, each one statement or transaction, on the big job.
+const fit = { cores: 256, memoryMb: 1_048_576, gpus: 0, diskMb: 1e9 };
+const [moved, enqueueMs] = time(() => slaim.store.enqueue({ machine: "epyc-002", jobId: big, count: 5_000, fit }));
+const [, reorderMs] = time(() => slaim.store.reorder({ jobId: big, to: "front" }));
+const [, queuesMs] = time(() => slaim.store.queues());
+const [back, dequeueMs] = time(() => slaim.store.dequeue({ jobId: big }));
+console.log(
+  `Queue operations on job #${big}: enqueue ${moved.toLocaleString()} tasks ${enqueueMs.toFixed(0)} ms, reorder to the front ${reorderMs.toFixed(0)} ms, ` +
+    `all queues ${queuesMs.toFixed(0)} ms, dequeue all ${back.reduce((n, c) => n + c.tasks, 0).toLocaleString()} from ${back.length} machines ${dequeueMs.toFixed(0)} ms.`,
 );
 
 slaim.store.close();

@@ -17,12 +17,13 @@ const PAGE_SIZE = 25;
 const DAYS = 7;
 
 /** The filter chips, as the `state` the API takes. */
-type Filter = "unfinished" | "running" | "pending" | "idle" | "held" | "failures" | "finished" | "all";
-const FILTERS: Filter[] = ["unfinished", "running", "pending", "idle", "held", "failures", "finished", "all"];
+type Filter = "unfinished" | "running" | "pending" | "queued" | "idle" | "held" | "failures" | "finished" | "all";
+const FILTERS: Filter[] = ["unfinished", "running", "pending", "queued", "idle", "held", "failures", "finished", "all"];
 const LABELS: Record<Filter, string> = {
   unfinished: "Unfinished",
   running: "Running",
-  pending: "Waiting",
+  pending: "Pending",
+  queued: "Queued",
   idle: "Idle",
   held: "Held",
   failures: "With failures",
@@ -34,8 +35,22 @@ const LABELS: Record<Filter, string> = {
 function Now({ job }: { job: Job }) {
   const running = job.taskCounts.running ?? 0;
   if (running > 0) return <>{cores(job.coresInUse)}</>;
-  if (job.agentHold) return <StateChip state="held" label={job.agentHold.state === "waiting" ? "waits for agent" : "held by agent"} />;
-  return <StateChip state={job.state} label={job.state === "pending" ? "waiting" : job.state} />;
+  return <StateChip state={job.state} />;
+}
+
+/** Its tasks that have not started: in machines' queues, and in the global queue. */
+function Waits({ job }: { job: Job }) {
+  const pending = job.taskCounts.pending ?? 0;
+  const queued = job.taskCounts.queued ?? 0;
+  if (!pending && !queued) return null;
+  const where = job.pendingOn.length === 1 ? ` on ${job.pendingOn[0]!.machine}` : job.pendingOn.length > 1 ? ` on ${count(job.pendingOn.length)} machines` : "";
+  return (
+    <span className="muted" title={job.pendingOn.map((q) => `${q.machine}: ${count(q.tasks)}`).join(", ") || undefined}>
+      {pending > 0 && `${count(pending)} pending${where}`}
+      {pending > 0 && queued > 0 && ", "}
+      {queued > 0 && `${count(queued)} ${job.held ? "held" : "queued"}`}
+    </span>
+  );
 }
 
 function Progress({ job }: { job: Job }) {
@@ -144,7 +159,7 @@ export function Jobs({ me }: { me: User }) {
             { header: "Tasks", nowrap: true, cell: (j) => <Progress job={j} /> },
             { header: "Per task", nowrap: true, cell: (j) => <span className="muted">{j.taskResources ? resourceRange(j.taskResources) : "no tasks yet"}</span> },
             { header: "Cores now", align: "right", nowrap: true, cell: (j) => <Now job={j} /> },
-            { header: "Priority", align: "right", cell: (j) => j.priority },
+            { header: "Waiting", nowrap: true, cell: (j) => <Waits job={j} /> },
             { header: "Submitted ↓", nowrap: true, cell: (j) => <span className="muted">{ago(j.createdAt)}</span> },
           ]}
           footer={jobs.data && <Pager page={page} pageSize={PAGE_SIZE} total={jobs.data.total} loading={jobs.isPlaceholderData} onChange={(p) => set({ page: p > 1 ? String(p) : "" })} />}
