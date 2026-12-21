@@ -17,6 +17,8 @@ test("a machine's use ends with what is so now, also when the head's clock is ah
     expect(memory).toMatchObject({ times: [now - SAMPLE_MS, now], scheduled: [10, 20_480], measured: [1, 18_432], to: now, total: 24_576 });
     // Without history, or without any of this machine, now is all there is.
     for (const none of [undefined, { at: history.at, machines: {} }]) expect(capacityOver(m, none, 6).cores).toMatchObject({ times: [now], scheduled: [2], measured: [4.38] });
+    // Nor is a name that every object answers to taken for samples.
+    for (const name of ["constructor", "toString", "__proto__"]) expect(capacityOver(busy({ name }), { at: history.at, machines: {} }, 6).cores).toMatchObject({ times: [now], scheduled: [2], measured: [4.38] });
   } finally {
     clock.mockRestore();
   }

@@ -39,7 +39,8 @@ export const useMachineHistory = (hours: number, machine?: string) => useApiQuer
  */
 export function capacityOver(m: Machine, history: MachineHistory | undefined, hours: number): { cores: CapacityData; memory: CapacityData } {
   const to = Date.now();
-  const past = history?.machines[m.name];
+  // Only its own entry: a machine may be named "constructor", which every object answers to.
+  const past = history && Object.hasOwn(history.machines, m.name) ? history.machines[m.name] : undefined;
   const at = past ? history!.at.filter((t) => t < to) : [];
   const now = currentUse(m);
   const values = (key: keyof MachineUse) => [...(past?.[key].slice(0, at.length) ?? []), now[key]];
