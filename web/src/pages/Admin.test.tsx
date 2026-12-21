@@ -269,7 +269,7 @@ test("an admin's old draft of a note does not overwrite a newer one: the editor 
   serve({
     "GET /api/machines": () => json([noted]),
     "GET /api/admin/join": () => json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", workDir: "slaim", command: "curl | sudo sh" }),
-    "PUT /api/admin/machines/marin-1/note": () => json({ error: "the note on marin-1 was changed meanwhile, by someone else or the policy agent: look at it again" }, 409),
+    "PUT /api/admin/machines/marin-1/note": () => json({ error: "the note on marin-1 was changed meanwhile, by someone else or the policy agent: look at it again." }, 409),
   });
   renderApp(<Machines me={user(true)} />, "/machines");
   await userEvent.click(await screen.findByRole("button", { name: "Actions for marin-1" }));
@@ -277,7 +277,8 @@ test("an admin's old draft of a note does not overwrite a newer one: the editor 
   const dialog = within(await screen.findByRole("dialog"));
   await userEvent.type(dialog.getByLabelText("Note"), ", and weekends");
   await userEvent.click(dialog.getByRole("button", { name: "Save" }));
-  expect(await dialog.findByText(/was changed meanwhile/)).toBeTruthy();
+  // The server's sentence, then the editor's, with a space between them.
+  expect(await dialog.findByText(/the policy agent: look at it again\. To go on, copy your draft/)).toBeTruthy();
   expect((dialog.getByLabelText("Note") as HTMLTextAreaElement).value).toBe("only from 8 pm, and weekends");
 });
 
@@ -301,7 +302,7 @@ test("an admin edits the global note; a draft from before a newer change is not 
   let note = "alice goes first this week";
   const writes = serve({
     "GET /api/note": () => json({ note }),
-    "PUT /api/admin/note": () => json({ error: "the global note was changed meanwhile, by another admin or the policy agent: look at it again" }, 409),
+    "PUT /api/admin/note": () => json({ error: "the global note was changed meanwhile, by someone else or the policy agent: look at it again." }, 409),
   });
   renderApp(<Admin />, "/admin");
   await openTab("Policy agent");

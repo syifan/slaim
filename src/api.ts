@@ -676,7 +676,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     store.transaction(() => {
       const before = store.getGlobalNote();
       if (expected !== before) {
-        throw new HTTPException(409, { message: "the global note was changed meanwhile, by someone else or the policy agent: look at it again" });
+        throw new HTTPException(409, { message: "the global note was changed meanwhile, by someone else or the policy agent: look at it again." });
       }
       if (note === before) return;
       store.setGlobalNote(note);
@@ -816,7 +816,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     store.transaction(() => {
       const m = machine(c);
       if (expected !== m.note) {
-        throw new HTTPException(409, { message: `the note on ${m.name} was changed meanwhile, by someone else or the policy agent: look at it again` });
+        throw new HTTPException(409, { message: `the note on ${m.name} was changed meanwhile, by someone else or the policy agent: look at it again.` });
       }
       if (note === m.note) return;
       store.updateMachine(m.name, { note });
