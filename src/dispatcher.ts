@@ -59,14 +59,23 @@ export function usageInput(store: Store, now: number, history = store.memoryHist
   };
 }
 
-/** Reads the scheduler's input from the database. */
+/**
+ * Reads the scheduler's input from the database. A machine that still has an
+ * attempt to kill takes no tasks until a poll has delivered the kill: what
+ * the attempt uses, e.g. a GPU, is no longer booked, but still in use. A
+ * scheduling pass follows every poll.
+ */
 export function schedulerInput(store: Store, now: number): SchedulerInput {
+  const input = usageInput(store, now, store.memoryHistory());
+  const killing = new Set(store.machinesWithKills());
   return {
-    ...usageInput(store, now, store.memoryHistory()),
+    ...input,
+    machines: input.machines.map((m) => (killing.has(m.name) ? { ...m, schedulable: false } : m)),
     pending: store.tasksToSchedule("waiting").map((t) => ({
       ...base(t),
       priority: t.job.priority,
       constraints: { os: t.job.os, arch: t.job.arch, labels: t.job.labels },
+      machines: t.job.machines,
     })),
   };
 }
@@ -146,10 +155,16 @@ export class Dispatcher {
       const now = this.store.getTask(task.id);
       return now?.state === "running" && now.attempt === task.attempt;
     };
+    /** The policy agent may have held the job or taken the machine off its list meanwhile. */
+    const allowed = () => {
+      const { agentHold, machines } = this.store.getJob(task.jobId)!;
+      return !agentHold && (!machines || machines.includes(machine.name));
+    };
     try {
       // A start can wait for a connection to its worker. If the task was
-      // cancelled or requeued by the time its turn comes, or the head is
-      // shutting down (the task could not fetch its inputs), nothing is sent.
+      // cancelled or requeued by the time its turn comes, the policy agent no
+      // longer lets it start there, or the head is shutting down (the task
+      // could not fetch its inputs), nothing is sent.
       const sent = await this.executor.startTask(
         targetOf(machine),
         {
@@ -166,12 +181,11 @@ export class Dispatcher {
             SLAIM_ARCH: machine.arch ?? "",
           },
         },
-        () => !this.paused && current(),
+        () => !this.paused && current() && allowed(),
       );
       if (!sent) {
-        // Nothing ran. If the task is still on this attempt, it was the
-        // shutdown that stopped it: it waits for the next run of the head.
-        this.store.loseTask(task, { kill: false });
+        // Nothing ran. If the task is still on this attempt, it waits again.
+        this.store.loseTask(task, { kill: false, state: "pending" });
         return;
       }
     } catch (e) {

@@ -124,6 +124,9 @@ const TONES: Record<string, Tone> = {
   open: "active",
   done: "good",
   declined: "warning",
+  lasting: "active",
+  ended: "neutral",
+  withdrawn: "neutral",
   // the policy agent
   enabled: "good",
   disabled: "warning",

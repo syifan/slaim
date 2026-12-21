@@ -1,8 +1,9 @@
 /** Pieces about the policy agent's runs, shared by the pages that show them. */
 import { Fragment } from "react";
 import { Link } from "wouter";
-import type { AgentRun, PolicyEvent } from "../api/types.ts";
-import { StateChip } from "./bits.tsx";
+import type { AgentRun, AgentStatus, PolicyEvent } from "../api/types.ts";
+import { clock, count, when } from "../format.ts";
+import { Notice, StateChip } from "./bits.tsx";
 
 export const runPath = (id: number): string => `/agent/runs/${id}`;
 
@@ -11,6 +12,17 @@ export const RunState = ({ run }: { run: AgentRun }) => {
   const state = run.finishedAt === null ? "running" : run.error === null ? "succeeded" : "failed";
   return <StateChip state={state} label={run.attempt > 1 ? `${state}, attempt ${run.attempt}` : state} />;
 };
+
+/** Says that the agent's attempts fail, since when, and what happens next. */
+export function Failing({ failing }: { failing: NonNullable<AgentStatus["failing"]> }) {
+  return (
+    <Notice tone="bad" title={`The policy agent has been failing since ${when(failing.since)}`}>
+      {failing.attempts === 1 ? "An attempt has" : `${count(failing.attempts)} attempts have`} failed, the latest with: {failing.error}
+      <br />
+      {failing.nextAttemptAt ? `It tries again at ${clock(failing.nextAttemptAt)}.` : "It is trying again now."} Nothing is lost: what it was asked, and new jobs, wait until an attempt succeeds.
+    </Notice>
+  );
+}
 
 const JobLink = ({ id }: { id: number }) => <Link href={`/jobs/${id}`}>job #{id}</Link>;
 
@@ -29,6 +41,10 @@ export function EventName({ event: e }: { event: PolicyEvent }) {
       return <>end of {e.user}'s reservation of {e.machine}</>;
     case "job_waiting_long":
       return <>long wait of <JobLink id={e.jobId} /></>;
+    case "request_ended":
+      return <>end of request #{e.requestId} of {e.user}</>;
+    case "wakeup_due":
+      return <>wake-up of {when(e.at)}</>;
   }
 }
 

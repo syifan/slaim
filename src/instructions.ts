@@ -73,8 +73,12 @@ A task's command is a shell command line; this job needs no input files:
   "x86_64" or "arm64", \`labels\` must all be present on the machine
   (see \`GET /api/machines\`).
 - \`priority\` is -100 to 100, default 0. Higher runs first.
-- \`intent\` is free text for slaim's policy agent, which may change the
-  job's priority because of it. Leave it out if there is nothing to say.
+- \`intent\` is free text for slaim's policy agent, which decides when and
+  where the job may start: what matters about this job, e.g. "urgent, paper
+  deadline Friday", "do not use marin-5 between 8 am and 10 pm" or "not
+  before Monday". Write it as your user would say it, with
+  the time zone if it is not the cluster's. Leave it out if
+  there is nothing to say. For a wish about more than this job see section 6.
   Put no secrets into an intent, a request or a command: the agent's runs are
   on record, and every user can read them there.
 - \`hold: true\` keeps the job from starting until you call
@@ -83,7 +87,9 @@ A task's command is a shell command line; this job needs no input files:
   (\`Content-Type: application/x-ndjson\`): the job object without \`tasks\`
   on the first line, then one task object per line.
 
-The response is the job, with its \`id\`.
+The response is the job, with its \`id\`. A new job first waits for the policy
+agent, which usually releases it soon; see section 4. (If
+\`GET /api/info\` says \`"agentEnabled": false\`, jobs start without it.)
 
 ### Adding tasks later
 
@@ -105,7 +111,7 @@ start with none:
     curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" "${url}/api/jobs/$JOB_ID/close"
 
 - A batch is added in full or not at all, and scheduled at once unless the
-  job is held. The response is \`{"batch": {"batchId", "firstIndex",
+  job is held, by you or by the policy agent. The response is \`{"batch": {"batchId", "firstIndex",
   "count"}, "job": {...}}\`. Indices go on across batches: the batch's tasks
   are \`GET /api/jobs/<id>/tasks?offset=<firstIndex>&limit=<count>\`.
   One call returns at most 10,000 tasks: read a larger batch in pages,
@@ -191,6 +197,15 @@ have only standard tools: sh, curl, tar and the like.
   failed, cancelled), \`taskCounts\` by task state, \`taskResources\` (the
   \`min\` and \`max\` any task declares; null without tasks), \`coresInUse\`
   and \`acceptsTasks\` (see "Adding tasks later").
+  \`agentHold\` is null unless the policy agent keeps the job's waiting tasks
+  from starting: \`{"state", "since", "reason"}\`, where \`state\` is
+  "waiting" until the agent has first decided about the job, and "held" if it
+  decided to hold it. The job's own \`state\` goes on describing its tasks
+  (pending, but also running, idle, or held by you), so look at \`agentHold\`. There is
+  no need to submit it again: while the agent's model cannot be reached
+  (\`GET /api/agent/status\` says whether it is \`failing\`), new jobs wait.
+  \`machines\` lists the machines the agent allows, null for any, and
+  \`machinesReason\` says why.
 - \`GET /api/jobs/<id>/summary\`: counts by task state, finished tasks per
   10 minutes, an estimate of the time left, and failures grouped by exit code
   and the last line of stderr: the 20 largest groups, each with a \`key\`,
@@ -213,6 +228,7 @@ have only standard tools: sh, curl, tar and the like.
 - Lists return at most \`limit\` items from \`offset\` on; the
   \`X-Total-Count\` response header says how many match in all.
 - \`POST /api/jobs/<id>/cancel\`: stops the job and kills its running tasks.
+  They are told to terminate (SIGTERM); what ignores that is killed 5 s later.
 - \`POST /api/tasks/<taskId>/cancel\`: cancels one task of your job and
   returns it. A waiting task will not run; a running one is killed. The rest
   of the job goes on, and an open job still takes batches. Repeating it does
@@ -240,16 +256,30 @@ This also works while the task is running.
 ## 6. Ask for something in plain language
 
 For wishes that are not about one job, e.g. "I need machine marin-3 to
-myself for two days" or "my jobs can wait this week":
+myself for two days" or "until Friday, do not run my jobs on marin-5 between
+8 am and 10 pm", and for jobs you have already submitted, e.g. "let job 12
+wait until tonight":
 
     curl -X POST ${url}/api/requests \\
       -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
       -d '{"text": "I need marin-3 exclusively until Friday 18:00 UTC for benchmarking"}'
 
-The policy agent reads it and may change priorities, reserve a machine or
-set quotas. \`GET /api/requests/<id>\` shows \`status\` (open, done,
-declined), \`resolution\` (the agent's answer) and \`agentChanges\` (what it
-changed, each with a reason). While the agent's model cannot be reached
+The policy agent reads it and may hold, release, cancel or limit your jobs to
+some machines, change priorities, reserve a machine or set quotas. Say until
+when a wish holds, if it ends; times are read in the cluster's time zone
+unless you name another. They are not exact: tasks may still start for a while
+after the time at which they should not, and then run to their end. \`GET /api/requests/<id>\` shows \`status\` (open,
+done, declined, lasting, ended, withdrawn), \`resolution\` (the agent's answer) and \`agentChanges\` (what it
+changed, each with a reason). \`lasting\` means that the request stays in force,
+also for jobs you submit later, until \`endsAt\` or, if that is null, until
+you take it back:
+
+    curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" ${url}/api/requests/<id>/withdraw
+
+That also works for an open request, and takes effect at once. What the agent
+had set because of the request it reviews in its next run: that may take a
+while, or until the agent is on again. \`GET /api/requests?user=<login>&status=lasting\` lists what is
+in force. While the agent's model cannot be reached
 (\`GET /api/agent/status\` says whether it is \`failing\`), requests wait and are
 answered later; do not send them again. If \`GET /api/info\` says
 \`"agentEnabled": false\`, nobody will answer requests. Put no secrets into a

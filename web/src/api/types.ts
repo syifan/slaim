@@ -122,6 +122,11 @@ export interface Job {
   /** When the job last began to have waiting tasks, or last had one placed if that is later. */
   waitingSince: number;
   longWaitNotifiedAt: number | null;
+  /** The policy agent keeps its waiting tasks from starting: until its first decision about the job, or because it decided so. Null if it does not, and while the agent is off. */
+  agentHold: { state: "waiting" | "held"; since: number; reason: string | null } | null;
+  /** The machines its tasks may start on, as the policy agent decided; null for any, and while the agent is off. */
+  machines: string[] | null;
+  machinesReason: string | null;
   createdAt: number;
   state: JobState;
   taskCounts: Partial<Record<TaskState, number>>;
@@ -295,11 +300,29 @@ export interface AgentRequest {
   id: number;
   user: string;
   text: string;
-  status: "open" | "done" | "declined";
+  /** `lasting`: in force, until it is `ended` or `withdrawn`. */
+  status: "open" | "done" | "declined" | "lasting" | "ended" | "withdrawn";
+  /** The agent's answer. */
   resolution: string | null;
   runId: number | null;
   createdAt: number;
   resolvedAt: number | null;
+  /** When a lasting one ends by itself; null if it does not. */
+  endsAt: number | null;
+  endedAt: number | null;
+  endReason: string | null;
+}
+
+/** A time at which the agent wants to be woken. */
+export interface Wakeup {
+  id: number;
+  at: number;
+  /** What for, in the agent's words to itself. */
+  note: string;
+  reason: string;
+  status: "pending" | "fired" | "cancelled";
+  runId: number;
+  createdAt: number;
 }
 
 export interface AgentChange {
@@ -318,7 +341,9 @@ export type PolicyEvent =
   | { type: "policy_changed" }
   | { type: "task_finished"; taskId: number; jobId: number; exitCode: number; firstFailureOfJob: boolean }
   | { type: "reservation_expired"; reservationId: number; machine: string; user: string }
-  | { type: "job_waiting_long"; jobId: number };
+  | { type: "job_waiting_long"; jobId: number }
+  | { type: "request_ended"; requestId: number; user: string }
+  | { type: "wakeup_due"; wakeupId: number; at: number; note: string };
 
 /** One attempt of the agent at the events that waited for it, as listed. */
 export interface AgentRun {

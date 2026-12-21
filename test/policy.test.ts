@@ -6,30 +6,8 @@ import { wakesAgent, type PolicyEvent } from "../src/policy/events.ts";
 import { INTERRUPTED } from "../src/policy/agent.ts";
 import { PolicyEngine } from "../src/policy/engine.ts";
 import { dir, job, tempDir, testCluster } from "./helpers.ts";
+import { call, release, say, scripted } from "./model.ts";
 
-const usage = {
-  inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
-  outputTokens: { total: 1, text: 1, reasoning: undefined },
-};
-const say = (text: string) => ({
-  content: [{ type: "text" as const, text }],
-  finishReason: { unified: "stop" as const, raw: undefined },
-  usage,
-  warnings: [],
-});
-const call = (...calls: [tool: string, input: unknown][]) => ({
-  content: calls.map(([toolName, input], i) => ({
-    type: "tool-call" as const,
-    toolCallId: `call-${i}`,
-    toolName,
-    input: JSON.stringify(input),
-  })),
-  finishReason: { unified: "tool-calls" as const, raw: undefined },
-  usage,
-  warnings: [],
-});
-/** A model that plays back the given steps, one per call. */
-const scripted = (...steps: (ReturnType<typeof say> | ReturnType<typeof call>)[]) => new MockLanguageModelV4({ doGenerate: steps });
 /** What the model was shown in its n-th call, as text. */
 const shown = (model: MockLanguageModelV4, n = 0) => JSON.stringify(model.doGenerateCalls[n]!.prompt);
 
@@ -41,7 +19,7 @@ describe("event filter", () => {
     expect(wakes({ type: "reservation_expired", reservationId: 1, machine: "m", user: "a" })).toBe(true);
     expect(wakes({ type: "job_waiting_long", jobId: 1 })).toBe(true);
     expect(wakes({ type: "job_submitted", jobId: 1, user: "a", intent: "urgent" })).toBe(true);
-    expect(wakes({ type: "job_submitted", jobId: 1, user: "a", intent: "  " })).toBe(false);
+    expect(wakes({ type: "job_submitted", jobId: 1, user: "a", intent: "" })).toBe(true);
     expect(wakes({ type: "task_finished", taskId: 1, jobId: 1, exitCode: 0, firstFailureOfJob: false })).toBe(false);
     expect(wakes({ type: "task_finished", taskId: 1, jobId: 1, exitCode: 1, firstFailureOfJob: true })).toBe(true);
     expect(wakes({ type: "task_finished", taskId: 2, jobId: 1, exitCode: 1, firstFailureOfJob: false })).toBe(false);
@@ -106,6 +84,8 @@ describe("agent", () => {
       call(["create_reservation", { machine: "m1", user: "alice", endsAt, reason: "alice asked for two days of exclusive use" }]),
       call(["resolve_request", { requestId: 1, status: "done", reason: "m1 is yours for two days" }]),
       say("Reserved m1 for alice."),
+      call(["release_jobs", { jobIds: [1], reason: "nothing against it" }]),
+      say("Released job 1."),
     );
     const c = testCluster({ model });
     await c.addMachine("m1");
@@ -132,19 +112,20 @@ describe("agent", () => {
     // The scheduler obeys: bob's tasks stay off m1.
     c.slaim.store.setParams({ slowStartTasks: 10 });
     await c.api("bob", "POST", "/api/jobs", job(3));
+    await c.slaim.policy.idle();
     await c.slaim.dispatcher.settled();
     const machines = (await c.api("bob", "GET", "/api/tasks?state=running")).body.map((t: any) => t.machine);
     expect(machines).toEqual(["m2"]);
 
     // The agent log shows the run.
     const runs = (await c.api("bob", "GET", "/api/agent/runs")).body;
-    expect(runs[0]).toMatchObject({ summary: "Reserved m1 for alice.", error: null });
-    expect(runs[0].events).toMatchObject([{ type: "request_submitted", requestId: 1 }]);
-    expect(runs[0].changes).toHaveLength(2);
+    expect(runs[1]).toMatchObject({ summary: "Reserved m1 for alice.", error: null });
+    expect(runs[1].events).toMatchObject([{ type: "request_submitted", requestId: 1 }]);
+    expect(runs[1].changes).toHaveLength(2);
   });
 
   it("sees what each task of a mixed job declares, and an open job without tasks", async () => {
-    const model = scripted(call(["query_state", {}], ["query_job", { jobId: 1 }], ["query_job", { jobId: 2 }]), say("Looked."));
+    const model = scripted(call(["query_state", {}], ["query_job", { jobId: 1 }], ["query_job", { jobId: 2 }], ["release_jobs", { jobIds: [1, 2], reason: "x" }]), say("Looked."));
     const c = testCluster({ model });
     await c.api("alice", "POST", "/api/jobs", {
       resources: { cores: 1, memoryMb: 500 },
@@ -169,16 +150,22 @@ describe("agent", () => {
   });
 
   it("raises a job's priority on its intent, and scheduling follows", async () => {
-    const model = scripted(call(["set_job_priority", { jobId: 2, priority: 50, reason: "paper deadline on Friday" }]), say("Raised job 2."));
+    const model = scripted(
+      call(["release_jobs", { jobIds: [1], reason: "nothing against it" }]),
+      say("Released job 1."),
+      call(["set_job_priority", { jobId: 2, priority: 50, reason: "paper deadline on Friday" }]),
+      call(["release_jobs", { jobIds: [2], reason: "nothing against it" }]),
+      say("Raised job 2."),
+    );
     const c = testCluster({ model });
     await c.addMachine("m1", { cores: 1 });
     c.slaim.store.setParams({ slowStartTasks: 10 });
-    await c.api("alice", "POST", "/api/jobs", { ...job(2), tasks: [{ command: "./a 1" }, { command: "./a 2" }] }); // no intent: the agent sleeps
+    await c.api("alice", "POST", "/api/jobs", { ...job(2), tasks: [{ command: "./a 1" }, { command: "./a 2" }] });
     await c.slaim.policy.idle();
-    expect(model.doGenerateCalls).toHaveLength(0);
+    await c.slaim.dispatcher.settled();
     await c.api("bob", "POST", "/api/jobs", { ...job(1), intent: "urgent, paper deadline Friday", tasks: [{ command: "./b" }] });
     await c.slaim.policy.idle();
-    expect(shown(model)).toContain("urgent, paper deadline Friday");
+    expect(shown(model, 2)).toContain("urgent, paper deadline Friday");
     expect((await c.api("bob", "GET", "/api/jobs/2")).body.priority).toBe(50);
 
     c.executor.finish(dir("1-0"), 0);
@@ -188,7 +175,7 @@ describe("agent", () => {
     expect((await c.api("bob", "GET", "/api/tasks/2")).body.state).toBe("pending");
     // The ordinary completion did not wake the agent again.
     await c.slaim.policy.idle();
-    expect(model.doGenerateCalls).toHaveLength(2);
+    expect(model.doGenerateCalls).toHaveLength(5);
   });
 
   it("sets quotas and tunes slow start, and reports tool errors to the model", async () => {
@@ -232,6 +219,8 @@ describe("agent", () => {
         ["set_machine_preference", { machine: "ghost", preference: 10, reason: "x" }],
       ),
       say("Preferred the x86 machine."),
+      call(["release_jobs", { jobIds: [1], reason: "x" }]), say("Released."),
+      call(["release_jobs", { jobIds: [2], reason: "x" }]), say("Released."),
     );
     const c = testCluster({ model });
     await c.addMachine("arm", { arch: "arm64" });
@@ -245,6 +234,7 @@ describe("agent", () => {
     ]);
 
     await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.slaim.policy.idle();
     await c.slaim.dispatcher.settled();
     expect((await c.api("alice", "GET", "/api/tasks/1")).body.machine).toBe("x86");
 
@@ -252,6 +242,7 @@ describe("agent", () => {
     expect((await c.api("alice", "POST", "/api/admin/machines/arm/preference", { preference: 20 })).status).toBe(403);
     expect((await c.api("admin", "POST", "/api/admin/machines/arm/preference", { preference: 20 })).body.preference).toBe(20);
     await c.api("alice", "POST", "/api/jobs", job(1));
+    await c.slaim.policy.idle();
     await c.slaim.dispatcher.settled();
     expect((await c.api("alice", "GET", "/api/tasks/2")).body.machine).toBe("arm");
   });
@@ -280,27 +271,23 @@ describe("agent", () => {
     expect((await c.api("alice", "GET", "/api/agent/runs")).body[0].changes).toEqual([]);
   });
 
-  it("offers the model no tool beyond the scheduler's parameters", async () => {
+  it("offers the model no tool that places tasks, runs commands or reads files", async () => {
     const model = scripted(say("Nothing to do."));
     const c = testCluster({ model });
     await c.api("alice", "POST", "/api/requests", { text: "hello" });
     await c.slaim.policy.idle();
     const tools = (model.doGenerateCalls[0]!.tools ?? []).map((t) => t.name).sort();
     expect(tools).toEqual([
-      "cancel_reservation", "create_reservation", "query_job", "query_state",
-      "resolve_request", "set_job_priority", "set_machine_preference", "set_scheduler_params", "set_user_quota",
+      "cancel_job", "cancel_reservation", "cancel_wakeup", "create_reservation", "end_request", "hold_job", "list_jobs", "query_job", "query_state",
+      "release_jobs", "resolve_request", "schedule_wakeup", "set_job_machines", "set_job_priority", "set_machine_preference", "set_scheduler_params", "set_user_quota",
     ]);
   });
 
   it("wakes on a job's first failed task only, and records a failing run", async () => {
-    const model = new MockLanguageModelV4({
-      doGenerate: async () => {
-        throw new Error("model unavailable");
-      },
-    });
-    const c = testCluster({ model });
+    const c = testCluster({ model: scripted(release(1), say("Released."), new Error("model unavailable")) });
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/jobs", job(2));
+    await c.slaim.policy.idle();
     await c.slaim.dispatcher.settled();
     c.executor.finish(dir("1-0"), 2);
     await c.tick();
@@ -309,14 +296,15 @@ describe("agent", () => {
     await c.tick();
     await c.slaim.policy.idle();
     const runs = (await c.api("alice", "GET", "/api/agent/runs")).body;
-    expect(runs).toHaveLength(1); // the next attempt comes after a pause
+    expect(runs).toHaveLength(2); // the next attempt comes after a pause
     expect(runs[0].events).toMatchObject([{ type: "task_finished", taskId: 1, exitCode: 2 }]);
     expect(runs[0].error).toContain("model unavailable");
   });
 
   it("on shutdown, places and sends no more tasks, stops a running agent, and waits for the starts already sent", async () => {
     const model = new MockLanguageModelV4({ doGenerate: () => new Promise(() => {}) }); // thinks for ever, and heeds no signal
-    const c = testCluster({ model });
+    let on = false; // at first, so that the jobs need not wait for the agent
+    const c = testCluster({ agentModel: () => (on ? model : null) });
     await c.addMachine("m1");
     c.slaim.store.setUserQuota("alice", 0.5); // alice's job cannot start until the agent lifts this
     await c.api("alice", "POST", "/api/jobs", job(1));
@@ -333,6 +321,8 @@ describe("agent", () => {
     };
     await c.api("bob", "POST", "/api/jobs", job(1)); // task 2: its start command is sent
     await c.api("bob", "POST", "/api/jobs", job(1, { tasks: [{ command: "./other" }] })); // task 3: its start is queued
+    on = true;
+    c.slaim.policy.settingsChanged();
     await c.api("alice", "POST", "/api/requests", { text: "please lift my quota" });
 
     await new Promise((r) => setTimeout(r, 5));
@@ -345,7 +335,7 @@ describe("agent", () => {
     expect(again.slaim.store.getTask(2)!).toMatchObject({ state: "running", machine: "m1" });
     expect(again.slaim.store.getTask(2)!.startedAt).not.toBeNull();
     // The queued start was never sent (its task could not have fetched inputs): the task waits again.
-    expect(again.slaim.store.getTask(3)!).toMatchObject({ state: "lost", machine: null, attempt: 1 });
+    expect(again.slaim.store.getTask(3)!).toMatchObject({ state: "pending", machine: null, attempt: 1 });
     expect(c.executor.task(dir("3-0", 3, "bob"))).toBeUndefined();
     expect(again.slaim.store.pendingKills("m1")).toEqual([]);
     expect(again.slaim.store.getTask(1)!.state).toBe("pending");

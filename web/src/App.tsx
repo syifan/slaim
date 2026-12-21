@@ -35,7 +35,7 @@ function Pages({ me, info }: { me: User; info: Info }) {
         <Route path="/jobs"><Jobs me={me} /></Route>
         <Route path="/jobs/:id">{({ id }) => <JobDetail key={id} id={id} me={me} />}</Route>
         <Route path="/machines"><Machines me={me} /></Route>
-        <Route path="/agent"><Agent agentEnabled={info.agentEnabled} /></Route>
+        <Route path="/agent"><Agent me={me} agentEnabled={info.agentEnabled} /></Route>
         <Route path="/agent/runs/:id">{({ id }) => <AgentRunPage key={id} id={id} />}</Route>
         <Route path="/admin">{me.isAdmin ? <Admin /> : <Message title="Admins only">This page is for the cluster's admins.</Message>}</Route>
         <Route path="/account"><Account me={me} onLogout={() => setToken(null)} /></Route>

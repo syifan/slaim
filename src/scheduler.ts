@@ -84,6 +84,8 @@ export interface RunningTask extends TaskBase {
 export interface PendingTask extends TaskBase {
   priority: number;
   constraints: Constraints;
+  /** The machines it may start on, by name; null for any. */
+  machines: string[] | null;
 }
 
 export interface Reservation {
@@ -219,7 +221,8 @@ export function learntMemory({ now, running, history, params }: Pick<SchedulerIn
   return { knowsProgram, estimateMb, bookedMb };
 }
 
-function matches(m: MachineState, c: Constraints): boolean {
+/** Whether a machine is what a job asks for. */
+export function matches(m: { os: string | null; arch: string | null; labels: string[] }, c: Constraints): boolean {
   return (
     (c.os === null || c.os === m.os) &&
     (c.arch === null || c.arch === m.arch) &&
@@ -303,7 +306,7 @@ export function schedule(input: SchedulerInput): Placement[] {
     if (quota !== undefined && (userCores.get(t.user) ?? 0) + t.declared.cores > quota) continue;
     const need = { ...t.declared, memoryMb: memory.bookedMb(t) };
     const machine = machines.find((m) => {
-      if (!m.schedulable || !matches(m, t.constraints)) return false;
+      if (!m.schedulable || !matches(m, t.constraints) || (t.machines && !t.machines.includes(m.name))) return false;
       const reservedFor = holders.get(m.name);
       if (reservedFor && !reservedFor.has(t.user)) return false;
       const h = headroom.get(m.name)!;

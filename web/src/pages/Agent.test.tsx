@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
-import type { AgentRun, AgentRunDetail, AgentStatus } from "../api/types.ts";
+import type { AgentRequest, AgentRun, AgentRunDetail, AgentStatus } from "../api/types.ts";
 import { fakeFetch, renderApp } from "../test/render.tsx";
 import { Agent } from "./Agent.tsx";
 import { AgentRunPage } from "./AgentRun.tsx";
@@ -13,15 +13,18 @@ const run = (id: number, change: Partial<AgentRun> = {}): AgentRun => ({
   summary: `Summary of ${id}`, error: null, inputTokens: 41_200, outputTokens: 310, changes: [], ...change,
 });
 const detail = (change: Partial<AgentRunDetail> = {}): AgentRunDetail => ({ ...run(3), instructions: "You are the policy agent", prompt: `## Events ${"x".repeat(5000)}`, steps: [], ...change });
+const alice = { login: "alice", isAdmin: false, quotaCores: null, createdAt: 0 };
 const well: AgentStatus = { enabled: true, failing: null };
 
 test("the page lists the runs, each linked to its own page, and says nothing of failures when there are none", async () => {
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: well },
     "GET /api/requests?limit=50": { body: [] },
+    "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [run(3, { attempt: 2, summary: null, error: "provider down" }), run(2)], total: 45 },
   }));
-  renderApp(<Agent agentEnabled />, "/agent");
+  renderApp(<Agent me={alice} agentEnabled />, "/agent");
   expect((await screen.findByRole("link", { name: "Run #3" })).getAttribute("href")).toBe("/agent/runs/3");
   expect(screen.getByText("failed, attempt 2")).toBeTruthy();
   expect(screen.getByText("provider down")).toBeTruthy();
@@ -34,10 +37,12 @@ test("the runs about one job can be opened by address, and all shown again", asy
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: well },
     "GET /api/requests?limit=50": { body: [] },
+    "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?job=7&limit=20": { body: [run(3)] },
     "GET /api/agent/runs?limit=20": { body: [run(4), run(3)] },
   }));
-  renderApp(<Agent agentEnabled />, "/agent?job=7");
+  renderApp(<Agent me={alice} agentEnabled />, "/agent?job=7");
   expect(await screen.findByText("About job #7")).toBeTruthy();
   expect(await screen.findByText("Run #3")).toBeTruthy();
   expect(screen.queryByText("Run #4")).toBeNull();
@@ -49,9 +54,11 @@ test("a failing agent is reported, with since when and the next attempt", async 
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: { enabled: true, failing: { since: 1_800_000_000_000, attempts: 4, error: "401 wrong key", nextAttemptAt: 1_800_000_600_000 } } satisfies AgentStatus },
     "GET /api/requests?limit=50": { body: [] },
+    "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [] },
   }));
-  renderApp(<Agent agentEnabled />, "/agent");
+  renderApp(<Agent me={alice} agentEnabled />, "/agent");
   const notice = await screen.findByRole("alert");
   expect(notice.textContent).toMatch(/has been failing since .*4 attempts have failed, the latest with: 401 wrong key.*It tries again at/);
 });
@@ -97,10 +104,12 @@ test("whether the agent is failing is not passed over when it cannot be read; wh
   const routes: Parameters<typeof fakeFetch>[0] = {
     "GET /api/agent/status": failed,
     "GET /api/requests?limit=50": { body: [] },
+    "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [] },
   };
   vi.stubGlobal("fetch", fakeFetch(routes));
-  const { queryClient } = renderApp(<Agent agentEnabled />, "/agent");
+  const { queryClient } = renderApp(<Agent me={alice} agentEnabled />, "/agent");
   expect((await screen.findByText("Could not load")).closest("[role=alert]")!.textContent).toContain("out of order");
   routes["GET /api/agent/status"] = failing;
   await queryClient.invalidateQueries();
@@ -118,13 +127,15 @@ test("the agent's own status decides whether it is on; what the rest of the site
   const routes = fakeFetch({
     "GET /api/agent/status": failing,
     "GET /api/requests?limit=50": { body: [] },
+    "GET /api/requests?status=lasting&limit=1000": { body: [] },
+    "GET /api/agent/wakeups": { body: [] },
     "GET /api/agent/runs?limit=20": { body: [] },
   });
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input) === "/api/agent/status") await asked;
     return routes(input, init);
   });
-  renderApp(<Agent agentEnabled={false} />, "/agent");
+  renderApp(<Agent me={alice} agentEnabled={false} />, "/agent");
   expect(await screen.findByText("The policy agent is off")).toBeTruthy();
   answer();
   expect(await screen.findByText(/latest with: provider down/)).toBeTruthy();
@@ -161,4 +172,54 @@ test("a job's page says when its runs cannot be read, and leaves the section out
   routes[path] = { body: [] };
   await queryClient.invalidateQueries();
   await waitFor(() => expect(screen.queryByRole("heading", { name: "Policy agent" })).toBeNull());
+});
+
+test("a job that waits for the agent says so, since when, and that the agent is failing", async () => {
+  const waiting = { body: { ...jobRoute.body, agentHold: { state: "waiting", since: 1_800_000_000_000, reason: null }, machines: ["m2", "m3"], machinesReason: "policy 1" } };
+  vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs/7": waiting, "GET /api/agent/runs?job=7&limit=5": { body: [] }, "GET /api/agent/status": failing }));
+  openJob();
+  expect(await screen.findByText(/^Waits for the policy agent since/)).toBeTruthy();
+  expect(await screen.findByText(/latest with: provider down/)).toBeTruthy();
+  expect(screen.getByText("May start only on m2, m3")).toBeTruthy();
+  expect(screen.getByText("policy 1")).toBeTruthy();
+});
+
+test("a job the agent holds shows the reason, and the decisions behind it", async () => {
+  const held = { body: { ...jobRoute.body, agentHold: { state: "held", since: 1_800_000_000_000, reason: "request 3 of alice" } } };
+  const change = { id: 1, runId: 3, at: 1, action: "hold_job", detail: { jobId: 7 }, reason: "because of request 3" };
+  const other = { ...change, id: 2, detail: { jobId: 8 }, reason: "another job" };
+  vi.stubGlobal("fetch", fakeFetch({ "GET /api/jobs/7": held, "GET /api/agent/runs?job=7&limit=5": { body: [run(3, { changes: [change, other] })] }, "GET /api/agent/status": { body: well } }));
+  openJob();
+  expect(await screen.findByText(/^Held by the policy agent since/)).toBeTruthy();
+  expect(screen.getByText("request 3 of alice")).toBeTruthy();
+  expect(screen.getByText("Tasks that run already go on.")).toBeTruthy();
+  expect(await screen.findByText("hold job: because of request 3")).toBeTruthy();
+  expect(screen.queryByText(/another job/)).toBeNull();
+});
+
+const request = (id: number, user: string, over: Partial<AgentRequest> = {}): AgentRequest =>
+  ({ id, user, text: `wish ${id}`, status: "lasting", resolution: "kept", runId: 1, createdAt: 1, resolvedAt: 1, endsAt: null, endedAt: null, endReason: null, ...over });
+
+test("requests in force can be withdrawn, after asking: one's own, and by admins all", async () => {
+  const withdrawn = vi.fn();
+  const routes = fakeFetch({
+    "GET /api/agent/status": { body: well },
+    "GET /api/requests?limit=50": { body: [request(3, "alice", { status: "open", resolution: null })] },
+    "GET /api/requests?status=lasting&limit=1000": { body: [request(1, "Alice"), request(2, "bob", { endsAt: 1_800_000_000_000 })] },
+    "GET /api/agent/wakeups": { body: [{ id: 1, at: 1_800_000_000_000, note: "m1 is free again", reason: "request 1", status: "pending", runId: 4, createdAt: 1 }] },
+    "GET /api/agent/runs?limit=20": { body: [] },
+    "POST /api/requests/1/withdraw": { body: request(1, "alice", { status: "withdrawn" }) },
+  });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => (init?.method === "POST" && withdrawn(String(input)), routes(input, init)));
+  const { unmount } = renderApp(<Agent me={alice} agentEnabled />, "/agent");
+  expect(await screen.findByText("m1 is free again")).toBeTruthy();
+  expect(await screen.findByRole("button", { name: "Withdraw request 3" })).toBeTruthy(); // still open
+  expect(screen.queryByRole("button", { name: "Withdraw request 2" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Withdraw request 1" }));
+  expect(withdrawn).not.toHaveBeenCalled();
+  await userEvent.click(await screen.findByRole("button", { name: "Withdraw" }));
+  await waitFor(() => expect(withdrawn).toHaveBeenCalledWith("/api/requests/1/withdraw"));
+  unmount();
+  renderApp(<Agent me={{ ...alice, login: "root", isAdmin: true }} agentEnabled />, "/agent");
+  expect(await screen.findByRole("button", { name: "Withdraw request 2" })).toBeTruthy();
 });

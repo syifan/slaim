@@ -3,9 +3,9 @@ import { useState } from "react";
 import { Link } from "wouter";
 import { api, withQuery } from "../api/client.ts";
 import { POLL, useAction, useApiQuery, usePagedQuery } from "../api/hooks.ts";
-import type { AgentRun, FailureGroup, FileEntry, Job, JobProgress, Task, TaskState, User } from "../api/types.ts";
-import { runPath, RunState } from "../components/agent.tsx";
-import { QueryError, Section, StateChip } from "../components/bits.tsx";
+import type { AgentRun, AgentStatus, FailureGroup, FileEntry, Job, JobProgress, Task, TaskState, User } from "../api/types.ts";
+import { Failing, runPath, RunState } from "../components/agent.tsx";
+import { Notice, QueryError, Section, StateChip } from "../components/bits.tsx";
 import { FinishedBars } from "../components/charts.tsx";
 import { CancelTask } from "../components/CancelTask.tsx";
 import { confirmDestructive } from "../components/confirm.tsx";
@@ -13,7 +13,7 @@ import { DataTable } from "../components/DataTable.tsx";
 import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
 import { FileList } from "../components/FileList.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
-import { ago, count, duration, plural, resourceRange, sameUser, size } from "../format.ts";
+import { ago, count, duration, plural, resourceRange, sameUser, size, when } from "../format.ts";
 import { DANGER } from "../theme.ts";
 import { pageOf, useQueryParams } from "../useQueryParams.ts";
 import { TaskModal } from "./TaskModal.tsx";
@@ -237,6 +237,25 @@ function Inputs({ path }: { path: string }) {
   );
 }
 
+/** What the policy agent has decided about the job and is in force: that it waits, and where it may run. */
+function AgentDecision({ job }: { job: Job }) {
+  const { agentHold: hold, machines } = job;
+  const status = useApiQuery<AgentStatus>("/api/agent/status", { enabled: !!hold });
+  if (!hold && !machines) return null;
+  return (
+    <Stack gap="xs" mt="sm">
+      {hold && (
+        <Notice tone="warning" title={hold.state === "waiting" ? `Waits for the policy agent since ${when(hold.since)}` : `Held by the policy agent since ${when(hold.since)}`}>
+          {hold.state === "waiting" ? "The agent decides about every new job before it starts." : hold.reason}
+          <div>Tasks that run already go on.</div>
+        </Notice>
+      )}
+      {hold && status.data?.failing && <Failing failing={status.data.failing} />}
+      {machines && <Notice title={`May start only on ${machines.join(", ")}`}>{job.machinesReason}</Notice>}
+    </Stack>
+  );
+}
+
 /** The policy agent's latest runs about this job; nothing while they load first, or if there are none. */
 function AgentRuns({ jobId }: { jobId: number }) {
   const runs = usePagedQuery<AgentRun>(withQuery("/api/agent/runs", { job: jobId, limit: 5 }), { poll: POLL.slow });
@@ -252,6 +271,7 @@ function AgentRuns({ jobId }: { jobId: number }) {
               <RunState run={r} />
             </Group>
             <div className="muted clamp">{ago(r.startedAt)}. {r.error ?? r.summary}</div>
+            {r.changes.filter((c) => (c.detail as { jobId?: number }).jobId === jobId).map((c) => <div key={c.id}>{c.action.replaceAll("_", " ")}: {c.reason}</div>)}
           </div>
         ))}
       </div>
@@ -341,6 +361,8 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
           </Group>
         )}
       </Group>
+
+      {unfinished && <AgentDecision job={j} />}
 
       <div className="counts">
         <div><b>{count(c.succeeded ?? 0)}</b><span>succeeded</span></div>

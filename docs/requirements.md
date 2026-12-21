@@ -176,20 +176,48 @@ Two layers.
 
 ### Policy agent
 
-- An LLM agent that reads admin policy, job intents, natural-language requests
-  and cluster state. It changes only scheduler parameters: job priority,
-  machine reservations (e.g. exclusive use of a machine for a time window),
-  user quotas, and slow-start settings. It does not place tasks itself.
-- Its tools are narrow (set priority, create/cancel reservation, query
-  state). It has no shell or file-system access.
+- Natural language is the source of truth: admin policies, requests and job
+  intents stay in their authors' words, and there is no schema for rules. An
+  LLM agent reads them with the cluster's state and decides which jobs may
+  start, when and on which machines. The scheduler only executes. The agent
+  decides about jobs, never about single tasks.
+- **New jobs wait** for the agent's first decision, without a time limit. It
+  releases, holds or cancels each; a run that leaves one of its new jobs
+  undecided has failed. This is apart from the user's own hold: a job starts
+  only if neither holds it back. Time spent waiting for the agent is not
+  reported as a long wait.
+- For a job it may also set the machines that tasks may start on, and the
+  priority. Holds and machine limits do not affect running tasks. Cancelling
+  kills them, and must name a request of the job's owner, an admin policy or
+  the job's intent as its ground. The code checks that the ground exists and
+  that a request is the owner's and still counts; whether its text calls for
+  cancelling is the agent's judgment. After any cancel, the machine takes new
+  tasks once the termination signal has been delivered; a process that ignores
+  it may overlap with its replacement until it is killed 5 s later. Further tools: machine
+  reservations (exclusive use for a time window), user quotas, slow-start
+  settings. It has no shell or file-system access.
+- **Lasting requests**: the agent may answer a request by keeping it in
+  force, with an optional end. It is then part of every run until it ends:
+  at that time, when its user or an admin withdraws it, or when the agent
+  ends it for a later request of the same user or a policy. The agent is
+  woken to undo what it had set because of it. Policies take precedence over
+  requests.
+- **Wake-ups**: for rules that depend on time the agent schedules when it is
+  to be woken next. One that was missed fires as soon as the head is up and
+  the agent on. Times are meant in the head's time zone unless the text says
+  otherwise. They are not exact: until the agent has answered a wake-up, tasks
+  of released jobs may start under the old settings, and then run to their
+  end.
+- While the agent is off, jobs start at once, and its holds and machine
+  limits are suspended until it is on again.
 - Users submit natural-language requests that are not tied to one job (e.g.
   "I need marin-3 exclusively for two days") through a dedicated API
   endpoint. Each request's status and the agent's reasoning are queryable.
 - Every change the agent makes is logged with a reason and shown on the
   website.
 - It is **event-triggered**, not periodic. A rule-based filter decides which
-  events wake it: new request or job intent, admin policy change, task
-  failure, reservation expiry, long-waiting jobs. Ordinary task completion
+  events wake it: new job or request, end of a lasting request, admin policy
+  change, a wake-up, task failure, reservation expiry, long-waiting jobs. Ordinary task completion
   does not wake it.
 - Events are coalesced: at most one agent run at a time; events arriving
   during a run are batched into the next run. They wait in the database until
@@ -208,10 +236,10 @@ Two layers.
   read there by every user.
 - Model: OpenAI `gpt-6.2-sol` by default; provider, model, base URL and API
   key are set in the admin console. The key is write-only there (only its
-  last four characters are shown) and is never read from the environment.
+  last four characters are shown, if it has at least 12) and is never read from the environment.
   Without a key the agent is off. A change of these settings, also setting
   or removing the key, applies from the agent's next run; a run in progress
-  finishes with the settings it started with. Tests use a fake model.
+  finishes with the settings it started with, but removing the key stops it. Tests use a fake model.
   The backup provider has the same settings under the same rules.
 - The agent cannot change the admin console's settings other than the
   scheduler parameters.
@@ -254,7 +282,10 @@ Two layers.
     (cores, memory, disk, GPUs) and use.
   - A **Go to** box: a job, a task or a machine by its id or name.
 - A **policy agent log**: every run, with all that is on record about it, and
-  whether the agent is failing. A job's page links to the runs about it.
+  whether the agent is failing; the requests in force, with a way to withdraw
+  them, and the agent's pending wake-ups. A job's page shows whether the agent
+  holds it, since when and why, and the machines it is limited to, and links
+  to the runs about it.
 - An **admin console**, for admins only, with a tab per area: users;
   scheduler parameters; the policy agent (natural-language policies, and its
   model and API key, with a connection test); the monitor (poll interval,

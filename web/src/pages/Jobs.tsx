@@ -33,6 +33,7 @@ const LABELS: Record<Filter, string> = {
 function Now({ job }: { job: Job }) {
   const running = job.taskCounts.running ?? 0;
   if (running > 0) return <>{cores(job.coresInUse)}</>;
+  if (job.agentHold) return <StateChip state="held" label={job.agentHold.state === "waiting" ? "waits for agent" : "held by agent"} />;
   return <StateChip state={job.state} label={job.state === "pending" ? "waiting" : job.state} />;
 }
 

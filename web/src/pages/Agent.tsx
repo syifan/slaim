@@ -3,12 +3,13 @@ import { useState } from "react";
 import { Link } from "wouter";
 import { api, withQuery } from "../api/client.ts";
 import { useAction, useApiQuery, usePagedQuery } from "../api/hooks.ts";
-import type { AgentRequest, AgentRun, AgentStatus } from "../api/types.ts";
-import { runPath, RunState, WokenBy } from "../components/agent.tsx";
+import type { AgentRequest, AgentRun, AgentStatus, User, Wakeup } from "../api/types.ts";
+import { Failing, runPath, RunState, WokenBy } from "../components/agent.tsx";
 import { Notice, Page, QueryError, Section, StateChip } from "../components/bits.tsx";
+import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { Pager, useLastPageAtMost } from "../components/marks.tsx";
-import { clock, count, when } from "../format.ts";
+import { count, sameUser, when } from "../format.ts";
 import { pageOf, useQueryParams } from "../useQueryParams.ts";
 
 const RUNS = "/api/agent/runs";
@@ -52,19 +53,80 @@ function Runs() {
   );
 }
 
-/** Says that the agent's attempts fail, since when, and what happens next. */
-function Failing({ failing }: { failing: NonNullable<AgentStatus["failing"]> }) {
+/** Takes back an open or lasting request after asking; nothing for others, or for somebody else's. */
+function Withdraw({ request: r, me }: { request: AgentRequest; me: User }) {
+  const withdraw = useAction({
+    run: () => api<AgentRequest>("POST", `${REQUESTS}/${r.id}/withdraw`),
+    success: `Request #${r.id} withdrawn`,
+    invalidates: [REQUESTS, RUNS],
+  });
+  if ((r.status !== "open" && r.status !== "lasting") || !(me.isAdmin || sameUser(r.user, me.login))) return null;
   return (
-    <Notice tone="bad" title={`The policy agent has been failing since ${when(failing.since)}`}>
-      {failing.attempts === 1 ? "An attempt has" : `${count(failing.attempts)} attempts have`} failed, the latest with: {failing.error}
-      <br />
-      {failing.nextAttemptAt ? `It tries again at ${clock(failing.nextAttemptAt)}.` : "It is trying again now."} Nothing is lost: what it was asked waits until an attempt succeeds.
-    </Notice>
+    <Button
+      variant="default"
+      size="compact-sm"
+      aria-label={`Withdraw request ${r.id}`}
+      loading={withdraw.isPending}
+      onClick={() =>
+        confirmDestructive({
+          title: `Withdraw request #${r.id}`,
+          message: "It no longer counts, at once. What the policy agent had set because of it stays until the agent reviews it in its next run, which may take a while, or until the agent is on again. To have the request back, ask again.",
+          confirmLabel: "Withdraw",
+          onConfirm: () => withdraw.mutate(),
+        })
+      }
+    >
+      Withdraw
+    </Button>
+  );
+}
+
+/** The requests that stay in force. */
+function Lasting({ me }: { me: User }) {
+  const lasting = useApiQuery<AgentRequest[]>(`${REQUESTS}?status=lasting&limit=1000`);
+  return (
+    <Section title="Requests in force" hint="The agent keeps to these in every run until they end.">
+      <DataTable
+        rows={lasting.data}
+        error={lasting.error} updatedAt={lasting.dataUpdatedAt}
+        rowKey={(r) => r.id}
+        empty="None."
+        columns={[
+          { header: "Request", title: true, cell: (r) => <>#{r.id} {r.text}</> },
+          { header: "User", cell: (r) => r.user },
+          { header: "Agent's answer", cell: (r) => r.resolution },
+          { header: "Since", nowrap: true, cell: (r) => when(r.resolvedAt) },
+          { header: "Ends", nowrap: true, cell: (r) => (r.endsAt === null ? "when withdrawn" : when(r.endsAt)) },
+          { header: "", nowrap: true, cell: (r) => <Withdraw request={r} me={me} /> },
+        ]}
+      />
+    </Section>
+  );
+}
+
+/** When the agent will be woken by its own wish. */
+function Wakeups() {
+  const wakeups = useApiQuery<Wakeup[]>("/api/agent/wakeups");
+  return (
+    <Section title="Wake-ups" hint="When the agent will look again by itself, e.g. because a rule begins or ends to apply.">
+      <DataTable
+        rows={wakeups.data}
+        error={wakeups.error} updatedAt={wakeups.dataUpdatedAt}
+        rowKey={(w) => w.id}
+        empty="None."
+        columns={[
+          { header: "Time", title: true, nowrap: true, cell: (w) => when(w.at) },
+          { header: "What for", cell: (w) => w.note },
+          { header: "Reason", cell: (w) => w.reason },
+          { header: "", nowrap: true, cell: (w) => <Link href={runPath(w.runId)}>Run #{w.runId}</Link> },
+        ]}
+      />
+    </Section>
   );
 }
 
 /** `agentEnabled`: what `/api/info` said when it was last read, for the time until the agent's own status is known. */
-export function Agent({ agentEnabled }: { agentEnabled: boolean }) {
+export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean }) {
   const status = useApiQuery<AgentStatus>("/api/agent/status");
   const { enabled, failing } = status.data ?? { enabled: agentEnabled, failing: null };
   const requests = useApiQuery<AgentRequest[]>(`${REQUESTS}?limit=50`);
@@ -82,12 +144,12 @@ export function Agent({ agentEnabled }: { agentEnabled: boolean }) {
         <>
           {failing && <Failing failing={failing} />}
           <Text size="sm" c="dimmed">
-            The agent turns requests and the admins' policies into scheduler settings: priorities, reservations and quotas. It never places tasks itself.
+            The agent reads the admins' policies, requests and the intents of jobs, and decides which jobs may start, when and on which machines. Every new job waits for it. The scheduler then places the tasks.
           </Text>
         </>
       ) : (
         <Notice tone="warning" title="The policy agent is off">
-          The main provider has no API key; an admin can set one in the Admin console. Requests stay open until an agent runs.
+          The main provider has no API key; an admin can set one in the Admin console. Jobs start without it, what it had held or limited runs too, and requests stay open until it is on.
         </Notice>
       )}
 
@@ -97,7 +159,7 @@ export function Agent({ agentEnabled }: { agentEnabled: boolean }) {
             <Textarea
               w="100%"
               aria-label="Request"
-              placeholder="e.g. I need marin-3 to myself for two days"
+              placeholder="e.g. Do not run my jobs on marin-5 between 8 am and 10 pm"
               autosize
               minRows={2}
               maxLength={4000}
@@ -109,6 +171,9 @@ export function Agent({ agentEnabled }: { agentEnabled: boolean }) {
         </form>
       </Section>
 
+      <Lasting me={me} />
+      <Wakeups />
+
       <Section title="Requests">
         <DataTable
           rows={requests.data}
@@ -119,9 +184,10 @@ export function Agent({ agentEnabled }: { agentEnabled: boolean }) {
             { header: "Request", title: true, cell: (r) => <>#{r.id} {r.text}</> },
             { header: "User", cell: (r) => r.user },
             { header: "Status", cell: (r) => <StateChip state={r.status} /> },
-            { header: "Agent's answer", cell: (r) => r.resolution },
+            { header: "Agent's answer", cell: (r) => [r.resolution, r.endReason && `Over: ${r.endReason}`].filter(Boolean).join(" ") },
             { header: "Submitted", nowrap: true, cell: (r) => when(r.createdAt) },
             { header: "", nowrap: true, cell: (r) => <Link href={`/agent?request=${r.id}`} aria-label={`Runs about request #${r.id}`}>Runs</Link> },
+            { header: "", nowrap: true, cell: (r) => r.status === "open" && <Withdraw request={r} me={me} /> },
           ]}
         />
       </Section>
