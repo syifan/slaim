@@ -143,6 +143,14 @@ describe("query_machine", () => {
     expect(second.next).toBeUndefined();
     expect(jobs(second)).toEqual([...Array.from({ length: 50 }, (_, i) => i + 101).filter((j) => j !== 120), 1]);
     expect((await query({ machine: "m1" })).queue[0]).toMatchObject({ jobId: 120, tasks: 2 });
+
+    // The queue shrinks below where the first answer ended; what is put at the end then still follows it.
+    const third = await query({ machine: "m1" });
+    store.dequeue({ machine: "m1", count: 251 });
+    expect(store.enqueue({ machine: "m1", jobId: 2, count: 1, fit: anySize })).toBe(1);
+    const fourth = await query({ machine: "m1", after: third.next });
+    expect(fourth).toMatchObject({ queuedTasks: 51 });
+    expect(jobs(fourth)).toEqual([2]);
   });
 });
 

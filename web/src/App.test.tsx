@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { App } from "./App.tsx";
 import { setToken } from "./api/client.ts";
+import type { Machine } from "./api/types.ts";
 import { renderWholeApp } from "./test/render.tsx";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -136,11 +137,11 @@ test("an action that ends after its login is gone reports nothing", async () => 
 
 test("a refusal that arrives after its login is gone opens no dialog for the next one", async () => {
   const remove = heldBack();
-  const machine = {
-    id: 1, name: "marin-1", host: "marin-1", port: null, sshUser: "slaim", workDir: "slaim", labels: [], capCores: null, capMemoryMb: null, capGpus: null, preference: 0,
-    status: "unreachable", draining: true, error: null, os: "linux", arch: "arm64", cores: 8, memoryMb: 1024, gpus: 0, load1: null, freeMemoryMb: null,
+  const machine: Machine = {
+    id: 1, name: "marin-1", host: "marin-1", port: null, sshUser: "slaim", workDir: "slaim", labels: [], capCores: null, capMemoryMb: null, capGpus: null,
+    status: "unreachable", draining: true, note: "", error: null, os: "linux", arch: "arm64", cores: 8, memoryMb: 1024, gpus: 0, load1: null, freeMemoryMb: null,
     freeDiskMb: null, measuredAt: null, createdAt: 1, capacity: { cores: 8, memoryMb: 1024, gpus: 0 }, runningTasks: 0, usedCores: 0, usedMemoryMb: 0,
-    scheduledMemoryMb: 0, usedGpus: 0,
+    scheduledMemoryMb: 0, usedGpus: 0, queue: null,
   };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const who = (init?.headers as Record<string, string>).authorization === "Bearer token-alice" ? "alice" : "bob";

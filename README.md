@@ -191,9 +191,11 @@ machine's queue (a count, in submission order, optionally a range of
 indices), take them back, move a job's tasks to the front or the back of a
 queue, query the state, a job, a machine or a session, write notes and
 messages, schedule wake-ups (once, or every day or some weekdays at a time
-of day), and cancel a job. It never writes SQL; each tool is one statement
-or transaction, also on a job of 100,000 tasks, and every change is logged
-with its reason. It cancels a job only if a session of the job's owner, a
+of day), and cancel a job. It never writes SQL; the tools are fast also on
+a job of 100,000 tasks, and every change is logged with its reason. Each
+entry of a put in a queue is its own transaction, with its own outcome; a
+take back or a move is one transaction. Free disk is checked when a task is
+about to start, not when it is put in a queue. It cancels a job only if a session of the job's owner, a
 message, the global note or the job's own intent calls for it, which it names. slaim
 checks that this exists, that a session is the job owner's own and still counts, that
 a message was written in a session of the owner's, and

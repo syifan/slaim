@@ -19,7 +19,7 @@ export function Failing({ failing }: { failing: NonNullable<AgentStatus["failing
     <Notice tone="bad" title={`The policy agent has been failing since ${when(failing.since)}`}>
       {failing.attempts === 1 ? "An attempt has" : `${count(failing.attempts)} attempts have`} failed, the latest with: {failing.error}
       <br />
-      {failing.nextAttemptAt ? `It tries again at ${clock(failing.nextAttemptAt)}.` : "It is trying again now."} Nothing is lost: what it was asked waits until an attempt succeeds. Machines go on starting the tasks in their queues; no more are put there meanwhile.
+      {failing.nextAttemptAt ? `It tries again at ${clock(failing.nextAttemptAt)}.` : "It is trying again now."} Nothing is lost: what it was asked waits until an attempt succeeds. Machines go on starting the tasks in their queues, but new tasks may be placed late. What an attempt put in or took out of the queues holds at once, also if it failed afterwards.
     </Notice>
   );
 }

@@ -393,6 +393,26 @@ describe("what the agent does with a job", () => {
     ]);
   });
 
+  it("is told when a machine whose SSH settings changed passes a probe again, and places what came meanwhile", async () => {
+    const model = scripted(
+      enqueue("m1", 1), say("m1 is not probed yet: job 1 waits."),
+      enqueue("m1", 1), say("m1 is back: job 1 goes there."),
+    );
+    const c = testCluster({ model });
+    await c.addMachine("m1");
+    c.executor.workers.get("m1")!.reachable = false; // the new account cannot log in yet
+    expect((await c.api("admin", "POST", "/api/admin/machines/m1/ssh", { sshUser: "other" })).body.status).toBe("unprobed");
+    await submit(c, job(1));
+    expect(outputs(c, 1)[0].results[0]).toMatchObject({ ok: false, error: "m1 has not been probed yet: its size is not known" });
+    expect(places(c)).toEqual(["queued"]);
+    c.executor.workers.get("m1")!.reachable = true;
+    expect((await c.api("admin", "POST", "/api/admin/machines/m1/probe")).body.status).toBe("ready");
+    await settle(c);
+    const [woken] = await runs(c);
+    expect(woken.events).toEqual([{ type: "machine_changed", machine: "m1", status: "ready" }]);
+    expect(places(c)).toEqual(["m1"]);
+  });
+
   it("is told of tasks whose start was not sent as their machine was drained, and can take them back", async () => {
     const model = scripted(
       enqueue("m1", 1), say("Queued."),

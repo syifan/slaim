@@ -165,24 +165,32 @@ describe("task life cycle", () => {
   });
 
   it("probes a machine in the error state again after a while, and keeps watching its tasks meanwhile", async () => {
-    const c = testCluster({ monitor: { reprobeMinutes: 0.0005 } }); // 30 ms
-    await c.addMachine("m1");
-    await c.api("alice", "POST", "/api/jobs", job(1));
-    c.enqueue(1, "m1");
-    await c.slaim.dispatcher.settled();
-    c.slaim.store.updateMachine("m1", { status: "error", error: "starting task 9 failed: boom" });
-    await c.tick(); // probes at once and succeeds
-    expect((await c.api("alice", "GET", "/api/machines")).body[0].status).toBe("ready");
+    // Only the date is faked, and it stands still unless set: the reprobe window does not depend on how fast the test runs.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2027-03-01T06:00:00Z"));
+      const c = testCluster({ monitor: { reprobeMinutes: 1 } });
+      await c.addMachine("m1");
+      await c.api("alice", "POST", "/api/jobs", job(1));
+      c.enqueue(1, "m1");
+      await c.slaim.dispatcher.settled();
+      c.slaim.store.updateMachine("m1", { status: "error", error: "starting task 9 failed: boom" });
+      await c.tick(); // probes at once and succeeds
+      expect((await c.api("alice", "GET", "/api/machines")).body[0].status).toBe("ready");
 
-    c.executor.workers.get("m1")!.probe.missingTools = ["tar"]; // the probe will fail now
-    c.slaim.store.updateMachine("m1", { status: "error", error: "starting task 9 failed: boom" });
-    c.executor.finish(dir("1-0"), 0);
-    await c.tick(); // too soon for another probe, but the running task is still polled
-    expect((await c.api("alice", "GET", "/api/tasks/1")).body.state).toBe("succeeded");
-    expect((await c.api("alice", "GET", "/api/machines")).body[0]).toMatchObject({ status: "error", error: "starting task 9 failed: boom" });
-    await new Promise((r) => setTimeout(r, 40));
-    await c.tick(); // probed again: still broken, with the probe's message
-    expect((await c.api("alice", "GET", "/api/machines")).body[0]).toMatchObject({ status: "error", error: "missing tools on the machine: tar" });
+      c.executor.workers.get("m1")!.probe.missingTools = ["tar"]; // the probe will fail now
+      c.slaim.store.updateMachine("m1", { status: "error", error: "starting task 9 failed: boom" });
+      c.executor.finish(dir("1-0"), 0);
+      vi.setSystemTime(new Date("2027-03-01T06:00:59Z"));
+      await c.tick(); // too soon for another probe, but the running task is still polled
+      expect((await c.api("alice", "GET", "/api/tasks/1")).body.state).toBe("succeeded");
+      expect((await c.api("alice", "GET", "/api/machines")).body[0]).toMatchObject({ status: "error", error: "starting task 9 failed: boom" });
+      vi.setSystemTime(new Date("2027-03-01T06:01:01Z"));
+      await c.tick(); // probed again: still broken, with the probe's message
+      expect((await c.api("alice", "GET", "/api/machines")).body[0]).toMatchObject({ status: "error", error: "missing tools on the machine: tar" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("cancels a job: waiting tasks never start, running ones are killed", async () => {
@@ -319,14 +327,27 @@ describe("races", () => {
     await c.api("alice", "POST", "/api/jobs", job(2));
     c.enqueue(3, "m1"); // both fit: they start before job 2's
     expect(connect).toHaveLength(2);
+    // While their starts wait, the agent puts job 4 at the end and moves job 2 behind it.
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    c.enqueue(4, "m1"); // no room now
+    c.slaim.store.reorder({ jobId: 2, machine: "m1", to: "back" });
     await c.api("admin", "POST", "/api/admin/machines/m1/drain");
     for (const r of connect.splice(0).reverse()) r(); // the later one first
     await c.slaim.dispatcher.settled();
     expect(c.executor.workers.get("m1")!.tasks.size).toBe(1); // job 1's
-    // Back at their places, behind job 2's task as the agent put them.
+    // Back at their places, ahead of what was put or moved behind them, as the agent left the queue.
     expect(await states(c, 3)).toEqual(["pending", "pending"]);
     const queue = c.slaim.store.queueOrder("m1", 10).runs.map((r) => [r.jobId, r.firstIndex, r.lastIndex]);
-    expect(queue).toEqual([[2, 0, 0], [3, 0, 1]]);
+    expect(queue).toEqual([[3, 0, 1], [4, 0, 0], [2, 0, 0]]);
+    // No two tasks share a place: paging a run at a time shows each once, in that order.
+    const paged = [];
+    for (let page = c.slaim.store.queueOrder("m1", 1); ; page = c.slaim.store.queueOrder("m1", 1, page.next!)) {
+      paged.push(...page.runs.map((r) => [r.jobId, r.firstIndex, r.lastIndex]));
+      if (page.next === null) break;
+    }
+    expect(paged).toEqual(queue);
+    const places = c.slaim.store.listTasks({ machine: "m1", state: "pending", limit: 10 }).map((t) => t.queuePos);
+    expect(new Set(places).size).toBe(4);
     expect(c.slaim.store.getMachine("m1")!.status).toBe("ready"); // nobody's fault
 
     c.executor.startTask = realStart;
@@ -334,8 +355,8 @@ describe("races", () => {
     await c.tick();
     await c.api("admin", "POST", "/api/admin/machines/m1/drain", { draining: false });
     await c.slaim.dispatcher.settled();
-    expect(await states(c, 2)).toEqual(["running"]);
-    expect(await states(c, 3)).toEqual(["running", "pending"]);
+    // In the queue's order, as they fit: job 3's two and job 4's, then job 2's 3 cores wait.
+    expect([await states(c, 3), await states(c, 4), await states(c, 2)]).toEqual([["running", "running"], ["running"], ["pending"]]);
   });
 
   it("sends no further start to a machine that a failed start has put in error", async () => {
@@ -992,24 +1013,35 @@ describe("machines", () => {
   });
 
   it("tells the policy engine of a job whose tasks have waited long in a machine's queue, once in each such time", async () => {
-    // 300 ms.
-    const c = testCluster({ monitor: { longWaitMinutes: 0.005 } });
-    await c.addMachine("m1");
-    await c.api("admin", "POST", "/api/admin/machines/m1/drain");
-    const events: string[] = [];
-    c.slaim.policy.emit = (e) => void events.push(e.type);
-    await c.api("alice", "POST", "/api/jobs", job(1));
-    await new Promise((r) => setTimeout(r, 20));
-    await c.tick();
-    expect(events).not.toContain("job_waiting_long"); // in the global queue it waits for the agent, not for a machine
-    c.enqueue(1, "m1"); // the machine is draining: the task waits there
-    await new Promise((r) => setTimeout(r, 350));
-    await c.tick();
-    expect(events.filter((e) => e === "job_waiting_long")).toHaveLength(1);
-    await c.tick();
-    expect(events.filter((e) => e === "job_waiting_long")).toHaveLength(1);
-    await new Promise((r) => setTimeout(r, 350));
-    await c.tick();
-    expect(events.filter((e) => e === "job_waiting_long")).toHaveLength(2);
+    // Only the date is faked, and it stands still unless set: the waits do not depend on how fast the test runs.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const at = (time: string) => vi.setSystemTime(new Date(`2027-03-01T${time}Z`));
+      at("06:00:00");
+      const c = testCluster({ monitor: { longWaitMinutes: 10 } });
+      await c.addMachine("m1");
+      await c.api("admin", "POST", "/api/admin/machines/m1/drain");
+      const events: string[] = [];
+      c.slaim.policy.emit = (e) => void events.push(e.type);
+      await c.api("alice", "POST", "/api/jobs", job(1));
+      at("06:30:00");
+      await c.tick();
+      expect(events).not.toContain("job_waiting_long"); // in the global queue it waits for the agent, not for a machine
+      c.enqueue(1, "m1"); // the machine is draining: the task waits there
+      at("06:39:59");
+      await c.tick();
+      expect(events).not.toContain("job_waiting_long");
+      at("06:40:01");
+      await c.tick();
+      expect(events.filter((e) => e === "job_waiting_long")).toHaveLength(1);
+      at("06:49:59");
+      await c.tick();
+      expect(events.filter((e) => e === "job_waiting_long")).toHaveLength(1);
+      at("06:50:02");
+      await c.tick();
+      expect(events.filter((e) => e === "job_waiting_long")).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

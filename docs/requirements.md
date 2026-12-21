@@ -154,14 +154,17 @@ only to hardware safety.
   indices; several entries at once), **dequeue** (back to the global queue:
   of a machine, a job or both, optionally a count from the end of a queue),
   and **reorder** (a job's pending tasks to the front or the back of one
-  queue or all). Each is one SQL statement or transaction, fast at 100,000
-  tasks, and each change is logged with its reason.
+  queue or all). Fast at 100,000 tasks, and each change is logged with its
+  reason. Each entry of an enqueue is its own transaction, with its own
+  outcome and log entry (the call's reason); a dequeue or reorder is one
+  transaction, logged per machine and job.
 - Enqueue refuses, with the reason, what can never run on the machine: a job
-  whose OS, architecture or labels it lacks, and tasks that declare more
-  cores, memory, GPUs or disk than the machine has (with an admin's caps).
-  Of a job's tasks, those that fit go in and the agent is told how many do
-  not. Tasks that merely do not fit now are accepted. A job its owner holds
-  is refused until they start it.
+  whose OS, architecture or labels it lacks, tasks that declare more cores,
+  memory or GPUs than the machine has (with an admin's caps), and a machine
+  not probed yet. Of a job's tasks, those that fit go in and the agent is
+  told how many do not. Tasks that merely do not fit now are accepted; free
+  disk changes, so it is checked only when a task is about to start. A job
+  its owner holds is refused until they start it.
 - The agent sees how long the pending tasks of each machine have waited.
 - An admin's **drain**: the machine starts nothing more; its pending tasks
   stay in its queue until the agent takes them back.

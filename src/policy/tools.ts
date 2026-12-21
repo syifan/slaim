@@ -504,7 +504,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       },
     }),
     query_machine: tool({
-      description: `One machine's queue in its order, as runs of tasks of one job that follow each other (their indices, what each declares at most, since when they wait), ${QUEUE_RUNS} runs at a time; and its running tasks by job. If more follow, the answer says how many tasks (tasksNotShown) and gives next: call again with after set to it for the runs that follow. A task keeps its position while it waits, so a later call shows tasks added at the end meanwhile, but not those moved to the front, and no longer those that left the queue.`,
+      description: `One machine's queue in its order, as runs of tasks of one job that follow each other (their indices, what each declares at most, since when they wait), ${QUEUE_RUNS} runs at a time; and its running tasks by job. If more follow, the answer says how many tasks (tasksNotShown) and gives next: call again with after set to it for the runs that follow. A task keeps its position while it waits, so a later call shows tasks added or moved to the end meanwhile (a task moved there may show twice), but not those moved to the front, and no longer those that left the queue; for a fresh view, start again without after.`,
       inputSchema: z.object({
         machine: z.string(),
         after: z.number().int().optional().describe("Go on from an earlier answer: its next."),

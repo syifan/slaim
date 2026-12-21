@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   commandKey TEXT NOT NULL,        -- names the exact command and environment
   state TEXT NOT NULL DEFAULT 'queued', -- see TaskState
   machine TEXT,                    -- pending: in whose queue; running and finished: where it ran last
-  queuePos INTEGER,                -- pending: its place in the machine's queue, the lowest first; running: the place it had, for a start not sent
+  queuePos INTEGER,                -- pending: its place in the machine's queue, the lowest first, its own (queue_ends); running: the place it had, until the start is sent
   enqueuedAt INTEGER,              -- pending: since when
   attempt INTEGER NOT NULL DEFAULT 0,
   exitCode INTEGER,
@@ -110,6 +110,11 @@ CREATE INDEX IF NOT EXISTS tasks_fingerprint ON tasks(fingerprint, finishedAt);
 -- The peaks of exact commands that ran to the end (Store.commandPeaks).
 CREATE INDEX IF NOT EXISTS tasks_completed_command ON tasks(commandKey, finishedAt, jobId, state, peakMemoryMb)
   WHERE state = 'succeeded' AND peakMemoryMb > 0;
+CREATE TABLE IF NOT EXISTS queue_ends (  -- the lowest and highest positions handed out so far in each machine's queue: new ones go beyond, so none is handed out twice
+  machine TEXT PRIMARY KEY,
+  first INTEGER NOT NULL DEFAULT 1,
+  last INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS pending_kills (
   machine TEXT NOT NULL,
   runDir TEXT NOT NULL,
@@ -361,9 +366,9 @@ export interface Task extends Resources {
   /** Of a pending task the machine in whose queue it is; of a running or finished one, where it ran last. */
   machine: string | null;
   /**
-   * Of a pending task: its place in the machine's queue, the lowest first. A
-   * running task keeps the place it had, so that a start that is not sent
-   * puts it back there; it ends with the task.
+   * Of a pending task: its place in the machine's queue, the lowest first; no
+   * other task is given it. A running task keeps it until its start is sent,
+   * so that a start that is not sent puts it back there.
    */
   queuePos: number | null;
   /** Of a pending task: when it was put in the machine's queue. */
@@ -1077,7 +1082,9 @@ export class Store {
     const entries = Object.entries(fields).filter(([, v]) => v !== undefined);
     if (entries.length === 0) return;
     const values = entries.map(([, v]) => (typeof v === "boolean" ? Number(v) : v)) as SQLInputValue[];
-    this.run(`UPDATE machines SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE name = ?`, ...values, name);
+    // A machine to be probed again is announced to the agent again once it has a status, also the one it had.
+    const unannounced = fields.status === "unprobed" ? ", reportedStatus = NULL" : "";
+    this.run(`UPDATE machines SET ${entries.map(([k]) => `${k} = ?`).join(", ")}${unannounced} WHERE name = ?`, ...values, name);
   }
 
   /**
@@ -1089,6 +1096,7 @@ export class Store {
       const back = this.dequeue({ machine: name });
       this.run("DELETE FROM machines WHERE name = ?", name);
       this.run("DELETE FROM pending_kills WHERE machine = ?", name);
+      this.run("DELETE FROM queue_ends WHERE machine = ?", name);
       return back;
     });
   }
@@ -1096,7 +1104,8 @@ export class Store {
   /**
    * Machines whose status, as the policy agent sees it, has changed since it
    * was last told: with `draining` in place of the status of a draining one.
-   * Not those that are yet to be probed for the first time. Marks them as told.
+   * Not those that are yet to be probed, for the first time or again after a
+   * change of their SSH settings. Marks them as told.
    */
   machineChanges(): { machine: string; status: string }[] {
     return this.transaction(() => {
@@ -1454,7 +1463,7 @@ export class Store {
     return this.transaction(() => {
       const now = Date.now();
       const waited = this.get("SELECT 1 FROM tasks WHERE jobId = ? AND state = 'pending'", e.jobId) !== undefined;
-      const last = this.get<{ pos: number | null }>("SELECT max(queuePos) AS pos FROM tasks WHERE machine = ? AND state = 'pending'", e.machine)!.pos;
+      const { last } = this.queueEnds(e.machine);
       const tasks = this.run(
         `UPDATE tasks SET state = 'pending', machine = ?1, queuePos = ?2 + s.n, enqueuedAt = ?3
          FROM (SELECT id, row_number() OVER (ORDER BY idx) AS n FROM tasks
@@ -1462,9 +1471,10 @@ export class Store {
                  AND cores <= ?7 AND memoryMb <= ?8 AND gpus <= ?9 AND diskMb <= ?10
                ORDER BY idx LIMIT ?11) AS s
          WHERE tasks.id = s.id`,
-        e.machine, last ?? 0, now, e.jobId, e.firstIndex ?? 0, e.lastIndex ?? Number.MAX_SAFE_INTEGER,
+        e.machine, last, now, e.jobId, e.firstIndex ?? 0, e.lastIndex ?? Number.MAX_SAFE_INTEGER,
         e.fit.cores, e.fit.memoryMb, e.fit.gpus, e.fit.diskMb, e.count,
       ).changes;
+      this.run("UPDATE queue_ends SET last = last + ? WHERE machine = ?", tasks, e.machine);
       // A job's wait in the machines' queues begins with its first pending task.
       if (tasks > 0 && !waited) this.run("UPDATE jobs SET waitingSince = ? WHERE id = ?", now, e.jobId);
       return tasks;
@@ -1532,18 +1542,26 @@ export class Store {
         r.jobId, r.machine ?? null,
       );
       for (const { machine, tasks } of changes) {
-        const end = this.get<{ pos: number }>(
-          `SELECT ${r.to === "front" ? "min" : "max"}(queuePos) AS pos FROM tasks WHERE machine = ? AND state = 'pending'`, machine,
-        )!.pos;
+        // New positions, before the first or after the last ever handed out in this queue.
+        const ends = this.queueEnds(machine);
         this.run(
           `UPDATE tasks SET queuePos = ?1 + s.n
            FROM (SELECT id, row_number() OVER (ORDER BY queuePos) AS n FROM tasks WHERE machine = ?2 AND state = 'pending' AND jobId = ?3) AS s
            WHERE tasks.id = s.id`,
-          r.to === "front" ? end - tasks - 1 : end, machine, r.jobId,
+          r.to === "front" ? ends.first - tasks - 1 : ends.last, machine, r.jobId,
         );
+        this.run(`UPDATE queue_ends SET ${r.to === "front" ? "first = first - ?" : "last = last + ?"} WHERE machine = ?`, tasks, machine);
       }
       return changes;
     });
+  }
+
+  /** The lowest and highest positions handed out so far in a machine's queue. */
+  private queueEnds(machine: string): { first: number; last: number } {
+    return this.get<{ first: number; last: number }>(
+      "INSERT INTO queue_ends (machine) VALUES (?) ON CONFLICT (machine) DO UPDATE SET machine = machine RETURNING first, last",
+      machine,
+    )!;
   }
 
   /** What waits in each machine's queue, by job, the job first that has waited longest. */
@@ -1569,9 +1587,10 @@ export class Store {
    * follow each other: at most `limit` runs, from the first task after queue
    * position `after` (from the start if not given). `tasks` counts the whole
    * queue, `tasksNotShown` the tasks after the runs; `next`, if there are any,
-   * is the position to go on from. Positions stay with their tasks: a later
-   * call shows tasks added at the end, but not those moved to the front
-   * meanwhile, and no longer those that left the queue.
+   * is the position to go on from. Positions stay with their tasks and are
+   * never handed out twice: a later call shows tasks added or moved to the end
+   * meanwhile, but not those moved to the front, and no longer those that
+   * left the queue.
    */
   queueOrder(machine: string, limit: number, after?: number): { tasks: number; runs: QueueRun[]; tasksNotShown: number; next: number | null } {
     const runs: QueueRun[] = [];
@@ -1618,7 +1637,7 @@ export class Store {
 
   /** The worker confirmed that the task's process exists. */
   confirmTaskStart(id: number): void {
-    this.run("UPDATE tasks SET startedAt = ? WHERE id = ? AND state = 'running' AND startedAt IS NULL", Date.now(), id);
+    this.run("UPDATE tasks SET startedAt = ?, queuePos = NULL WHERE id = ? AND state = 'running' AND startedAt IS NULL", Date.now(), id);
   }
 
   recordTaskPeak(id: number, peakMemoryMb: number): void {
@@ -1658,7 +1677,8 @@ export class Store {
   /**
    * A start that was never sent to the worker: the task goes back to its
    * place in its machine's queue, which it kept while it was booked (nothing
-   * moves a running task), so the queue's order is as the agent left it.
+   * moves a running task, and nothing else is given its place), so the
+   * queue's order is as the agent left it.
    * False, changing nothing, if the task is no longer running this attempt.
    */
   putBack(attempt: { id: number; attempt: number }): boolean {
