@@ -5,6 +5,7 @@
  * the Store's own methods write; a fake clock stands in for the time each
  * step happened. Deterministic: the same `now` gives the same data.
  */
+import type { PolicyEvent } from "../src/policy/events.ts";
 import { fingerprint, type Resources } from "../src/scheduler.ts";
 import { contentHash, USAGE_SAMPLE_MS, type Store } from "../src/db.ts";
 
@@ -416,9 +417,13 @@ export function seed(store: Store, now = Date.now()): Seeded {
       store.takeLongWaitingJobs(HOUR);
 
       // ---- what the policy agent did lately
-      const agent = (t: number, actions: [string, unknown, string][], summary: string) =>
+      const agent = (t: number, event: PolicyEvent, actions: [string, unknown, string][], summary: string) =>
         at(t, () => {
-          const run = store.startAgentRun([{ type: "request" }]);
+          store.addAgentEvent(event);
+          const eventIds = store.takeAgentEvents(1).map((e) => e.id);
+          const run = store.startAgentRun({ eventIds, provider: "openai", model: "gpt-6.2-sol", instructions: "(made up by the demo)", prompt: `## Events\n${JSON.stringify(event)}` });
+          store.addAgentStep(run, { step: 1, reasoning: "(made up by the demo)", text: "", toolCalls: actions.map(([tool, detail, reason]) => ({ tool, input: { reason }, output: { ok: true, ...(detail as object) } })), inputTokens: 41_200, outputTokens: 310 });
+          store.addAgentStep(run, { step: 2, reasoning: null, text: summary, toolCalls: [], inputTokens: 41_700, outputTokens: 60 });
           for (const [action, detail, reason] of actions) store.logAgentAction(run, action, detail, reason);
           store.finishAgentRun(run, { summary });
         });
@@ -427,12 +432,12 @@ export function seed(store: Store, now = Date.now()): Seeded {
       store.setJobPriority(jleeJob, 20);
       store.setJobPriority(bigJobId, -5);
       store.setUserQuota("syifan", BIG_QUOTA);
-      agent(now - 15 * HOUR, [["set_user_quota", { user: "syifan", maxCores: BIG_QUOTA, before: null }, "The 100,000-task sweep would take the whole cluster for two days; its intent allows others to go first"]], "Capped syifan at 16,384 cores.");
+      agent(now - 15 * HOUR, { type: "job_submitted", jobId: bigJobId, user: "syifan", intent: "other people's short jobs may go first" }, [["set_user_quota", { user: "syifan", maxCores: BIG_QUOTA, before: null }, "The 100,000-task sweep would take the whole cluster for two days; its intent allows others to go first"]], "Capped syifan at 16,384 cores.");
       const reserved = { machine: "gpu-05", user: "kzhou", startsAt: now - 9 * HOUR, endsAt: now + 39 * HOUR, reason: "kzhou needs gpu-05 alone for timing measurements until Friday" };
       const reservationId = at(reserved.startsAt, () => store.addReservation(reserved));
-      agent(reserved.startsAt, [["create_reservation", { reservationId, machine: reserved.machine, user: reserved.user, startsAt: reserved.startsAt, endsAt: reserved.endsAt }, reserved.reason]], "Reserved gpu-05 for kzhou.");
-      agent(now - 2 * HOUR - 5 * MINUTE, [["set_job_priority", { jobId: jleeJob, priority: 20, before: 0 }, "jlee's job has waited over an hour and its intent mentions tomorrow's deadline"]], "Raised one job's priority.");
-      agent(now - 25 * MINUTE, [["set_job_priority", { jobId: bigJobId, priority: -5, before: 0 }, "Its intent says other people's short jobs may go first; three users have been waiting for over an hour"]], "Lowered the big sweep slightly.");
+      agent(reserved.startsAt, { type: "policy_changed" }, [["create_reservation", { reservationId, machine: reserved.machine, user: reserved.user, startsAt: reserved.startsAt, endsAt: reserved.endsAt }, reserved.reason]], "Reserved gpu-05 for kzhou.");
+      agent(now - 2 * HOUR - 5 * MINUTE, { type: "job_waiting_long", jobId: jleeJob }, [["set_job_priority", { jobId: jleeJob, priority: 20, before: 0 }, "jlee's job has waited over an hour and its intent mentions tomorrow's deadline"]], "Raised one job's priority.");
+      agent(now - 25 * MINUTE, { type: "policy_changed" }, [["set_job_priority", { jobId: bigJobId, priority: -5, before: 0 }, "Its intent says other people's short jobs may go first; three users have been waiting for over an hour"]], "Lowered the big sweep slightly.");
 
       // ---- a day of use, every five minutes, ending at what runs now
       const current = store.usageByUser();

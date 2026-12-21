@@ -3,7 +3,8 @@ import { useState } from "react";
 import { Link } from "wouter";
 import { api, withQuery } from "../api/client.ts";
 import { POLL, useAction, useApiQuery, usePagedQuery } from "../api/hooks.ts";
-import type { FailureGroup, FileEntry, Job, JobProgress, Task, TaskState, User } from "../api/types.ts";
+import type { AgentRun, FailureGroup, FileEntry, Job, JobProgress, Task, TaskState, User } from "../api/types.ts";
+import { runPath, RunState } from "../components/agent.tsx";
 import { QueryError, Section, StateChip } from "../components/bits.tsx";
 import { FinishedBars } from "../components/charts.tsx";
 import { CancelTask } from "../components/CancelTask.tsx";
@@ -236,6 +237,29 @@ function Inputs({ path }: { path: string }) {
   );
 }
 
+/** The policy agent's latest runs about this job; nothing while they load first, or if there are none. */
+function AgentRuns({ jobId }: { jobId: number }) {
+  const runs = usePagedQuery<AgentRun>(withQuery("/api/agent/runs", { job: jobId, limit: 5 }), { poll: POLL.slow });
+  if (!runs.error && !runs.data?.total) return null;
+  return (
+    <Section title="Policy agent" hint="The agent's runs that were woken by an event about this job, or that changed something about it.">
+      <QueryError error={runs.error} updatedAt={runs.dataUpdatedAt} />
+      <div className="rule-list">
+        {runs.data?.items.map((r) => (
+          <div key={r.id}>
+            <Group justify="space-between" gap="xs">
+              <Link href={runPath(r.id)}>Run #{r.id}</Link>
+              <RunState run={r} />
+            </Group>
+            <div className="muted clamp">{ago(r.startedAt)}. {r.error ?? r.summary}</div>
+          </div>
+        ))}
+      </div>
+      {runs.data && runs.data.total > runs.data.items.length && <Link href={`/agent?job=${jobId}`}>All {count(runs.data.total)} runs</Link>}
+    </Section>
+  );
+}
+
 export function JobDetail({ id, me }: { id: string; me: User }) {
   const path = `/api/jobs/${id}`;
   const job = useApiQuery<Job>(path);
@@ -344,6 +368,7 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
         <div>
           {progress.data && <Failures progress={progress.data} counts={c} p={p} />}
           {progress.data && <WhereItRuns progress={progress.data} p={p} />}
+          <AgentRuns jobId={j.id} />
           <Inputs path={path} />
         </div>
       </div>

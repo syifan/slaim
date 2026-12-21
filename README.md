@@ -151,6 +151,35 @@ intents and policies get no answer. A change of these settings, also setting
 or removing the key, applies from the agent's next run; a run in progress
 finishes with the settings it started with.
 
+What wakes the agent (a request, a job with an intent, a changed policy, ...)
+waits in the database until a run that was given it succeeds, also across a
+restart of the head. A run has no time limit. One that fails is tried again:
+three attempts, 10 s and 1 min apart, then three with the backup provider if
+Admin > Policy agent has one (with its own provider, model, base URL and
+key), then after 10 min from the start, for ever. A change of the settings
+ends a pause at once. An attempt is told what failed ones before it had
+already changed, at most the 200 latest changes. A run that uses up its
+steps, or whose answer is cut off, counts as failed too. While attempts fail,
+the Policy agent page says so, since when and why.
+
+Every attempt is on record: the events, the exact instructions and prompt,
+each step with its tool calls and their results, the model's reasoning if
+the provider returns it, token use, the changes, and the summary or the
+error. The definitions of the tools the model was offered are not in it. All
+users can read the record on the Policy agent page. A job's page links to
+the runs that were woken by an event about the job or changed something
+about it; a run that only looked at the job is not among them. Everyone can
+thus read the admins' policies and the list of users with their quotas,
+which the prompt contains. A run blanks out the providers' API keys, those
+configured when it started and those configured at the moment something is
+recorded or sent to the model; what is already recorded or already in the
+conversation stays as it is. The text of a request or a policy itself also
+stays as its author wrote it, where requests and policies are listed. Any
+other secret that somebody writes into free text (an intent, a request, a
+command) can be read in the record by every user. The record is kept for
+good: expect up to some 300 kB per run for 200 machines and 200 unfinished
+jobs, and more if the agent asks for the state several times.
+
 ## Configuration
 
 Only what the head must know before it can start is in a file. Everything
@@ -186,7 +215,7 @@ The data directory holds:
 | `staging/` | Uploads in progress. |
 
 There are no database migrations yet. A version that changes the schema
-(the latest change lets tasks be added to a job after it was submitted)
+(the latest change records the policy agent's events and runs in full)
 refuses to start on a `slaim.db` of another version, and leaves the file as
 it is: start it with a new data directory.
 
@@ -198,7 +227,7 @@ The Admin page, for admins only:
 | --- | --- |
 | Users | Who may log in, who is an admin, core quotas. |
 | Scheduler | Slow start, memory margin, load factor. The policy agent may tune these too. |
-| Policy agent | Policies in plain language; the agent's provider, model, base URL, API key and maximum steps per run. |
+| Policy agent | Policies in plain language; the agent's provider, model, base URL, API key and maximum steps per run; a backup provider. |
 | Monitor | Poll interval (default 10 s), failed polls before a worker is unreachable and its tasks are requeued (3), minutes between probes of a machine in the `error` state (5), minutes a job waits before the agent is told (60). |
 | SSH defaults | SSH user (`slaim`) and work directory (`slaim`, relative to that user's home) of newly added machines, and extra arguments for every `ssh` call. |
 | Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings, monitor settings, SSH defaults, and a machine's SSH settings. Changes of users and policies are not recorded. |
@@ -236,7 +265,7 @@ Source layout:
 | `src/dispatcher.ts` | Feeds the scheduler from the database and starts the placed tasks. |
 | `src/monitor.ts` | Polls workers, each on its own: finished and lost tasks, memory peaks, load. |
 | `src/executor/` | What the head does on workers: `SshExecutor`, the sh scripts it runs, `FakeExecutor`. |
-| `src/policy/` | Event filter and coalescing, the agent and its tools. |
+| `src/policy/` | Event filter, batches and retries, the agent and its tools. |
 | `src/api.ts`, `src/auth.ts` | REST API, GitHub device flow and tokens. |
 | `src/config.ts`, `src/settings.ts` | The start-up config file; the settings admins edit on the website. |
 | `src/db.ts` | SQLite schema and data access. |

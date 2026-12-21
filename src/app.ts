@@ -8,9 +8,10 @@ import { Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { Monitor } from "./monitor.ts";
 import { runAgent } from "./policy/agent.ts";
-import { emitOpenRequests, PolicyEngine } from "./policy/engine.ts";
-import { agentModel } from "./policy/model.ts";
-import { Settings, type AgentSettings } from "./settings.ts";
+import { PolicyEngine, type AgentRunner, type RETRY } from "./policy/engine.ts";
+import { agentModel, modelName } from "./policy/model.ts";
+import { redactor, type Redact } from "./policy/redact.ts";
+import { Settings, type ProviderSettings } from "./settings.ts";
 
 export interface Dependencies {
   /** Holds config.json, the database, the head's SSH key and the users' files. It must exist. */
@@ -18,8 +19,10 @@ export interface Dependencies {
   executor: Executor;
   headPublicKey: string;
   webDir?: string;
-  /** Makes the policy agent's model from its settings; tests pass a fake. */
-  agentModel?: (settings: AgentSettings) => LanguageModel | null;
+  /** Makes a model for the policy agent from a provider's settings; tests pass a fake. */
+  agentModel?: (settings: ProviderSettings) => LanguageModel | null;
+  /** The pauses between the agent's attempts; tests pass short ones. */
+  agentRetry?: typeof RETRY;
   /** For talking to GitHub; tests pass a fake. */
   fetch?: typeof globalThis.fetch;
 }
@@ -44,15 +47,23 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
   const { executor } = deps;
 
   const dispatcher = new Dispatcher(store, executor, config.publicUrl);
-  const model = (agent: AgentSettings) => (deps.agentModel ?? agentModel)(agent);
-  const policy = new PolicyEngine(
-    () => {
-      const agent = settings.get("agent");
-      const m = model(agent);
-      return m && ((events) => runAgent(store, m, events, agent));
-    },
-    () => dispatcher.schedule(),
-  );
+  const model = deps.agentModel ?? ((provider: ProviderSettings) => agentModel(provider));
+  const apiKeys = () => [settings.get("agent").apiKey, settings.get("agentBackup").apiKey];
+  /** Takes out the API keys of this moment, also once they have been replaced. */
+  const currentRedactor = (): Redact => redactor(apiKeys());
+  /** The agent with each provider that is set up, the main one first; none if that has no key. */
+  const runners = (): AgentRunner[] => {
+    const main = settings.get("agent");
+    const backup = settings.get("agentBackup");
+    if (!model(main)) return [];
+    // A key may be replaced during a run: both the old and the new one are taken out then.
+    const atStart = apiKeys();
+    const redact: Redact = (value) => redactor([...atStart, ...apiKeys()])(value);
+    return [main, ...(backup.apiKey ? [backup] : [])].map((p) => (events, signal) =>
+      runAgent(store, events, { model: model(p)!, provider: p.provider, modelName: modelName(p), maxSteps: main.maxSteps, redact, signal }),
+    );
+  };
+  const policy = new PolicyEngine(store, runners, () => dispatcher.schedule(), { redact: (value) => currentRedactor()(value), retry: deps.agentRetry });
   const monitor = new Monitor(store, executor, dispatcher, (e) => policy.emit(e), () => settings.get("monitor"));
   const auth = new Auth(store, config.auth, deps.fetch);
   // The cluster's use is recorded every few minutes, for the history on the Cluster page.
@@ -75,6 +86,7 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     monitor,
     policy,
     agentModel: model,
+    currentRedactor,
     headPublicKey: deps.headPublicKey,
     webDir: deps.webDir,
   });
@@ -87,8 +99,7 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     monitor,
     policy,
     start() {
-      // Requests that were open when the head last stopped still need an answer.
-      emitOpenRequests(store, policy);
+      policy.start();
       monitor.start();
       sample();
       sampler = setInterval(sample, USAGE_SAMPLE_MS);
@@ -98,8 +109,8 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
       if (sampler) clearInterval(sampler);
       dispatcher.pause();
       await monitor.stop();
-      // The agent may still change things; the starts under way are waited for.
-      await policy.idle();
+      await policy.stop();
+      // The starts under way are waited for.
       await dispatcher.settled();
       await executor.close();
       store.close();

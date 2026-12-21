@@ -1,3 +1,5 @@
+import type { Redact } from "./redact.ts";
+
 /** Things that happen in the cluster and that the policy agent may care about. */
 export type PolicyEvent =
   | { type: "request_submitted"; requestId: number; user: string; text: string }
@@ -26,4 +28,11 @@ export function wakesAgent(event: PolicyEvent): boolean {
     case "task_finished":
       return event.exitCode !== 0 && event.firstFailureOfJob;
   }
+}
+
+/** The event with its free text redacted; what it is and whom it is about stay as they are. */
+export function redactEvent(event: PolicyEvent, redact: Redact): PolicyEvent {
+  if (event.type === "request_submitted") return { ...event, text: redact(event.text) };
+  if (event.type === "job_submitted") return { ...event, intent: redact(event.intent) };
+  return event;
 }

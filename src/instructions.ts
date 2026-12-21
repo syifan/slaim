@@ -75,6 +75,8 @@ A task's command is a shell command line; this job needs no input files:
 - \`priority\` is -100 to 100, default 0. Higher runs first.
 - \`intent\` is free text for slaim's policy agent, which may change the
   job's priority because of it. Leave it out if there is nothing to say.
+  Put no secrets into an intent, a request or a command: the agent's runs are
+  on record, and every user can read them there.
 - \`hold: true\` keeps the job from starting until you call
   \`POST /api/jobs/<id>/start\`. Use it when you upload input files (section 3).
 - For many tasks you can send JSON Lines instead
@@ -247,13 +249,21 @@ myself for two days" or "my jobs can wait this week":
 The policy agent reads it and may change priorities, reserve a machine or
 set quotas. \`GET /api/requests/<id>\` shows \`status\` (open, done,
 declined), \`resolution\` (the agent's answer) and \`agentChanges\` (what it
-changed, each with a reason). If \`GET /api/info\` says
-\`"agentEnabled": false\`, nobody will answer requests.
+changed, each with a reason). While the agent's model cannot be reached
+(\`GET /api/agent/status\` says whether it is \`failing\`), requests wait and are
+answered later; do not send them again. If \`GET /api/info\` says
+\`"agentEnabled": false\`, nobody will answer requests. Put no secrets into a
+request: every user can read it.
 
 ## Other endpoints
 
 - \`GET /api/machines\`: machines with OS, arch, labels, size and current use
 - \`GET /api/tasks?state=running\`: tasks across all jobs, newest first
+- \`GET /api/agent/runs?job=<jobId>\`: the policy agent's runs that were woken
+  by an event about the job or changed something about it, newest first;
+  also \`?request=<id>\` and \`?user=<login>\`.
+  \`GET /api/agent/runs/<id>\`: one run in full, with what the agent was given,
+  each step and every change. Any user can read them
 - \`GET /api/cluster/summary\`: capacity and use, per-user use, and what
   needs attention; \`GET /api/cluster/history?hours=24\`: use every 5 minutes
 - \`GET /api/memory\`: declared and observed memory by job, program and

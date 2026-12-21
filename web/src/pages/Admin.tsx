@@ -3,7 +3,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client.ts";
 import { POLL, useAction, useApiQuery } from "../api/hooks.ts";
-import type { AuditEntry, Policy, SchedulerParams, Settings, User } from "../api/types.ts";
+import type { AuditEntry, Policy, ProviderSettings, SchedulerParams, Settings, User } from "../api/types.ts";
 import { Notice, NumberField, Page, QueryError, Section, StateChip } from "../components/bits.tsx";
 import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable } from "../components/DataTable.tsx";
@@ -180,12 +180,31 @@ function Params() {
 
 const DEFAULT_OPENAI_MODEL = "gpt-6.2-sol";
 
-function AgentForm({ agent }: { agent: Settings["agent"] }) {
-  const [form, setForm] = useState({ provider: agent.provider, model: agent.model ?? "", baseURL: agent.baseURL ?? "", maxSteps: String(agent.maxSteps), apiKey: "" });
-  const save = useSaveSettings("agent", "Policy agent settings saved");
-  const removeKey = useSaveSettings("agent", "API key removed: the policy agent starts no more runs");
+/** What the two provider forms say differently. */
+const PROVIDERS = {
+  agent: {
+    label: "Model",
+    on: "The agent is on.",
+    off: "The agent is off: it has no API key. Requests stay open until it has one.",
+    removed: "API key removed: the policy agent starts no more runs",
+    removing: "The policy agent starts no more runs: requests, intents and policies get no answer until a key is set again. A run in progress finishes.",
+  },
+  agentBackup: {
+    label: "Backup model",
+    on: "The backup is set up.",
+    off: "There is no backup: it has no API key.",
+    removed: "API key removed: the policy agent has no backup",
+    removing: "When the main provider fails, the policy agent has no other to turn to.",
+  },
+} as const;
+
+function ProviderForm({ section, settings }: { section: keyof typeof PROVIDERS; settings: ProviderSettings & { maxSteps?: number } }) {
+  const says = PROVIDERS[section];
+  const [form, setForm] = useState({ provider: settings.provider, model: settings.model ?? "", baseURL: settings.baseURL ?? "", maxSteps: String(settings.maxSteps ?? ""), apiKey: "" });
+  const save = useSaveSettings(section, section === "agent" ? "Policy agent settings saved" : "Backup settings saved");
+  const removeKey = useSaveSettings(section, says.removed);
   // Not an action with a notification: the answer stays on the page, next to the settings it is about.
-  const test = useMutation({ mutationFn: () => api<{ ok: boolean; error?: string }>("POST", `${SETTINGS}/agent/test`) });
+  const test = useMutation({ mutationFn: () => api<{ ok: boolean; error?: string }>("POST", `${SETTINGS}/${section}/test`) });
   const set = (change: Partial<typeof form>) => setForm((current) => ({ ...current, ...change }));
   const submit = () =>
     save.mutate(
@@ -193,7 +212,7 @@ function AgentForm({ agent }: { agent: Settings["agent"] }) {
         provider: form.provider,
         model: form.model.trim() || null,
         baseURL: form.baseURL.trim() || null,
-        maxSteps: Number(form.maxSteps),
+        ...(settings.maxSteps === undefined ? {} : { maxSteps: Number(form.maxSteps) }),
         // An empty field keeps the stored key.
         ...(form.apiKey ? { apiKey: form.apiKey } : {}),
       },
@@ -202,18 +221,18 @@ function AgentForm({ agent }: { agent: Settings["agent"] }) {
     );
 
   return (
-    <form onSubmit={(e) => (e.preventDefault(), submit())}>
+    <form aria-label={says.label} onSubmit={(e) => (e.preventDefault(), submit())}>
       <Stack gap="sm" align="flex-start">
         <Group gap="xs">
-          <StateChip state={agent.apiKeySet ? "enabled" : "disabled"} />
-          <Text size="sm">{agent.apiKeySet ? `The agent is on. API key: ${agent.apiKeyHint}` : "The agent is off: it has no API key. Requests stay open until it has one."}</Text>
+          <StateChip state={settings.apiKeySet ? "enabled" : "disabled"} />
+          <Text size="sm">{settings.apiKeySet ? `${says.on} API key: ${settings.apiKeyHint}` : says.off}</Text>
         </Group>
         <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm" w="100%">
           <NativeSelect
             label="Provider"
             data={[{ value: "openai", label: "OpenAI" }, { value: "anthropic", label: "Anthropic" }]}
             value={form.provider}
-            onChange={(e) => set({ provider: e.currentTarget.value as Settings["agent"]["provider"] })}
+            onChange={(e) => set({ provider: e.currentTarget.value as ProviderSettings["provider"] })}
           />
           <TextInput
             label="Model"
@@ -230,11 +249,11 @@ function AgentForm({ agent }: { agent: Settings["agent"] }) {
             autoCapitalize="none"
             onChange={(e) => set({ baseURL: e.currentTarget.value })}
           />
-          <TextInput label="Maximum steps per run" description="Upper bound on model calls in one agent run." type="number" min={1} step={1} value={form.maxSteps} onChange={(e) => set({ maxSteps: e.currentTarget.value })} />
+          {settings.maxSteps !== undefined && <TextInput label="Maximum steps per run" description="Upper bound on model calls in one agent run." type="number" min={1} step={1} value={form.maxSteps} onChange={(e) => set({ maxSteps: e.currentTarget.value })} />}
           <PasswordInput
             label="API key"
             description="Write-only: it is stored on the head and never shown again."
-            placeholder={agent.apiKeySet ? "leave empty to keep the current key" : "not set"}
+            placeholder={settings.apiKeySet ? "leave empty to keep the current key" : "not set"}
             value={form.apiKey}
             autoComplete="off"
             onChange={(e) => set({ apiKey: e.currentTarget.value })}
@@ -243,13 +262,13 @@ function AgentForm({ agent }: { agent: Settings["agent"] }) {
         <Group gap="xs">
           <Button type="submit" loading={save.isPending}>Save</Button>
           <Button variant="default" loading={test.isPending} onClick={() => test.mutate()}>Test connection</Button>
-          {agent.apiKeySet && (
+          {settings.apiKeySet && (
             <Button
               variant="default"
               onClick={() =>
                 confirmDestructive({
                   title: "Remove the API key?",
-                  message: "The policy agent starts no more runs: requests, intents and policies get no answer until a key is set again. A run in progress finishes.",
+                  message: says.removing,
                   confirmLabel: "Remove key",
                   onConfirm: () => removeKey.mutate({ apiKey: null }),
                 })
@@ -269,12 +288,19 @@ function AgentForm({ agent }: { agent: Settings["agent"] }) {
 
 function Agent() {
   const settings = useSettings();
+  // Each form starts over from what the server holds whenever that changes, e.g. after a save.
+  const form = (section: keyof typeof PROVIDERS) =>
+    settings.data && <ProviderForm key={JSON.stringify(settings.data[section])} section={section} settings={settings.data[section]} />;
   return (
-    <Section title="Model" hint="The model behind the policy agent. A change applies from the agent's next run, also setting or removing the API key, which turns the agent on or off; a run in progress finishes with the settings it started with.">
-      <QueryError error={settings.error} updatedAt={settings.dataUpdatedAt} />
-      {/* The form starts over from what the server holds whenever that changes, e.g. after a save. */}
-      {settings.data && <AgentForm key={JSON.stringify(settings.data.agent)} agent={settings.data.agent} />}
-    </Section>
+    <>
+      <Section title={PROVIDERS.agent.label} hint="The model behind the policy agent. A change applies from the agent's next run, also setting or removing the API key, which turns the agent on or off; a run in progress finishes with the settings it started with.">
+        <QueryError error={settings.error} updatedAt={settings.dataUpdatedAt} />
+        {form("agent")}
+      </Section>
+      <Section title={PROVIDERS.agentBackup.label} hint="Optional: another provider, or another key. A run that fails is tried again; after three failed attempts with the model above the agent tries this one three times, then starts over.">
+        {form("agentBackup")}
+      </Section>
+    </>
   );
 }
 

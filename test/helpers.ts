@@ -29,6 +29,8 @@ export function testCluster(
     model?: LanguageModel | null;
     /** In place of `model`: makes the agent's model from its settings, as the real head does. */
     agentModel?: Dependencies["agentModel"];
+    /** The pauses between the agent's attempts, in place of the real ones. */
+    agentRetry?: Dependencies["agentRetry"];
     executor?: FakeExecutor;
     fetch?: typeof fetch;
     config?: Record<string, unknown>;
@@ -45,6 +47,7 @@ export function testCluster(
     executor,
     // By default the real rule applies: the agent is on only with an API key.
     agentModel: options.agentModel ?? (model ? () => model : undefined),
+    agentRetry: options.agentRetry,
     headPublicKey: "ssh-ed25519 AAAATEST slaim-head",
     fetch: options.fetch,
   });

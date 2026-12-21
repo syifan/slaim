@@ -1,8 +1,11 @@
+import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it } from "vitest";
+import { Store } from "../src/db.ts";
 import { wakesAgent, type PolicyEvent } from "../src/policy/events.ts";
+import { INTERRUPTED } from "../src/policy/agent.ts";
 import { PolicyEngine } from "../src/policy/engine.ts";
-import { dir, job, testCluster } from "./helpers.ts";
+import { dir, job, tempDir, testCluster } from "./helpers.ts";
 
 const usage = {
   inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
@@ -51,14 +54,20 @@ describe("coalescing", () => {
     let release!: () => void;
     let active = 0;
     let changes = 0;
+    const store = new Store(join(tempDir(), "slaim.db"));
     const engine = new PolicyEngine(
-      () => async (events) => {
+      store,
+      () => [async (events) => {
         expect(++active).toBe(1);
-        batches.push(events);
+        batches.push(events.map((e) => e.event));
+        const run = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: "p", model: "m", instructions: "", prompt: "" });
         if (batches.length === 1) await new Promise<void>((r) => (release = r));
+        store.finishAgentRun(run, { summary: "" });
         active--;
-      },
+        return true;
+      }],
       () => changes++,
+      { redact: (x) => x },
     );
     const request = (requestId: number): PolicyEvent => ({ type: "request_submitted", requestId, user: "a", text: "x" });
 
@@ -300,21 +309,13 @@ describe("agent", () => {
     await c.tick();
     await c.slaim.policy.idle();
     const runs = (await c.api("alice", "GET", "/api/agent/runs")).body;
-    expect(runs).toHaveLength(1);
+    expect(runs).toHaveLength(1); // the next attempt comes after a pause
     expect(runs[0].events).toMatchObject([{ type: "task_finished", taskId: 1, exitCode: 2 }]);
     expect(runs[0].error).toContain("model unavailable");
   });
 
-  it("on shutdown, places and sends no more tasks, and waits for a running agent and for the starts already sent", async () => {
-    let answer!: () => void;
-    const thinking = new Promise<void>((r) => (answer = r));
-    const steps = [call(["set_user_quota", { user: "alice", maxCores: null, reason: "lift the limit" }]), say("Lifted.")];
-    const model = new MockLanguageModelV4({
-      doGenerate: async () => {
-        await thinking;
-        return steps.shift()!;
-      },
-    });
+  it("on shutdown, places and sends no more tasks, stops a running agent, and waits for the starts already sent", async () => {
+    const model = new MockLanguageModelV4({ doGenerate: () => new Promise(() => {}) }); // thinks for ever, and heeds no signal
     const c = testCluster({ model });
     await c.addMachine("m1");
     c.slaim.store.setUserQuota("alice", 0.5); // alice's job cannot start until the agent lifts this
@@ -334,11 +335,12 @@ describe("agent", () => {
     await c.api("bob", "POST", "/api/jobs", job(1, { tasks: [{ command: "./other" }] })); // task 3: its start is queued
     await c.api("alice", "POST", "/api/requests", { text: "please lift my quota" });
 
-    const stopped = c.slaim.stop(); // the agent is still thinking
-    answer();
-    await stopped; // must not close the database under the agent or under the start
+    await new Promise((r) => setTimeout(r, 5));
+    expect(model.doGenerateCalls).toHaveLength(1);
+    await c.slaim.stop(); // the agent is still thinking; must not close the database under the start
 
-    const again = testCluster({ dataDir: c.dataDir, executor: c.executor });
+    const steps = [call(["set_user_quota", { user: "alice", maxCores: null, reason: "lift the limit" }]), say("Lifted.")];
+    const again = testCluster({ dataDir: c.dataDir, executor: c.executor, model: scripted(...steps) });
     // The start already sent was awaited and confirmed before the database closed.
     expect(again.slaim.store.getTask(2)!).toMatchObject({ state: "running", machine: "m1" });
     expect(again.slaim.store.getTask(2)!.startedAt).not.toBeNull();
@@ -346,11 +348,12 @@ describe("agent", () => {
     expect(again.slaim.store.getTask(3)!).toMatchObject({ state: "lost", machine: null, attempt: 1 });
     expect(c.executor.task(dir("3-0", 3, "bob"))).toBeUndefined();
     expect(again.slaim.store.pendingKills("m1")).toEqual([]);
-    // The agent finished its work, but the task it made room for was not started by a head on its way out...
-    expect(again.slaim.store.getUser("alice")!.quotaCores).toBeNull();
     expect(again.slaim.store.getTask(1)!.state).toBe("pending");
-    expect(c.executor.task(dir("1-0"))).toBeUndefined();
-    // ...it starts when the head runs again.
+    // What the agent was asked still waits for it: the next head's agent does it, and the task starts.
+    expect(again.slaim.store.listAgentRuns({ limit: 10 })).toMatchObject([{ attempt: 1, error: INTERRUPTED }]);
+    again.slaim.policy.start();
+    await again.slaim.policy.idle();
+    expect(again.slaim.store.getUser("alice")!.quotaCores).toBeNull();
     await again.tick();
     expect(again.slaim.store.getTask(1)!).toMatchObject({ state: "running", machine: "m1" });
     expect(again.slaim.store.getTask(3)!).toMatchObject({ state: "running", machine: "m1" });

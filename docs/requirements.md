@@ -192,13 +192,27 @@ Two layers.
   failure, reservation expiry, long-waiting jobs. Ordinary task completion
   does not wake it.
 - Events are coalesced: at most one agent run at a time; events arriving
-  during a run are batched into the next run.
+  during a run are batched into the next run. They wait in the database until
+  a run that was given them succeeds.
+- A run has no time limit. A failed one is tried again for ever: three times
+  with the main provider, then three times with the backup provider if one is
+  set, then after a longer pause from the start. Each attempt learns what
+  failed ones before it had changed.
+- **Audit**: of every attempt, what the agent was given (events, exact
+  instructions and prompt), each step (text, tool calls, results, tokens) and
+  what it changed is kept without limit and readable by every user. A run
+  blanks out the agent's API keys, those configured when it started and those
+  configured at the moment something is recorded or sent. Job tokens are never
+  part of what the agent is given, so they are not in the record. Secrets that
+  somebody writes into free text (an intent, a request, a command) can be
+  read there by every user.
 - Model: OpenAI `gpt-6.2-sol` by default; provider, model, base URL and API
   key are set in the admin console. The key is write-only there (only its
   last four characters are shown) and is never read from the environment.
   Without a key the agent is off. A change of these settings, also setting
   or removing the key, applies from the agent's next run; a run in progress
   finishes with the settings it started with. Tests use a fake model.
+  The backup provider has the same settings under the same rules.
 - The agent cannot change the admin console's settings other than the
   scheduler parameters.
 
@@ -239,7 +253,8 @@ Two layers.
   - **Machines**: a dense, sortable table of every machine's resources
     (cores, memory, disk, GPUs) and use.
   - A **Go to** box: a job, a task or a machine by its id or name.
-- A **policy agent log**: what it changed and why.
+- A **policy agent log**: every run, with all that is on record about it, and
+  whether the agent is failing. A job's page links to the runs about it.
 - An **admin console**, for admins only, with a tab per area: users;
   scheduler parameters; the policy agent (natural-language policies, and its
   model and API key, with a connection test); the monitor (poll interval,

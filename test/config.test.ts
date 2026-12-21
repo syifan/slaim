@@ -32,9 +32,9 @@ describe("policy agent model", () => {
     agentModel(testCluster().slaim.settings.update("agent", agent, "admin")) as { provider: string; modelId: string } | null;
 
   it("defaults to OpenAI gpt-6.2-sol", () => {
-    expect(model({ apiKey: "sk-test" })).toMatchObject({ modelId: "gpt-6.2-sol" });
-    expect(model({ apiKey: "sk-test" })!.provider).toContain("openai");
-    expect(model({ apiKey: "sk-test", model: "other-model", baseURL: "http://localhost:1234/v1" })).toMatchObject({ modelId: "other-model" });
+    expect(model({ apiKey: "sk-test-key" })).toMatchObject({ modelId: "gpt-6.2-sol" });
+    expect(model({ apiKey: "sk-test-key" })!.provider).toContain("openai");
+    expect(model({ apiKey: "sk-test-key", model: "other-model", baseURL: "http://localhost:1234/v1" })).toMatchObject({ modelId: "other-model" });
   });
 
   it("supports Anthropic as a provider", () => {
