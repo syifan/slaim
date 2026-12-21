@@ -310,6 +310,7 @@ test("an admin edits the global note; a draft from before a newer change is not 
   await userEvent.type(dialog.getByLabelText("Note"), ", bob next");
   await userEvent.click(dialog.getByRole("button", { name: "Save" }));
   expect(await dialog.findByText(/was changed meanwhile/)).toBeTruthy();
+  expect(dialog.getByText(/copy your draft, then close and open the editor again/)).toBeTruthy();
   expect((dialog.getByLabelText("Note") as HTMLTextAreaElement).value).toBe("alice goes first this week, bob next");
   expect(writes.at(-1)).toEqual({ path: "PUT /api/admin/note", body: { note: "alice goes first this week, bob next", expected: "alice goes first this week" } });
   note = "";

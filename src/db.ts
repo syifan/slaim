@@ -1891,13 +1891,16 @@ export class Store {
    * the session wherever it sees that, also of one that came while the agent
    * was off. A finished run that started before had its prompt without them.
    * One that never finished, as the head stopped, counts as having had them.
+   * Not so a cancelled job's intent: cancelling takes it back, as no run is
+   * given its events any more.
    */
   private static readonly READ =
     `SELECT json_extract(event, '$.messageId') FROM agent_events e
      WHERE json_extract(event, '$.sessionId') = ?1 AND json_extract(event, '$.messageId') IS NOT NULL
        AND (e.runId < ?2 OR EXISTS (SELECT 1 FROM agent_run_events WHERE eventId = e.id AND runId = ?2))
      UNION SELECT m.id FROM sessions s JOIN messages m ON m.id = s.openingId
-     WHERE s.id = ?1 AND m.at <= coalesce((SELECT CASE WHEN finishedAt IS NULL THEN NULL ELSE startedAt END FROM agent_runs WHERE id = ?2), ${Number.MAX_SAFE_INTEGER})`;
+     WHERE s.id = ?1 AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.sessionId = s.id AND jobs.cancelled = 1)
+       AND m.at <= coalesce((SELECT CASE WHEN finishedAt IS NULL THEN NULL ELSE startedAt END FROM agent_runs WHERE id = ?2), ${Number.MAX_SAFE_INTEGER})`;
 
   /** Whether a user's message had been read by the time of a run. */
   wasRead(message: Message, runId: number): boolean {

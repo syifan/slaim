@@ -1,6 +1,6 @@
 import { Button, Modal, Stack, Text, Textarea } from "@mantine/core";
 import { useState } from "react";
-import { api } from "../api/client.ts";
+import { ApiError, api } from "../api/client.ts";
 import { useAction } from "../api/hooks.ts";
 import { Notice } from "./bits.tsx";
 
@@ -40,7 +40,14 @@ export function NoteEditor({ title, intro, note: shown, path, success, invalidat
         <Stack gap="sm" align="flex-start">
           <Text size="sm">{intro}</Text>
           <Textarea w="100%" label="Note" placeholder={placeholder} autosize minRows={3} maxLength={maxLength} value={note} readOnly={save.isPending} onChange={(e) => setNote(e.currentTarget.value)} />
-          {save.error && <Notice tone="bad" title="Not saved">{save.error.message}</Notice>}
+          {save.error && (
+            <Notice tone="bad" title="Not saved">
+              {save.error.message}
+              {save.error instanceof ApiError && save.error.status === 409 && (
+                <> To go on, copy your draft, then close and open the editor again: it shows the latest note, which you can edit.</>
+              )}
+            </Notice>
+          )}
           <Button type="submit" loading={save.isPending}>Save</Button>
         </Stack>
       </form>

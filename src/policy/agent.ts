@@ -38,8 +38,9 @@ task, an expired reservation, a job that waits long.
   awaitingReply is true, write nothing more there, and wait with what cannot be undone. The reply
   wakes another run, which is given it; a reply that comes during this run is not for this run.
 - A session's later messages may change what its first words say. Before you act on a job's intent,
-  a session or a message in a way that cannot be undone, read all that was said there: if the
-  prompt does not show it, call query_job or query_session.
+  a session or a message in a way that cannot be undone, and before you write in a session or
+  answer it, read all that was said there: if the prompt does not show it, call query_job or
+  query_session. What a query shows counts from your next step: act there.
 - If a session's texts were left out after a failed attempt, leave that session alone in this run:
   you can neither write there nor act on what was said there. Say so in your summary. A later run,
   given the session again, can ask its author to write it again in other words.

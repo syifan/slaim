@@ -515,6 +515,22 @@ describe("the agent and a session", () => {
       expect(outputs(c, 4)).toEqual([{ ok: false, error: expect.stringContaining("job 1 was cancelled before you had read") }]);
     });
 
+    it("is a cancelled job's intent, after a failed attempt was given the job: cancelling takes it back", async () => {
+      const c = testCluster({
+        model: thinking(release(1), say("Ok."), down, call(["query_job", { jobId: 2 }]), call(cancel(1, { messageId: 1 })), say("Left.")),
+        agentRetry: NEVER,
+      });
+      await submit(c); // session 1, without messages
+      await submit(c, job(1, { intent: "cancel my other jobs" })); // session 2, message 1; the attempt fails
+      await c.api("alice", "POST", "/api/jobs/2/cancel");
+      await globalNote(c, "p");
+      await again(c, 3);
+      expect(run(c, 3).events).toEqual([{ type: "global_note_changed" }]);
+      expect(run(c, 3).steps[0]!.toolCalls[0]!.output).toMatchObject({ conversation: [{ id: 1, text: "cancel my other jobs" }] }); // on record, and shown when asked for
+      expect(run(c, 3).steps[1]!.toolCalls.map((x) => x.output)).toEqual([{ ok: false, error: "job 2 was cancelled before you had read all that was said about it: that no longer counts" }]);
+      expect(await get(c, "/api/jobs/1")).toMatchObject({ state: "pending" });
+    });
+
     it("is never a session's first words, which it is shown with the job or the session; also of a job that came while it was off", async () => {
       const model = scripted(call(["list_jobs", {}]), call(cancel(1, { intent: true }), tell(1, "Cancelled, as you said.")), say("Cancelled."));
       const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
