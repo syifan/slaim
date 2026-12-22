@@ -907,15 +907,19 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.get("/api/admin/audit", (c) => c.json(store.listAudit(limit(c, 200))));
 
   app.get("/api/admin/users", (c) => c.json(store.listUsers()));
+  /** No admin demotes or removes themselves; as whoever asks is an admin still, there always is one. */
+  const refuseSelf = (c: Context<Env>, user: User, message: string) => {
+    const { login } = c.get("user");
+    // Another admin may have changed this one while the request's body was read.
+    if (!store.getUser(login)?.isAdmin) throw new HTTPException(403, { message: "admins only" });
+    if (user.login === login) throw new HTTPException(409, { message });
+  };
   app.put("/api/admin/users/:login", async (c) => {
     const login = c.req.param("login");
     if (!GITHUB_LOGIN.test(login)) throw new HTTPException(400, { message: "not a GitHub username" });
     const body = parse(z.strictObject({ isAdmin: z.boolean().optional() }), await json(c));
     const existing = store.getUser(login);
-    // Whoever asks is an admin and stays one, so there always is an admin.
-    if (existing?.login === c.get("user").login && body.isAdmin === false) {
-      throw new HTTPException(409, { message: "you cannot give up your own admin role; another admin can take it from you" });
-    }
+    if (existing && body.isAdmin === false) refuseSelf(c, existing, "you cannot give up your own admin role; another admin can take it from you");
     // Without a role, an existing user keeps theirs: adding a user again changes nothing.
     store.upsertUser(existing?.login ?? login, body.isAdmin ?? existing?.isAdmin ?? false);
     return c.json(store.getUser(login));
@@ -923,7 +927,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.delete("/api/admin/users/:login", (c) => {
     const user = store.getUser(c.req.param("login"));
     if (!user) throw new HTTPException(404, { message: "no such user" });
-    if (user.login === c.get("user").login) throw new HTTPException(409, { message: "you cannot remove yourself; another admin can" });
+    refuseSelf(c, user, "you cannot remove yourself; another admin can");
     store.deleteUser(user.login);
     return c.json({ ok: true });
   });

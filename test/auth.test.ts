@@ -193,4 +193,28 @@ describe("users and admins", () => {
     expect((await c.api("alice", "DELETE", "/api/admin/users/admin")).status).toBe(200);
     expect(c.slaim.store.getUser("admin")).toBeUndefined();
   });
+
+  it("an admin who was demoted while their request was read demotes nobody", async () => {
+    const c = testCluster();
+    await c.api("admin", "PUT", "/api/admin/users/alice", { isAdmin: true });
+    const { token } = (await c.api(null, "POST", "/api/auth/dev-login", { login: "admin" })).body;
+    // The body is asked for once the head has checked who sends it.
+    let send!: () => void;
+    let response!: Promise<Response>;
+    const read = new Promise<void>((asked) => {
+      const body = new ReadableStream({
+        pull: (stream) => new Promise<void>((done) => {
+          send = () => (stream.enqueue(new TextEncoder().encode('{"isAdmin":false}')), stream.close(), done());
+          asked();
+        }),
+      }, { highWaterMark: 0 });
+      const request = new Request("http://head/api/admin/users/alice", { method: "PUT", headers: { authorization: `Bearer ${token}` }, body, duplex: "half" } as RequestInit);
+      response = Promise.resolve(c.slaim.app.request(request));
+    });
+    await read;
+    expect((await c.api("alice", "PUT", "/api/admin/users/admin", { isAdmin: false })).status).toBe(200);
+    send();
+    expect((await response).status).toBe(403);
+    expect(c.slaim.store.getUser("alice")).toMatchObject({ isAdmin: true });
+  });
 });
