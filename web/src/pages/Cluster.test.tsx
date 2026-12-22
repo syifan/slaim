@@ -39,6 +39,7 @@ test("the cluster page shows how busy it is, who uses it, and links what needs a
   expect(within(attention).getByRole("link", { name: "epyc-3" }).getAttribute("href")).toBe("/machines/epyc-3");
   expect(within(attention).getByRole("link", { name: "Job #9" }).getAttribute("href")).toBe("/jobs/9?tasks=failed");
   expect(within(attention).getByText(/has 12 failed tasks in the last day/)).toBeTruthy();
+  expect(within(attention).getByText(/^alice: sweep\. Last one/)).toBeTruthy();
 
   const users = screen.getByRole("heading", { name: "Users" }).closest("section")!;
   expect(within(users).getByRole("link", { name: "alice" }).getAttribute("href")).toBe("/jobs?user=alice");

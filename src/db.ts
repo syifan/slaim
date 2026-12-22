@@ -446,6 +446,8 @@ export interface Session {
   user: string;
   /** The job it belongs to; null for a standalone one. */
   jobId: number | null;
+  /** That job's name, which may be empty; null for a standalone one. */
+  jobName: string | null;
   /** Its first message, if its user wrote it: what a standalone one was started with, or a job's intent. Empty if not. */
   text: string;
   /** Of a standalone one; null for a job's. `lasting`: in force, until it is `ended` or `withdrawn`. */
@@ -915,7 +917,7 @@ const opening = (of: string) => `coalesce((SELECT m.text FROM sessions s JOIN me
 const SESSIONS = "sessions LEFT JOIN jobs ON jobs.sessionId = sessions.id";
 const SESSION_GOES_ON = `(CASE WHEN jobs.id IS NULL THEN sessions.status NOT IN ('ended', 'withdrawn') ELSE ${UNFINISHED} END)`;
 const SESSION_AWAITS_REPLY = `${SESSION_GOES_ON} AND ${asked("sessions.id")}`;
-const SESSION_COLUMNS = `sessions.*, jobs.id AS jobId, coalesce((SELECT text FROM messages WHERE id = sessions.openingId), '') AS text,
+const SESSION_COLUMNS = `sessions.*, jobs.id AS jobId, jobs.name AS jobName, coalesce((SELECT text FROM messages WHERE id = sessions.openingId), '') AS text,
   (SELECT count(*) FROM messages WHERE sessionId = sessions.id) AS messages, (${SESSION_AWAITS_REPLY}) AS awaitingReply`;
 /** A job's intent, read from `jobs`. */
 const JOB_INTENT = opening("jobs.sessionId");

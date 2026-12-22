@@ -96,8 +96,10 @@ Items under **Deferred** are agreed to be left out of the first version.
 - A job may have constraints (OS, arch, labels), which hold for all its tasks.
 - GPUs are only counted. slaim does not pick GPU indices; every task on a
   machine sees all its GPUs and the program decides.
-- A job may carry free-text **intent** ("urgent, paper deadline Friday") for
-  the policy agent.
+- A job has a short **name**, which is its title on the website. It may carry
+  free-text **intent** ("urgent, paper deadline Friday") for the policy agent;
+  that is shown in the job's conversation, and stands in for the name, cut
+  short, only where a job has none.
 - Task states: `queued` (in the global queue), `pending` (in a machine's
   queue), `running`, `succeeded`, `failed` (non-zero exit) and `cancelled`.
   Failed tasks are not retried; they are shown on the website and returned

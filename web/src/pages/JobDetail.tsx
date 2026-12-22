@@ -14,7 +14,7 @@ import { DataTable } from "../components/DataTable.tsx";
 import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
 import { FileList } from "../components/FileList.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
-import { ago, count, duration, plural, resourceRange, sameUser, size, when } from "../format.ts";
+import { ago, count, duration, jobTitle, plural, resourceRange, sameUser, size, when } from "../format.ts";
 import { DANGER } from "../theme.ts";
 import { pageOf, useQueryParams } from "../useQueryParams.ts";
 import { TaskModal } from "./TaskModal.tsx";
@@ -331,9 +331,8 @@ export function JobDetail({ id, me }: { id: string; me: User }) {
       <QueryError error={job.error} updatedAt={job.dataUpdatedAt} />
       <Group justify="space-between" align="flex-start" wrap="nowrap" gap="md">
         <div style={{ minWidth: 0 }}>
-          <h1 className="job-title">{j.intent || j.name || `Job #${j.id}`}</h1>
+          <h1 className="job-title">{jobTitle(j.name, j.intent) || `Job #${j.id}`}</h1>
           <div className="muted">
-            {j.name && j.intent ? <><b style={{ color: "var(--s-text)" }}>{j.name}</b>. </> : null}
             Submitted by <UserName user={j.user} /> {ago(j.createdAt)}. {j.taskResources ? `${resourceRange(j.taskResources)} per task` : "No tasks yet"}
             {constraints.length ? `, on ${constraints.join(", ")}` : ""}{j.acceptsTasks && ", open for more tasks"}. <StateChip state={j.state} />
           </div>

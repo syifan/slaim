@@ -30,6 +30,12 @@ export const resources = (r: Resources): string => resourceRange({ min: r, max: 
 /** The page to show of `total` items: the wanted one, or the last one if the list has become shorter. */
 export const pageWithin = (wanted: number, total: number, pageSize: number): number => Math.min(Math.max(wanted, 1), Math.max(Math.ceil(total / pageSize), 1));
 
+/** What a job is called: its name, else how its intent begins, which may be a page long; empty if it has neither. */
+export function jobTitle(name: string, intent: string): string {
+  const words = [...intent.trim().replace(/\s+/g, " ")];
+  return name.trim() || (words.length > 80 ? `${words.slice(0, 80).join("").trimEnd()}…` : words.join(""));
+}
+
 /** GitHub logins are case-insensitive. */
 export const sameUser = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 

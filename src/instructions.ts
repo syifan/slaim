@@ -60,6 +60,9 @@ A task's command is a shell command line; this job needs no input files:
         ]
       }'
 
+- \`name\` says in a few words what the job is, e.g. "L2 size sweep, fir":
+  at most 200 characters. It is the job's title on the website and in every
+  list, so make it one your user recognizes and can tell from their other jobs.
 - \`resources\` of the job apply to each of its tasks. A task that needs
   something else says so itself, e.g.
   \`{"command": "./sim --size 10000", "resources": {"memoryMb": 8000}}\`;
@@ -81,10 +84,10 @@ A task's command is a shell command line; this job needs no input files:
   "x86_64" or "arm64", \`labels\` must all be present on the machine
   (see \`GET /api/machines\`).
 - \`intent\` is free text for slaim's policy agent, which decides when and
-  where the job's tasks run: what matters about this job, e.g. "urgent, paper
+  where the job's tasks run: what matters for that, e.g. "urgent, paper
   deadline Friday", "do not use marin-5 between 8 am and 10 pm" or "not
-  before Monday". Write it as your user would say it, with
-  the time zone if it is not the cluster's. Leave it out if
+  before Monday". What the job is belongs in \`name\`. Write it as your user
+  would say it, with the time zone if it is not the cluster's. Leave it out if
   there is nothing to say. It is the first message of the job's session, its
   conversation with the policy agent: the agent may ask something back, and you
   can add to it later (section 7). For a wish about more than this job see
@@ -338,7 +341,7 @@ session. Or 20 messages there were sent with personal API tokens since the last
 one from a login session: ask your user to go on on the website. A message in a standalone session
 that was done or declined opens it again.
 
-\`GET /api/sessions/<id>\` is one session: \`jobId\` (null for a standalone one),
+\`GET /api/sessions/<id>\` is one session: \`jobId\` and \`jobName\` (null for a standalone one),
 \`text\` (a standalone session's first message, or the intent its job was
 submitted with, empty if it had none: a later message never becomes it), \`status\` (null for a job's), \`messages\`
 and \`awaitingReply\`. \`GET /api/sessions\` lists them, newest first, jobs' ones too; filters:

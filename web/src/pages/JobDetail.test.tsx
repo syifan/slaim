@@ -66,6 +66,17 @@ test("with failures, the task list shows the failed ones first; a failure group 
   expect(await screen.findByText("./sim 7")).toBeTruthy();
 });
 
+test("the title is the job's name, and its intent is in the conversation only", async () => {
+  const intent = "Please give this job the highest priority. I am waiting for its result.";
+  const { fetch } = serve(() => ({ ...job({ running: 1 }), intent, messages: 1 }), () => ({ body: [task(1, { state: "running" })] }));
+  const answer = fetch.getMockImplementation()!;
+  const opening = { id: 1, sessionId: 10, author: "me", token: null, text: intent, question: false, runId: null, at: 1 };
+  fetch.mockImplementation(async (input) => (String(input).startsWith("/api/messages") ? new Response(JSON.stringify([opening])) : answer(input)));
+  renderApp(<JobDetail id="1" me={me} />, "/jobs/1");
+  expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("sweep");
+  expect((await screen.findByText(intent)).closest("#conversation")).toBeTruthy();
+});
+
 test("without failures, all tasks show in order; the counts and the time left come from the job and its summary", async () => {
   const { asked } = serve(() => job({ succeeded: 4, running: 2, pending: 5, queued: 1 }), () => ({ body: [task(1, { state: "running", machine: "m1", startedAt: 1 })] }), progress({ etaMs: 2 * 3_600_000 }));
   renderApp(<JobDetail id="1" me={me} />, "/jobs/1");

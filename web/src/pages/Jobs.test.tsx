@@ -50,6 +50,15 @@ test("shows everyone's unfinished jobs first, with the counts per filter", async
   expect(asked(fetch)).toContain("/api/jobs?limit=25");
 });
 
+test("a job goes by its name; one without a name by how its intent begins, or by its number", async () => {
+  const long = `Please give this job the highest priority. ${"I am waiting for its result. ".repeat(10)}`;
+  serve({ "GET /api/jobs?state=unfinished&limit=25": { body: [{ ...mine, intent: long }, { ...job(3, "me", "queued", ""), intent: long }, job(4, "me", "queued", "")] } });
+  renderApp(<Jobs me={me} />, "/jobs");
+  expect((await screen.findByRole("link", { name: "fir sweep" })).getAttribute("href")).toBe("/jobs/1");
+  expect(screen.getByRole("link", { name: /^Please give this job .{30,60}…$/ }).getAttribute("href")).toBe("/jobs/3");
+  expect(screen.getByRole("link", { name: "Job #4" }).getAttribute("href")).toBe("/jobs/4");
+});
+
 test("the filter comes from the address, and finished jobs are those of the last days", async () => {
   serve();
   renderApp(<Jobs me={me} />, "/jobs?state=finished");

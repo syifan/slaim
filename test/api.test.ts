@@ -96,7 +96,7 @@ describe("job submission", () => {
     const c = testCluster();
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/jobs", job(1));
-    await c.api("bob", "POST", "/api/jobs", job(3));
+    await c.api("bob", "POST", "/api/jobs", job(3, { name: "training" }));
     c.slaim.store.setParams({ slowStartTasks: 10 });
     c.enqueue(1, "m1");
     c.enqueue(2, "m1", 2);
@@ -117,7 +117,7 @@ describe("job submission", () => {
     // Logins are case-insensitive in filters too.
     expect(await ids("?user=ALICE")).toEqual([1]);
     await c.api("bob", "POST", "/api/sessions", { text: "anything" });
-    expect((await c.api("alice", "GET", "/api/sessions?user=Bob")).body).toMatchObject([{ id: 3, user: "bob", jobId: null, status: "open" }, { id: 2, jobId: 2, status: null }]); // also its job's
+    expect((await c.api("alice", "GET", "/api/sessions?user=Bob")).body).toMatchObject([{ id: 3, user: "bob", jobId: null, jobName: null, status: "open" }, { id: 2, jobId: 2, jobName: "training", status: null }]); // also its job's
     expect((await c.api("alice", "GET", "/api/sessions?user=Bob&kind=standalone")).body.map((s: any) => s.id)).toEqual([3]);
     expect((await c.api("alice", "GET", "/api/sessions?user=alice&kind=standalone")).body).toHaveLength(0);
     expect((await c.api("alice", "GET", "/api/sessions?kind=job")).body.map((s: any) => s.id)).toEqual([2, 1]);
