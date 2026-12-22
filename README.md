@@ -241,8 +241,8 @@ for an hour, renewed in time), the refresh token, the account's email and its
 IDs; the API returns none of the tokens. OpenAI ends a session that was not
 used for 30 days, or when you disconnect slaim in ChatGPT's settings: the
 page and the failed runs then ask to sign in again. "Sign out" ends the
-session at OpenAI and deletes the tokens. Who signed in or out is in the audit
-log.
+session at OpenAI and deletes the tokens; a run that was using it uses no more
+answers. Who signed in or out is in the audit log.
 
 When the limit of the plan is reached, or the one set for slaim at
 <https://chatgpt.com/settings/usage>, slaim leaves the plan alone for 30

@@ -23,8 +23,13 @@ const BROKE_OFF = "OpenAI's answer broke off before its end.";
  * there, every answer is streamed, and the tools stand in a namespace. To
  * the caller it is a model like any other, with whole answers. With
  * `evenAtRest` it asks OpenAI also while the plan is left alone.
+ *
+ * It is made for one run and belongs to the session of that moment: once
+ * somebody has signed out, no answer is used any more, also if somebody
+ * else has signed in since.
  */
 export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globalThis.fetch, evenAtRest: boolean): LanguageModel {
+  const { since } = chatgpt.view();
   // The SDK wants a key; `asPlan` puts the access token in its place.
   const openai = createOpenAI({ apiKey: "the-chatgpt-plan", baseURL: OPENAI_API, fetch: asPlan(chatgpt, fetch, evenAtRest) });
   return wrapLanguageModel({
@@ -33,9 +38,10 @@ export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globa
       // With `forceReasoning` also a model that the SDK does not know yet gets its reasoning back, and instructions as developer messages.
       transformParams: async ({ params }) => ({ ...params, includeRawChunks: true, providerOptions: { openai: { store: false, forceReasoning: true } } }),
       wrapGenerate: async ({ doStream, params }) => {
-        const { since } = chatgpt.view();
         try {
-          return await whole(await doStream());
+          const answer = await whole(await doStream());
+          if (chatgpt.view().since !== since) throw new Error("Somebody signed out of ChatGPT, or in again, during this answer.");
+          return answer;
         } catch (e) {
           throw params.abortSignal?.aborted ? e : explained(e, chatgpt, since);
         }

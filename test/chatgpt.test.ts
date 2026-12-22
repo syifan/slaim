@@ -39,6 +39,12 @@ async function onPlan(options: Parameters<typeof testCluster>[0] = {}) {
   return c;
 }
 
+/** A provider with a key, which OpenAI's API answers for as well. */
+const backup = { provider: "openai", model: "the-backup", baseURL: "https://proxy.test/v1", apiKey: KEY };
+const answersFor = (...answers: Response[]) => openai.next.push(...answers.map((answer) => ({ url: "https://proxy.test/v1/responses", answer })));
+const plain = () => json(200, { id: "r", created_at: 1, model: "the-backup", output: [{ type: "message", role: "assistant", id: "m", content: [{ type: "output_text", text: "Done.", annotations: [] }] }], usage: { input_tokens: 1, output_tokens: 1 } });
+const down = () => json(500, { error: { message: "down" } });
+
 describe("signing in with ChatGPT", () => {
   it("asks OpenAI for the permission to use the plan and keeps the session", async () => {
     const c = cluster();
@@ -300,6 +306,34 @@ describe("signing out of ChatGPT", () => {
       { user: "admin", oldValue: "signed in as ada@example.com", newValue: "(not signed in)" },
       { user: "admin", oldValue: "(not signed in)", newValue: "signed in as ada@example.com" },
     ]);
+  });
+
+  it.each([["", false], [", also if somebody else signs in", true]])("ends a run of the backup too: its answer is not used any more%s", async (_, another) => {
+    const c = cluster({ agentRetry: AT_ONCE });
+    await c.addMachine("m1");
+    await put(c, "agent", backup);
+    await put(c, "agentBackup", { provider: "chatgpt" });
+    await signIn(c);
+    answersFor(down(), down(), down(), plain());
+    let answer!: (r: Response) => void;
+    openai.next.push({ url: RESPONSES, answer: () => new Promise((r) => (answer = r)) });
+    await c.api("alice", "POST", "/api/jobs", job(1));
+    await vi.waitFor(() => expect(openai.to(RESPONSES)).toHaveLength(1));
+
+    await c.api("admin", "DELETE", "/api/admin/chatgpt");
+    if (another) {
+      openai.account = { sub: "user-bob", email: "bob@example.com" };
+      pass(1000);
+      expect((await finish(c, openai.consent(await begin(c, true)))).status).toBe(200);
+    }
+    answer(stream(...toolCall("a", "enqueue", { entries: [{ machine: "m1", jobId: 1, count: 1 }], reason: "it is free" }), completed));
+    // The next attempt is the main provider's again.
+    await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ provider: "openai", summary: "Done." }));
+    const [, stopped] = await runs(c);
+    expect(stopped).toMatchObject({ provider: "chatgpt", error: "Somebody signed out of ChatGPT, or in again, during this answer." });
+    expect((await c.api("bob", "GET", `/api/agent/runs/${stopped.id}`)).body.steps).toEqual([]);
+    expect((await c.api("alice", "GET", "/api/jobs/1")).body).toMatchObject({ state: "queued", taskCounts: { queued: 1 } });
+    expect(openai.to(RESPONSES)).toHaveLength(1);
   });
 
   it.each<[what: string, body: unknown, logged: string]>([
@@ -595,11 +629,6 @@ describe("the limit of the plan", () => {
     expect(await c.slaim.chatgpt.accessToken()).toBe("access-token-2");
   });
 
-  /** A provider with a key, which OpenAI's API answers for as well. */
-  const backup = { provider: "openai", model: "the-backup", baseURL: "https://proxy.test/v1", apiKey: KEY };
-  const answersFor = (...answers: Response[]) => openai.next.push(...answers.map((answer) => ({ url: "https://proxy.test/v1/responses", answer })));
-  const plain = () => json(200, { id: "r", created_at: 1, model: "the-backup", output: [{ type: "message", role: "assistant", id: "m", content: [{ type: "output_text", text: "Done.", annotations: [] }] }], usage: { input_tokens: 1, output_tokens: 1 } });
-
   it("sends the next attempt to the backup, and the runs after it, until the rest is over", async () => {
     const c = await onPlan({ agentRetry: AT_ONCE });
     await put(c, "agentBackup", backup);
@@ -616,8 +645,6 @@ describe("the limit of the plan", () => {
     pass(REST_MS);
     expect(await ask()).toEqual(["chatgpt", "openai", "openai", "chatgpt"]);
   });
-
-  const down = () => json(500, { error: { message: "down" } });
 
   it("leaves the backup all of its attempts, the first of them at once", async () => {
     const c = await onPlan({ agentRetry: { pausesMs: [1, 1], roundPauseMs: 1e9 } });
@@ -756,7 +783,7 @@ describe("the limit of the plan", () => {
     expect((await ends[0]!(limitReached())).ok).toBe(false);
     expect((await view(c)).restsUntil).toBeNull();
     const restsUntil = await reach();
-    expect(await ends[1]!(says("OK"))).toEqual({ ok: true });
+    expect((await ends[1]!(says("OK"))).ok).toBe(false); // it says nothing about the new session
     expect((await view(c)).restsUntil).toBe(restsUntil);
   });
 

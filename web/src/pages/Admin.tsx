@@ -296,7 +296,7 @@ function Agent() {
     settings.data && <ProviderForm key={JSON.stringify(settings.data[section])} section={section} settings={settings.data[section]} chatgpt={settings.data.chatgpt} signingOut={signingOut} />;
   return (
     <>
-      <Section title={PROVIDERS.agent.label} hint="The model behind the policy agent. A change applies from the agent's next run, also setting or removing the API key, or signing in to ChatGPT or out, which turns the agent on or off. A run in progress finishes with the settings it started with, but turning the agent off stops it.">
+      <Section title={PROVIDERS.agent.label} hint="The model behind the policy agent. A change applies from the agent's next run, also setting or removing the API key, or signing in to ChatGPT or out, which turns the agent on or off. A run in progress finishes with the settings it started with, but turning the agent off stops it, and so does signing out of the ChatGPT plan it uses.">
         <QueryError error={settings.error} updatedAt={settings.dataUpdatedAt} />
         {form("agent")}
       </Section>

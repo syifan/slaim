@@ -348,7 +348,9 @@ only to hardware safety.
     returned, and sent to OpenAI only. A session that OpenAI has ended leaves
     the agent on: its attempts fail and say that somebody must sign in again,
     or go to the other provider if that is set up. Signing out ends the
-    session at OpenAI and turns the agent off, like removing a key.
+    session at OpenAI and turns the agent off, like removing a key. No answer
+    asked for with that session is used any more, also when the plan is the
+    backup's and the agent stays on.
   - Once the plan's limit is reached, or OpenAI says that the account may not
     use its plan here or that it does not support the request, the plan is
     left alone for 30 minutes, and the website says why. The other provider,
