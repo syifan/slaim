@@ -9,7 +9,7 @@ import { AwaitsReply } from "../components/Conversation.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { SearchBox, useSearchDraft } from "../components/SearchBox.tsx";
 import { FilterChips, Pager, SegmentBar, taskSegments, totalOf, useLastPageAtMost, UserName, type ChipOption } from "../components/marks.tsx";
-import { ago, cores, count, resourceRange } from "../format.ts";
+import { ago, cores, count, jobTitle, resourceRange } from "../format.ts";
 import { pageOf, useQueryParams } from "../useQueryParams.ts";
 
 const PAGE_SIZE = 25;
@@ -151,9 +151,12 @@ export function Jobs({ me }: { me: User }) {
           columns={[
             { header: "Job", title: true, nowrap: true, cell: (j) => <><Link href={`/jobs/${j.id}`}>#{j.id}</Link>{j.awaitingReply && <> <AwaitsReply /></>}</> },
             {
-              header: "Intent",
+              header: "Name",
               ellipsis: "40%",
-              cell: (j) => <Link href={`/jobs/${j.id}`} title={j.intent || j.name}>{j.intent || j.name || `Job #${j.id}`}</Link>,
+              cell: (j) => {
+                const title = jobTitle(j.name, j.intent) || `Job #${j.id}`;
+                return <Link href={`/jobs/${j.id}`} title={title}>{title}</Link>;
+              },
             },
             { header: "Owner", nowrap: true, cell: (j) => <UserName user={j.user} /> },
             { header: "Tasks", nowrap: true, cell: (j) => <Progress job={j} /> },

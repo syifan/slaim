@@ -211,7 +211,7 @@ test("a job shows in which machines' queues its tasks are, and the agent's chang
 });
 
 const session = (id: number, user: string, over: Partial<Session> = {}): Session =>
-  ({ id, user, jobId: null, text: `wish ${id}`, status: "lasting", resolution: "kept", runId: 1, createdAt: 1, resolvedAt: 1, endsAt: null, endedAt: null, endReason: null, messages: 1, awaitingReply: false, ...over });
+  ({ id, user, jobId: null, jobName: null, text: `wish ${id}`, status: "lasting", resolution: "kept", runId: 1, createdAt: 1, resolvedAt: 1, endsAt: null, endedAt: null, endReason: null, messages: 1, awaitingReply: false, ...over });
 
 test("sessions in force can be withdrawn, after asking: one's own, and by admins all", async () => {
   const withdrawn = vi.fn();
@@ -239,7 +239,7 @@ test("sessions in force can be withdrawn, after asking: one's own, and by admins
 });
 
 test("the sessions list has every conversation, jobs' too, each linked to where it is shown and to the runs about it", async () => {
-  const jobs = session(70, "alice", { jobId: 7, status: null, resolution: null, runId: null, resolvedAt: null, text: "paper deadline", messages: 1 });
+  const jobs = session(70, "alice", { jobId: 7, jobName: "", status: null, resolution: null, runId: null, resolvedAt: null, text: "paper deadline", messages: 1 });
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: well },
     "GET /api/sessions?limit=50": { body: [jobs, session(3, "bob", { status: "open", resolution: null })] },
@@ -261,7 +261,7 @@ test("the sessions list has every conversation, jobs' too, each linked to where 
 
 test("what awaits the reader's reply is listed first, jobs' sessions too, marked in the tables, and what is asked starts a session", async () => {
   const asked = session(3, "alice", { status: "open", resolution: null, messages: 2, awaitingReply: true });
-  const jobs = session(70, "alice", { jobId: 7, status: null, resolution: null, runId: null, resolvedAt: null, text: "paper deadline", messages: 2, awaitingReply: true });
+  const jobs = session(70, "alice", { jobId: 7, jobName: "cache sweep", status: null, resolution: null, runId: null, resolvedAt: null, text: "paper deadline", messages: 2, awaitingReply: true });
   vi.stubGlobal("fetch", fakeFetch({
     "GET /api/agent/status": { body: well },
     "GET /api/sessions?limit=50": { body: [asked, session(2, "bob")] },
@@ -276,7 +276,8 @@ test("what awaits the reader's reply is listed first, jobs' sessions too, marked
   const waiting = within((await screen.findByRole("heading", { name: "Waiting for your reply" })).closest("section") as HTMLElement);
   expect((await waiting.findByRole("link", { name: "Session #3" })).getAttribute("href")).toBe("/agent/sessions/3");
   expect((await waiting.findByRole("link", { name: "Job #7" })).getAttribute("href")).toBe("/jobs/7");
-  expect(waiting.getByText("paper deadline")).toBeTruthy();
+  expect(waiting.getByText("cache sweep")).toBeTruthy();
+  expect(waiting.queryByText("paper deadline")).toBeNull();
   expect(await screen.findByText("marin-5 is kept for the class")).toBeTruthy(); // the global note, for everybody
   expect((await screen.findByRole("link", { name: "#2" })).getAttribute("href")).toBe("/agent/sessions/2");
   expect(screen.getAllByText("waits for a reply")).toHaveLength(1);

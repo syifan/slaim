@@ -10,7 +10,7 @@ import { AwaitsReply } from "../components/Conversation.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { Pager, useLastPageAtMost } from "../components/marks.tsx";
 import { Withdraw } from "../components/Withdraw.tsx";
-import { count, when } from "../format.ts";
+import { count, jobTitle, when } from "../format.ts";
 import { pageOf, useQueryParams } from "../useQueryParams.ts";
 
 const RUNS = "/api/agent/runs";
@@ -57,8 +57,11 @@ function Runs() {
 /** Where a session is shown: a job's on the job's page. */
 const sessionHref = (s: Session) => (s.jobId === null ? sessionPath(s.id) : `/jobs/${s.jobId}`);
 
+/** What it is about: a job's, the job; a standalone one, what it was started with. */
+const about = (s: Session) => (s.jobName === null ? s.text : jobTitle(s.jobName, s.text));
+
 const SessionText = ({ session: s }: { session: Session }) => (
-  <><Link href={sessionHref(s)}>{s.jobId === null ? `#${s.id}` : `Job #${s.jobId}`}</Link> {s.text}{s.awaitingReply && <> <AwaitsReply /></>}</>
+  <><Link href={sessionHref(s)}>{s.jobId === null ? `#${s.id}` : `Job #${s.jobId}`}</Link> {about(s)}{s.awaitingReply && <> <AwaitsReply /></>}</>
 );
 /** The agent's runs about a session: of a job's, those about the job. */
 const runsHref = (s: Session) => (s.jobId === null ? `/agent?session=${s.id}` : `/agent?job=${s.jobId}`);
@@ -66,7 +69,7 @@ const runsHref = (s: Session) => (s.jobId === null ? `/agent?session=${s.id}` : 
 /** The reader's sessions that end with a question of the agent, jobs' ones too; nothing if there are none. */
 function WaitingForYou({ me }: { me: User }) {
   const asked = useApiQuery<Session[]>(withQuery(SESSIONS, { user: me.login, awaitingReply: true, limit: 1000 }));
-  const items = (asked.data ?? []).map((s) => ({ href: sessionHref(s), name: s.jobId === null ? `Session #${s.id}` : `Job #${s.jobId}`, text: s.text }));
+  const items = (asked.data ?? []).map((s) => ({ href: sessionHref(s), name: s.jobId === null ? `Session #${s.id}` : `Job #${s.jobId}`, text: about(s) }));
   if (items.length === 0 && !asked.error) return null;
   return (
     <Section title="Waiting for your reply" hint={items.length > 0 && "The agent has a question in these."}>

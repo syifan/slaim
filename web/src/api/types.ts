@@ -333,6 +333,8 @@ export interface Session {
   user: string;
   /** The job it belongs to; null for a standalone one. */
   jobId: number | null;
+  /** That job's name, which may be empty; null for a standalone one. */
+  jobName: string | null;
   /** What a standalone one was started with, or the intent its job was submitted with; empty if the job had none, as a later message never becomes it. */
   text: string;
   /** Of a standalone one; null for a job's. `lasting`: in force, until it is `ended` or `withdrawn`. */

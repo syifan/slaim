@@ -10,7 +10,7 @@ import { StackedArea, type Series } from "../components/charts.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { machinePath } from "../components/machine.tsx";
 import { Kpi, SegmentBar, colorOfUser, USER_COLOR_COUNT, UserColors, UserName, userSlotsLike, type UserSlots } from "../components/marks.tsx";
-import { ago, clock, cores, count, duration, memory, plural, resourceRange } from "../format.ts";
+import { ago, clock, cores, count, duration, jobTitle, memory, plural, resourceRange } from "../format.ts";
 
 /** The summary and the machines change with every poll of the workers, every 10 s by default. */
 const REFRESH = 10_000;
@@ -130,7 +130,7 @@ function AttentionItem({ item, machines }: { item: Attention; machines: Machine[
     );
   } else if (item.kind === "failures") {
     title = <><Link href={`/jobs/${item.jobId}?tasks=failed`}>Job #{item.jobId}</Link> has {plural(item.failed, "failed task")} in the last day</>;
-    detail = `${item.user}: ${item.intent || item.name}. Last one ${ago(item.lastAt)}.`;
+    detail = `${[item.user, jobTitle(item.name, item.intent)].filter(Boolean).join(": ")}. Last one ${ago(item.lastAt)}.`;
   } else if (item.kind === "waiting") {
     title = <><Link href={`/jobs/${item.jobId}`}>Job #{item.jobId}</Link> has waited {duration(Date.now() - item.since)} in machines' queues</>;
     // What even the smallest task needs against the most any single machine has free.

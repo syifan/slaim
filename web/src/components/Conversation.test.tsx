@@ -9,7 +9,7 @@ import { fakeFetch, renderApp } from "../test/render.tsx";
 const user = (login: string, isAdmin = false): User => ({ login, isAdmin, createdAt: 0 });
 const message = (id: number, m: Partial<Message>): Message => ({ id, sessionId: 5, author: "alice", token: null, text: `text ${id}`, question: false, runId: null, at: 1_800_000_000_000, ...m });
 const session = (r: Partial<Session> = {}): Session => ({
-  id: 5, user: "alice", jobId: null, text: "keep off m1 at night", status: "open", resolution: null, runId: null, createdAt: 1_800_000_000_000, resolvedAt: null, endsAt: null, endedAt: null, endReason: null,
+  id: 5, user: "alice", jobId: null, jobName: null, text: "keep off m1 at night", status: "open", resolution: null, runId: null, createdAt: 1_800_000_000_000, resolvedAt: null, endsAt: null, endedAt: null, endReason: null,
   messages: 3, awaitingReply: true, ...r,
 });
 const MESSAGES = "GET /api/messages?session=5&limit=10000";
