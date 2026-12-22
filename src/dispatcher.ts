@@ -106,7 +106,13 @@ export class Dispatcher {
     if (this.paused) return;
     const machines = new Map(this.store.listMachines().map((m) => [m.name, m]));
     for (const p of schedule(schedulerInput(this.store, Date.now()))) {
-      if (!this.store.startTask(p.taskId)) continue;
+      const started = this.store.transaction(() => {
+        if (!this.store.startTask(p.taskId)) return false;
+        // The agent is told once, as the queue runs empty: it may leave it so.
+        if (this.store.queueIsEmpty(p.machine) && this.store.hasQueuedTasks()) this.emit({ type: "queue_empty", machine: p.machine });
+        return true;
+      });
+      if (!started) continue;
       const task = this.store.getTask(p.taskId)!;
       const dir = runDir(this.store.getJob(task.jobId)!, task);
       const done = this.start(task, machines.get(p.machine)!).finally(() => this.starting.delete(dir));

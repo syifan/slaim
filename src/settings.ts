@@ -55,7 +55,12 @@ const schemas = {
     reprobeMinutes: z.number().positive().default(5),
   }),
   /** The main provider: without its key the agent is off. */
-  agent: withModel(z.strictObject({ ...providerFields, maxSteps: z.number().int().positive().default(20) })),
+  agent: withModel(z.strictObject({
+    ...providerFields,
+    maxSteps: z.number().int().positive().default(20),
+    /** For what happens all the time, tasks that finish above all, a run begins no sooner than this after the last one began. */
+    wakeMinutes: z.number().min(1).max(24 * 60).default(10),
+  })),
   /** Tried when the main provider keeps failing. Without a key there is no backup. */
   agentBackup: withModel(z.strictObject(providerFields)),
 };
@@ -90,7 +95,7 @@ function providerView<T extends ProviderSettings>({ apiKey, ...rest }: T) {
 export interface SettingsView {
   ssh: SettingsMap["ssh"];
   monitor: SettingsMap["monitor"];
-  agent: ProviderView & { maxSteps: number };
+  agent: ProviderView & { maxSteps: number; wakeMinutes: number };
   agentBackup: ProviderView;
 }
 

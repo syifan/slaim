@@ -54,7 +54,7 @@ describe("admin settings", () => {
     expect((await c.api("admin", "GET", SETTINGS)).body).toEqual({
       ssh: { user: "slaim", workDir: "slaim", extraArgs: [] },
       monitor: { pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 5 },
-      agent: { provider: "openai", maxSteps: 20, apiKeySet: false, apiKeyHint: null },
+      agent: { provider: "openai", maxSteps: 20, wakeMinutes: 10, apiKeySet: false, apiKeyHint: null },
       agentBackup: { provider: "openai", apiKeySet: false, apiKeyHint: null },
     });
     const put = (section: string, body: unknown) => c.api("admin", "PUT", `${SETTINGS}/${section}`, body);
@@ -74,9 +74,13 @@ describe("admin settings", () => {
       ["agent", { provider: "anthropic" }], // needs a model
       ["agent", { baseURL: "not a url" }],
       ["agent", { maxSteps: 0 }],
+      ["agent", { wakeMinutes: 0.5 }],
+      ["agent", { wakeMinutes: 1441 }],
+      ["agent", { wakeMinutes: "10" }],
       ["agent", { apiKey: "" }],
       ["agentBackup", { provider: "anthropic" }],
       ["agentBackup", { maxSteps: 5 }], // a setting of the agent, not of a provider
+      ["agentBackup", { wakeMinutes: 5 }],
       ["monitor", "not an object"],
     ] as const) {
       expect((await put(section, body)).status, JSON.stringify(body)).toBe(400);
@@ -101,7 +105,7 @@ describe("the policy agent's API key", () => {
   it("is never returned: only whether it is set and how it ends", async () => {
     const c = testCluster();
     const saved = await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: KEY });
-    expect(saved.body.agent).toEqual({ provider: "openai", maxSteps: 20, apiKeySet: true, apiKeyHint: "****abcd" });
+    expect(saved.body.agent).toEqual({ provider: "openai", maxSteps: 20, wakeMinutes: 10, apiKeySet: true, apiKeyHint: "****abcd" });
     for (const [user, path] of [["admin", SETTINGS], ["admin", "/api/admin/audit"], ["alice", "/api/info"], ["alice", "/api/params"]] as const) {
       expect(JSON.stringify((await c.api(user, "GET", path)).body)).not.toContain(KEY);
     }

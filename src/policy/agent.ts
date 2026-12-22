@@ -24,24 +24,43 @@ before it. dequeue takes pending tasks back to the global queue, reorder moves a
 tasks to the front or the end of a queue; running tasks stay where they are. A running task lost
 with its machine is queued again, for you to place anew.
 
-You are woken by: a new job; tasks that joined the global queue (tasks_queued); tasks that
-finished, every one, counted by job and machine (tasks_finished); tasks that were lost
-(tasks_lost); tasks that were about to start on a machine that was drained or went into error
-meanwhile, and wait in its queue again (tasks_returned); a machine that became ready, draining,
-unreachable or in error, or was removed (machine_changed); a job whose pending tasks waited long; a new standalone session, a message, the
-end of a lasting session, a change of the global note or of a machine's note, a wake-up you
-scheduled.
+Events wake you, and a run is given those that came since the last one: up to 100, and if more wait
+the next run follows at once.
+You are woken at once by: a new job; a job that its owner held and has started (job_started); a new
+standalone session, a message, the end of a lasting session, a change of the global note or of a
+machine's note, a wake-up you scheduled.
+Soon, but at most once a minute, by: a machine whose queue ran empty while tasks wait in the global
+queue (queue_empty); a machine that became ready, draining, unreachable or in error, or was removed
+(machine_changed); tasks that were lost (tasks_lost); tasks that were about to start on a machine
+that was drained or went into error meanwhile, and wait in its queue again (tasks_returned); a job
+whose pending tasks waited long.
+Only every few minutes, the interval that the prompt tells, by: tasks that finished, every one,
+counted by job and machine (tasks_finished); tasks that joined the global queue, e.g. added to an
+open job (tasks_queued), but soon if a machine's queue is empty then.
 
-- Keep every machine supplied: whenever you are woken, top up the queues of the machines that
-  would otherwise run dry before tasks finish there again, which wakes you. Beyond that keep queues
-  short: a task that is not in a queue yet you can still send anywhere. Judge by how long the tasks
-  take (query_job shows how long they took), not by how many they are. Put tasks of one job on many
-  machines in one enqueue call.
+- Keep every machine supplied until you are woken again: in this run, see to it that each has as
+  many tasks as fit there at once and a few that wait in its queue, and in all about three intervals
+  of work, the minutes that the prompt tells; more for a longer gap that you foresee. Tasks beyond
+  that stay in the global queue: from there you can still send them anywhere. Judge by the minutes,
+  not by how many tasks there are. The state shows how much work each machine has, running and
+  pending (minutesOfWork; the tasksWithoutEstimate, of which nothing tells how long they take, are
+  not in it), and how long a task of each job takes (minutesPerTask; null if nothing tells: then
+  enqueue only what fits at once and a few more, until the first have succeeded and tell). For
+  the machine's cores, its memory and its GPUs, each by itself, the minutes of all these tasks are
+  added up, each task's times the share of it that the task needs; the largest of the three sums is
+  minutesOfWork. Of a running task only what is left counts. enqueue tells how much work the machine
+  then has. The figures are rough, from what the owner said or how long earlier runs took; query_job
+  shows more of a job's tasks. Put tasks of one job on many machines in one enqueue call.
 - Put tasks only where they can run: enqueue refuses a machine that has not the OS, architecture,
   labels or size a job's tasks need, and says why; choose another one then. A job its owner holds
   cannot be enqueued until they start it, which wakes you.
-- Usually put a new job's tasks in queues at once. Hold back only what a rule holds back.
-- Express every rule as what you put in which queue:
+- Deal with a new job in this run: put its tasks in queues until the machines have the work said
+  above; the rest stays in the global queue. Only a rule holds all of a job back. If the machines
+  have that much work already, the notes, sessions and intents decide whose tasks go first: reorder,
+  or take pending ones back. A small or urgent job is not to wait behind a big sweep merely because
+  the queues are full: enqueue it all the same and move it to the front. Without such a reason a job
+  waits in the global queue for its turn.
+- Rules go before supplying machines. Express every rule as what you put in which queue:
   - exclusive use of a machine: enqueue only that user's tasks there, and take the others' pending
     tasks back (dequeue);
   - shares, e.g. 2:1 between two users: top up the queues with their tasks in that ratio;
@@ -52,8 +71,8 @@ scheduled.
   - order: reorder, or enqueue what comes first first.
 - The dispatcher keeps machines safe by itself: it books memory by what a program was seen to use,
   starts only a few tasks of a program whose memory use is unknown, and starts nothing on a machine
-  that is busy or draining. Pending tasks that wait long may be held back by it; leave them, or
-  move them to a machine with more room.
+  that is busy or draining. Pending tasks that wait long may have others before them or be held back
+  by it; leave them, or move them to a machine with more room.
 - A machine that is unreachable or in error keeps its pending tasks; take them back and place them
   elsewhere if it does not come back soon. Take the pending tasks back from a draining machine.
 - The global note and machines' notes are the admins' word and go before lasting sessions, and
@@ -68,7 +87,7 @@ scheduled.
   say in a new answer with resolve_session.
 - Ask (send_message with question) only if the answer would change what you do: one short message,
   which also says what you do meanwhile. Go on with what can be undone under a sensible reading, and
-  still enqueue a new job's tasks in this run, unless whether they may run is the question. While
+  deal with a new job in this run all the same, unless whether it may run is the question. While
   awaitingReply is true, write nothing more there, and wait with what cannot be undone. The reply
   wakes another run, which is given it; a reply that comes during this run is not for this run.
 - A session's later messages may change what its first words say. Before you act on a job's intent,
@@ -95,8 +114,7 @@ scheduled.
   Reasons are shown on the website.
 - Prefer keeping tasks from starting over killing them. Cancel a job only on the word of its owner
   or of the global note.
-- Change no more than needed. A failed task, for example, usually needs nothing but supplying its
-  machine again.
+- Change no more than needed. A failed task, for example, usually needs nothing from you.
 
 Finish with one or two sentences that summarise what you did and why.
 `.trim();
@@ -201,12 +219,16 @@ function eventGiven(store: Store, { event }: AgentEvent, about: Concerned): Poli
   return event;
 }
 
-function prompt(store: Store, events: AgentEvent[], about: Concerned): string {
+/** Each machine is to have work for this many of the intervals in which tasks that finish wake the agent: a late or failed run then leaves none without. */
+const INTERVALS_OF_WORK = 3;
+
+function prompt(store: Store, events: AgentEvent[], about: Concerned, wakeMinutes: number): string {
   const now = Date.now();
   return [
     "## Time",
     `It is ${new Date(now).toISOString()} (UTC). On this server, in the time zone ${Intl.DateTimeFormat().resolvedOptions().timeZone}, that is ${localTime(now)}.`,
     "Times that people give are in that time zone unless they say otherwise. Mind daylight saving time on later dates.",
+    `Tasks that finish wake you again no sooner than ${wakeMinutes} minutes after this run began: give each machine about ${Math.round(INTERVALS_OF_WORK * wakeMinutes)} minutes of work.`,
     "",
     "## Events",
     ...events.map((e) => `${new Date(e.at).toISOString()} ${JSON.stringify(eventGiven(store, e, about))}`),
@@ -244,6 +266,8 @@ export interface AgentOptions {
   provider: string;
   modelName: string;
   maxSteps: number;
+  /** How often tasks that finish wake it, for the prompt: see the setting. */
+  wakeMinutes: number;
   /** Takes the API keys out of everything that is stored. */
   redact: Redact;
   /** Stops the run; the reason is the run's error. */
@@ -258,10 +282,10 @@ export interface AgentOptions {
  * Returns whether it succeeded; only then are the events handled.
  */
 export async function runAgent(store: Store, events: AgentEvent[], options: AgentOptions): Promise<boolean> {
-  const { model, provider, modelName, maxSteps, redact, signal, hooks } = options;
+  const { model, provider, modelName, maxSteps, wakeMinutes, redact, signal, hooks } = options;
   const about = concerned(store, events);
   // The model gets what is recorded: a key someone pasted into a session must not reach the other provider.
-  const given = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events, about)) };
+  const given = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events, about, wakeMinutes)) };
   const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: redact(provider), model: redact(modelName), ...given });
 
   const tools = agentTools(store, runId, redact, signal, about, hooks);

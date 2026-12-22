@@ -14,6 +14,7 @@ import { SshExecutor } from "../../src/executor/ssh.ts";
 import { PULL_AND_RUN_EXAMPLE } from "../../src/instructions.ts";
 import { ensureHeadKey } from "../../src/keys.ts";
 import { matches } from "../../src/scheduler.ts";
+import { NO_GAPS } from "../helpers.ts";
 import { call, say } from "../model.ts";
 
 /**
@@ -84,6 +85,7 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
       executor,
       headPublicKey: key.publicKey,
       agentModel: () => model,
+      agentGaps: () => NO_GAPS,
     });
     store = slaim.store;
     slaim.settings.update("monitor", { pollIntervalSeconds: 0.5, unreachableAfterPolls: 2 }, "admin");

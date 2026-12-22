@@ -6,8 +6,9 @@
  *
  * Reports p50, p95 and the slowest of each call; the goal is a p95 under
  * 200 ms. Also times one pass of the dispatcher over the machines' queues,
- * which is not a page's call but runs on every monitor tick, and the policy
- * agent's queue operations on the 100,000-task job. Not part of `npm test`.
+ * which is not a page's call but runs on every monitor tick, the state that
+ * the policy agent is given in each run, and its queue operations on the
+ * 100,000-task job. Not part of `npm test`.
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -20,7 +21,8 @@ import { createSlaim } from "../src/app.ts";
 import { parseConfig } from "../src/config.ts";
 import { schedulerInput } from "../src/dispatcher.ts";
 import { FakeExecutor } from "../src/executor/fake.ts";
-import { agentTools, concernedWith } from "../src/policy/tools.ts";
+import { agentTools, concernedWith, snapshot } from "../src/policy/tools.ts";
+import { work } from "../src/policy/work.ts";
 import { fingerprint, schedule } from "../src/scheduler.ts";
 import { machineViews } from "../src/views.ts";
 import { seed } from "./seed.ts";
@@ -139,6 +141,10 @@ console.log(
     `one pass ${scheduleMs.toFixed(0)} ms (${placements.length} placements); of the reading, memory history ${historyMs.toFixed(0)} ms ` +
     `(${history.programs.sameJob.size.toLocaleString()} programs and ${history.commands.sameJob.size.toLocaleString()} exact commands with a peak in their job). Machine views ${viewsMs.toFixed(0)} ms.`,
 );
+
+const [, snapshotMs] = time(() => snapshot(slaim.store));
+const [, workMs] = time(() => work(slaim.store));
+console.log(`The state that the policy agent is given, once per run: ${snapshotMs.toFixed(0)} ms; of that, how much work each machine has ${workMs.toFixed(0)} ms.`);
 
 // The policy agent's queue operations, each one statement or transaction, on the big job.
 const fit = { cores: 256, memoryMb: 1_048_576, gpus: 0, diskMb: 1e9 };

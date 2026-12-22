@@ -5,6 +5,7 @@ import { WEEKDAYS, headTimeZone, isTimeOfDay, nextDue, type Repeat } from "../re
 import { matches } from "../scheduler.ts";
 import { cancelJob, type PolicyEvent } from "./events.ts";
 import type { Redact } from "./redact.ts";
+import { minutes, work, type Work } from "./work.ts";
 
 const reason = z.string().min(1).describe("Why you make this change. Shown to users and admins.");
 const time = z.iso.datetime({ offset: true });
@@ -76,8 +77,21 @@ const SHOWN_PLACES = 5;
 /** What a list leaves out: how many of them, with how many tasks. */
 const others = (rest: { tasks: number }[]) => ({ count: rest.length, tasks: rest.reduce((n, r) => n + r.tasks, 0) });
 
+/** How much work a machine has, running and pending, as the agent is told it. */
+const workState = (w: Work | undefined) => ({
+  minutesOfWork: w?.minutes ?? 0,
+  /** Not counted in the minutes. */
+  ...(w?.tasksWithoutEstimate ? { tasksWithoutEstimate: w.tasksWithoutEstimate } : {}),
+});
+
+/** How long a task of the job can be expected to take, by those that would be enqueued next; null if nothing tells. */
+const minutesPerTask = (store: Store, jobId: number): number | null => {
+  const ms = store.typicalDuration(jobId);
+  return ms === null ? null : minutes(ms);
+};
+
 /** A job as the agent sees it, without what was said about it. */
-const jobState = (j: JobSummary) => ({
+const jobState = (store: Store, j: JobSummary) => ({
   id: j.id,
   user: j.user,
   name: j.name,
@@ -92,6 +106,7 @@ const jobState = (j: JobSummary) => ({
   ...(j.pendingOn.length ? { pendingOn: Object.fromEntries(j.pendingOn.slice(0, SHOWN_PLACES).map((p) => [p.machine, p.tasks])) } : {}),
   ...(j.pendingOn.length > SHOWN_PLACES ? { pendingOnOtherMachines: others(j.pendingOn.slice(SHOWN_PLACES)) } : {}),
   perTask: j.taskResources,
+  minutesPerTask: minutesPerTask(store, j.id),
   constraints: { os: j.os, arch: j.arch, labels: j.labels },
   submittedAt: iso(j.createdAt),
   /** In its session, the intent among them. */
@@ -100,9 +115,9 @@ const jobState = (j: JobSummary) => ({
 });
 
 /** A job as the agent sees it in lists: with its intent. If that is all that was said about it, its session is added to `shown`. */
-const listedJob = (j: JobSummary, shown?: Set<number>) => {
+const listedJob = (store: Store, j: JobSummary, shown?: Set<number>) => {
   if (j.messages === (j.intent ? 1 : 0)) shown?.add(j.sessionId);
-  return { ...jobState(j), intent: j.intent };
+  return { ...jobState(store, j), intent: j.intent };
 };
 
 /** The state lists this many unfinished jobs, the newest, besides those that are asked for; `list_jobs` as many at a time. */
@@ -144,8 +159,8 @@ export function stepEnded(about: Concerned): void {
 
 /** A job that the events are about, as the agent sees it: with its session, which its intent opens. */
 function concernedJob(store: Store, j: JobSummary, about: Concerned) {
-  if (!about.jobs.get(j.id)) return { ...jobState(j), ...conversation(store, j.sessionId, j.messages, about.messages, about.shown) };
-  return { ...jobState(j), name: LEFT_OUT, intent: LEFT_OUT };
+  if (!about.jobs.get(j.id)) return { ...jobState(store, j), ...conversation(store, j.sessionId, j.messages, about.messages, about.shown) };
+  return { ...jobState(store, j), name: LEFT_OUT, intent: LEFT_OUT };
 }
 
 /** What tasks of a job may use of a machine at most: its size with its caps, and its free disk of the moment. */
@@ -176,6 +191,7 @@ function mismatch(m: Machine, j: Pick<JobSummary, "os" | "arch" | "labels">): st
 export function snapshot(store: Store, about: Concerned = concernedWith()) {
   const running = store.runningTasks();
   const queues = store.queues();
+  const has = work(store);
   const jobs = new Map(store.listJobs({ state: "unfinished", limit: LISTED_JOBS }).map((j) => [j.id, j]));
   for (const id of about.jobs.keys()) {
     const job = jobs.get(id) ?? store.getJobSummary(id);
@@ -217,6 +233,7 @@ export function snapshot(store: Store, about: Concerned = concernedWith()) {
         runningTasks: here.length,
         coresInUse: here.reduce((n, t) => n + t.cores, 0),
         measuredLoad: m.load1,
+        ...workState(has.get(m.name)),
         /** Its pending tasks, by job, the job first that has waited longest; query_machine shows them in their order. */
         queue: queue
           ? {
@@ -232,7 +249,7 @@ export function snapshot(store: Store, about: Concerned = concernedWith()) {
     unfinishedJobs,
     unfinishedJobsNotListed: unfinishedJobs - [...jobs.values()].filter((j) => UNFINISHED_STATES.includes(j.state)).length,
     /** The newest of them, if there are many, and those that the events are about, finished or not. */
-    activeJobs: [...jobs.values()].map((j) => (about.jobs.has(j.id) ? concernedJob(store, j, about) : listedJob(j, about.shown))),
+    activeJobs: [...jobs.values()].map((j) => (about.jobs.has(j.id) ? concernedJob(store, j, about) : listedJob(store, j, about.shown))),
     users: store.listUsers().map((u) => ({ login: u.login, isAdmin: u.isAdmin })),
     /** Standalone ones: the newest, if there are many, and those that the events are about. */
     openSessions: [...open.values()].map((s) => sessionState(store, s, about)),
@@ -445,7 +462,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       execute: async ({ user, afterId = 0 }) => ({
         /** On all pages together. */
         total: store.countJobs({ state: "unfinished", user }),
-        jobs: store.unfinishedJobsAfter(afterId, user, LISTED_JOBS).map((j) => listedJob(j, about.queried)),
+        jobs: store.unfinishedJobsAfter(afterId, user, LISTED_JOBS).map((j) => listedJob(store, j, about.queried)),
       }),
     }),
     query_job: tool({
@@ -470,6 +487,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           memoryMb: t.memoryMb,
           gpus: t.gpus,
           diskMb: t.diskMb,
+          ...(t.estimateMinutes === null ? {} : { estimateMinutes: t.estimateMinutes }),
           exitCode: t.exitCode,
           peakMemoryMb: t.peakMemoryMb,
           ...(t.startedAt === null ? {} : t.finishedAt !== null ? { durationMs: t.finishedAt - t.startedAt } : t.state === "running" ? { runningForMs: now - t.startedAt } : {}),
@@ -529,7 +547,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     }),
     enqueue: tool({
       description:
-        "Put queued tasks in machines' queues; the dispatcher starts the tasks in a machine's queue in its order as soon as they fit there, and one that fits now goes before one ahead of it that does not. Each entry takes up to count of a job's queued tasks, in submission order (within firstIndex to lastIndex, if given), to the end of the machine's queue. An entry is refused if the job's tasks could never run on the machine: another OS, architecture or labels, or more cores, memory or GPUs than it has (its caps included); then pick another machine. Tasks that only do not fit at the moment are taken and wait, also for free disk, which counts only when a task starts. Not for a job its owner holds.",
+        "Put queued tasks in machines' queues; the dispatcher starts the tasks in a machine's queue in its order as soon as they fit there, and one that fits now goes before one ahead of it that does not. Each entry takes up to count of a job's queued tasks, in submission order (within firstIndex to lastIndex, if given), to the end of the machine's queue. An entry is refused if the job's tasks could never run on the machine: another OS, architecture or labels, or more cores, memory or GPUs than it has (its caps included); then pick another machine. Tasks that only do not fit at the moment are taken and wait, also for free disk, which counts only when a task starts. Not for a job its owner holds. The answer also tells how much work each machine that got tasks now has (machines), as the state does.",
       inputSchema: z.object({
         entries: z
           .array(
@@ -583,7 +601,10 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           // Entries that went in hold, also if a later one failed: the dispatcher is to start what fits of them.
           if (results.some((r) => r.ok)) hooks.queuesChanged();
         }
-        return { ok: results.every((r) => r.ok), results };
+        // After all entries, as several may be for one machine.
+        const got = new Set(results.flatMap((r) => (r.ok ? [r.machine] : [])));
+        const has = got.size > 0 ? work(store) : undefined;
+        return { ok: results.every((r) => r.ok), results, ...(has && { machines: [...got].map((machine) => ({ machine, ...workState(has.get(machine)) })) }) };
       },
     }),
     dequeue: tool({
@@ -676,8 +697,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           // What the run that answered it was given, the answer has taken into account.
           if ("messageId" in because && store.wasRead(store.getMessage(because.messageId)!, session.runId!)) return `message ${because.messageId} is from before your answer`;
           store.endSession(sessionId, "ended", reason);
-          // The engine looks for new events after each run.
-          store.addAgentEvent({ type: "session_ended", sessionId, user: session.user });
+          hooks.emit({ type: "session_ended", sessionId, user: session.user });
           return { sessionId, because };
         }),
     }),

@@ -7,13 +7,20 @@ import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, ty
 
 /**
  * Raise this with a change of SCHEMA that a database made before it does not
- * get, or that the slaim from before could not work with: there are no
- * migrations, so a database of another version is refused. A new table alone
- * is no such change: it is made when the database is next opened, and the
- * slaim from before leaves it alone. The version is kept in the file as
- * SQLite's `user_version`, which is 0 in those from before versions were counted.
+ * get, or that the slaim from before could not work with: a database of
+ * another version is refused, but for the one that FROM_BEFORE converts. A
+ * new table or index alone is no such change: it is made when the database is
+ * next opened, and the slaim from before leaves it alone. The version is kept
+ * in the file as SQLite's `user_version`, which is 0 in those from before
+ * versions were counted.
  */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
+
+/** Makes a database of the version before this one what SCHEMA says of the tables it has; all rows stay. */
+const FROM_BEFORE = `
+ALTER TABLE jobs ADD COLUMN defaultEstimateMinutes REAL;
+ALTER TABLE tasks ADD COLUMN estimateMinutes REAL;
+`;
 
 /**
  * SQLite schema and data access. Column names are camelCase so rows map
@@ -63,6 +70,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   cancelled INTEGER NOT NULL DEFAULT 0,
   acceptsTasks INTEGER NOT NULL DEFAULT 0, -- submitted as open, and neither closed nor cancelled since
   defaultResources TEXT NOT NULL,  -- JSON; what its tasks declare unless they say otherwise
+  defaultEstimateMinutes REAL,     -- the same for estimateMinutes; null: none
   waitingSince INTEGER NOT NULL,   -- when it last began to have pending tasks, or last had one started if that is later
   longWaitNotifiedAt INTEGER,
   createdAt INTEGER NOT NULL
@@ -84,6 +92,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   command TEXT NOT NULL,
   env TEXT NOT NULL DEFAULT '{}',
   cores REAL NOT NULL, memoryMb REAL NOT NULL, gpus INTEGER NOT NULL, diskMb REAL NOT NULL,
+  estimateMinutes REAL,            -- how long it takes, as its owner expects; null: not said
   fingerprint TEXT NOT NULL,       -- names the program, whatever its argument values
   commandKey TEXT NOT NULL,        -- names the exact command and environment
   state TEXT NOT NULL DEFAULT 'queued', -- see TaskState
@@ -113,6 +122,8 @@ CREATE INDEX IF NOT EXISTS tasks_fingerprint ON tasks(fingerprint, finishedAt);
 -- The peaks of exact commands that ran to the end (Store.commandPeaks).
 CREATE INDEX IF NOT EXISTS tasks_completed_command ON tasks(commandKey, finishedAt, jobId, state, peakMemoryMb)
   WHERE state = 'succeeded' AND peakMemoryMb > 0;
+-- How long they took, also those too short for a peak (Store.expected); apart from the above, so that looking for a peak need not pass over many without one.
+CREATE INDEX IF NOT EXISTS tasks_succeeded_command ON tasks(commandKey, finishedAt, startedAt) WHERE state = 'succeeded';
 CREATE TABLE IF NOT EXISTS queue_ends (  -- the lowest and highest positions handed out so far in each machine's queue: new ones go beyond, so none is handed out twice
   machine TEXT PRIMARY KEY,
   first INTEGER NOT NULL DEFAULT 1,
@@ -320,6 +331,8 @@ export interface Job {
   acceptsTasks: boolean;
   /** For its tasks that do not say otherwise, also those added later. */
   defaultResources: Partial<Resources>;
+  /** The same for a task's `estimateMinutes`. */
+  defaultEstimateMinutes: number | null;
   /** When the job last began to have pending tasks, or last had one started if that is later. */
   waitingSince: number;
   longWaitNotifiedAt: number | null;
@@ -370,6 +383,8 @@ export interface Task extends Resources {
   idx: number;
   command: string;
   env: Record<string, string>;
+  /** How long it takes, as its owner expects; null if they did not say. It limits nothing. */
+  estimateMinutes: number | null;
   /** Names the program: tasks that differ only in argument values share it. */
   fingerprint: string;
   /** Names the exact command and environment (see `commandKey`). */
@@ -610,12 +625,16 @@ export interface NewJob {
   acceptsTasks?: boolean;
   /** Kept for tasks added later; `tasks` have them filled in already. */
   defaultResources?: Partial<Resources>;
+  /** Likewise. */
+  defaultEstimateMinutes?: number | null;
   tasks: NewTask[];
 }
 
 export interface NewTask extends Resources {
   command: string;
   env: Record<string, string>;
+  /** How long it takes, as its owner expects (default: not said). */
+  estimateMinutes?: number | null;
   fingerprint: string;
 }
 
@@ -781,8 +800,12 @@ export function commandKey(command: string, env: Record<string, string>): string
  * Of tasks as a client sends them, before the job's defaults are filled in:
  * equal for the same tasks in the same order, however the JSON is written.
  */
-export function contentHash(tasks: { command: string; env: Record<string, string>; resources: Partial<Resources> }[]): string {
-  const content = tasks.map(({ command, env, resources: r }) => [command, sortedEnv(env), r.cores, r.memoryMb, r.gpus, r.diskMb]);
+export function contentHash(tasks: { command: string; env: Record<string, string>; resources: Partial<Resources>; estimateMinutes?: number | undefined }[]): string {
+  const content = tasks.map(({ command, env, resources: r, estimateMinutes }) => [
+    command, sortedEnv(env), r.cores, r.memoryMb, r.gpus, r.diskMb,
+    // Only if given: a batch from before there were estimates keeps its hash.
+    ...(estimateMinutes === undefined ? [] : [estimateMinutes]),
+  ]);
   return createHash("sha256").update(JSON.stringify(content)).digest("base64url");
 }
 
@@ -884,6 +907,18 @@ const SESSION_COLUMNS = `sessions.*, jobs.id AS jobId, coalesce((SELECT text FRO
 /** A job's intent, read from `jobs`. */
 const JOB_INTENT = opening("jobs.sessionId");
 
+/** How long a program's tasks take is judged by this many of its last runs. */
+const RECENT_RUNS = 20;
+/** And how long a job's tasks take by this many of them. */
+const TYPICAL_OF = 20;
+
+/** The middle one, or the mean of the two in the middle; null of nothing. */
+function median(values: number[]): number | null {
+  const sorted = [...values].sort((a, b) => a - b);
+  const half = sorted.length / 2;
+  return sorted.length === 0 ? null : (sorted[Math.ceil(half) - 1]! + sorted[Math.floor(half)]!) / 2;
+}
+
 /** `text` for a LIKE pattern that matches it anywhere. */
 const contains = (text: string) => `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 
@@ -924,23 +959,25 @@ function resourceRange(rows: TasksInState[]): ResourceRange | null {
 export class SchemaVersionError extends Error {}
 
 /**
- * Refuses a database with another schema than this version's; a missing or
- * empty one passes. Reads only: opened for writing, SQLite might already
- * change the file, by moving what is left in its write-ahead log into it.
+ * Refuses a database that is neither of this version nor of the one before;
+ * a missing or empty one passes. Returns whether it is of the one before.
+ * Reads only: opened for writing, SQLite might already change the file, by
+ * moving what is left in its write-ahead log into it.
  */
-function checkSchemaVersion(path: string): void {
-  if (!existsSync(path)) return;
+function isFromBefore(path: string): boolean {
+  if (!existsSync(path)) return false;
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     const { version, tables } = db
       .prepare("SELECT (SELECT user_version FROM pragma_user_version) AS version, (SELECT count(*) FROM sqlite_master) AS tables")
       .get() as { version: number; tables: number };
-    if (tables > 0 && version !== SCHEMA_VERSION) {
+    if (tables > 0 && version !== SCHEMA_VERSION && version !== SCHEMA_VERSION - 1) {
       throw new SchemaVersionError(
         `${path} was made by another version of slaim (its schema is version ${version}, this slaim needs ${SCHEMA_VERSION}), and slaim cannot convert it. ` +
           "Start slaim with a new data directory. The old one was not changed and still works with the version that made it.",
       );
     }
+    return tables > 0 && version !== SCHEMA_VERSION;
   } finally {
     db.close();
   }
@@ -949,15 +986,15 @@ function checkSchemaVersion(path: string): void {
 export class Store {
   private db: DatabaseSync;
 
-  /** Throws a `SchemaVersionError` for a database with another schema. */
+  /** Converts a database of the version before in place; throws a `SchemaVersionError` for any other version. */
   constructor(path: string) {
-    checkSchemaVersion(path);
+    const fromBefore = isFromBefore(path);
     this.db = new DatabaseSync(path);
     // The settings hold the policy agent's API key: the file is for the head's account only.
     chmodSync(path, 0o600);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
-    // Together, so that a head stopped in between leaves no tables without their version.
-    this.transaction(() => this.db.exec(`${SCHEMA}; PRAGMA user_version = ${SCHEMA_VERSION};`));
+    // Together, so that a head stopped in between leaves no tables without their version, nor a database half converted.
+    this.transaction(() => this.db.exec(`${fromBefore ? FROM_BEFORE : ""}${SCHEMA}; PRAGMA user_version = ${SCHEMA_VERSION};`));
   }
 
   close(): void {
@@ -1170,10 +1207,10 @@ export class Store {
       const sessionId = this.run("INSERT INTO sessions (user, createdAt) VALUES (?, ?)", j.user, now).id;
       if (j.intent) this.opens(sessionId, { author: j.user, token: j.tokenName ?? null, text: j.intent });
       const jobId = this.run(
-        `INSERT INTO jobs (user, name, sessionId, os, arch, labels, token, held, acceptsTasks, defaultResources, waitingSince, createdAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO jobs (user, name, sessionId, os, arch, labels, token, held, acceptsTasks, defaultResources, defaultEstimateMinutes, waitingSince, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         j.user, j.name, sessionId, j.os, j.arch,
-        JSON.stringify(j.labels), j.token, j.held ? 1 : 0, j.acceptsTasks ? 1 : 0, JSON.stringify(j.defaultResources ?? {}), now, now,
+        JSON.stringify(j.labels), j.token, j.held ? 1 : 0, j.acceptsTasks ? 1 : 0, JSON.stringify(j.defaultResources ?? {}), j.defaultEstimateMinutes ?? null, now, now,
       ).id;
       this.insertTasks(jobId, 0, j.tasks);
       return jobId;
@@ -1182,10 +1219,10 @@ export class Store {
 
   private insertTasks(jobId: number, firstIndex: number, tasks: NewTask[]): void {
     const insert = this.prepare(
-      "INSERT INTO tasks (jobId, idx, command, env, cores, memoryMb, gpus, diskMb, fingerprint, commandKey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO tasks (jobId, idx, command, env, cores, memoryMb, gpus, diskMb, estimateMinutes, fingerprint, commandKey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
     tasks.forEach((t, i) =>
-      insert.run(jobId, firstIndex + i, t.command, JSON.stringify(t.env), t.cores, t.memoryMb, t.gpus, t.diskMb, t.fingerprint, commandKey(t.command, t.env)));
+      insert.run(jobId, firstIndex + i, t.command, JSON.stringify(t.env), t.cores, t.memoryMb, t.gpus, t.diskMb, t.estimateMinutes ?? null, t.fingerprint, commandKey(t.command, t.env)));
   }
 
   /**
@@ -1196,7 +1233,7 @@ export class Store {
    * is to be added does `complete` fill in the job's defaults; if it throws,
    * nothing is added.
    */
-  appendTasks(jobId: number, batchId: string, hash: string, complete: (defaults: Partial<Resources>) => NewTask[]): AppendResult {
+  appendTasks(jobId: number, batchId: string, hash: string, complete: (job: Job) => NewTask[]): AppendResult {
     return this.transaction(() => {
       const known = this.get<Batch & { contentHash: string }>(
         "SELECT batchId, firstIndex, count, contentHash FROM batches WHERE jobId = ? AND batchId = ?", jobId, batchId,
@@ -1208,7 +1245,7 @@ export class Store {
       const job = this.getJob(jobId);
       if (!job?.acceptsTasks) return { outcome: "refused" };
 
-      const tasks = complete(job.defaultResources);
+      const tasks = complete(job);
       const now = Date.now();
       // Tasks are never removed, so their number is the next index.
       const batch: Batch = { batchId, firstIndex: this.countTasks({ jobId }), count: tasks.length };
@@ -1523,6 +1560,81 @@ export class Store {
        GROUP BY fingerprint ORDER BY succeeded DESC, fingerprint LIMIT ?`,
       jobId, limit,
     );
+  }
+
+  /**
+   * How long pending and running tasks can be expected to take, start to
+   * end, by task id: in ms, null if nothing tells.
+   */
+  expectedDurations(): Map<number, number | null> {
+    return this.expected("state IN ('pending', 'running')");
+  }
+
+  /**
+   * How long a task of the job can be expected to take, in ms: the median of
+   * those the agent would get next from the global queue, or of those in
+   * machines' queues or running if none is left there. Only of the first few,
+   * and of those for which something tells; null if there is none.
+   */
+  typicalDuration(jobId: number): number | null {
+    const some = (states: string, order: string) =>
+      this.expected(`id IN (SELECT id FROM tasks WHERE jobId = ? AND state IN (${states}) ${order} LIMIT ${TYPICAL_OF})`, jobId);
+    const next = some("'queued'", "ORDER BY idx");
+    const tasks = next.size > 0 ? next : some("'pending', 'running'", "");
+    return median([...tasks.values()].filter((ms) => ms !== null));
+  }
+
+  /**
+   * What tells how long a task takes, the first of these that there is: what
+   * its owner said, who knows what its arguments mean; the last run of the
+   * exact command that succeeded; the median of the program's last runs that
+   * succeeded, with whatever arguments and in whichever job. `which` is a
+   * condition on tasks.
+   */
+  private expected(which: string, ...args: SQLInputValue[]): Map<number, number | null> {
+    // Each program's and command's runs are looked up through an index, as for their memory (see programMemory and commandPeaks).
+    const runs = new Map<string, number[]>();
+    for (const { fingerprint, ms } of this.all<{ fingerprint: string; ms: number }>(
+      `SELECT p.fingerprint, t.finishedAt - t.startedAt AS ms
+       FROM (SELECT DISTINCT fingerprint FROM tasks WHERE estimateMinutes IS NULL AND ${which}) p CROSS JOIN tasks t ON t.id IN (
+         SELECT id FROM tasks WHERE fingerprint = p.fingerprint AND state = 'succeeded' AND startedAt IS NOT NULL AND finishedAt IS NOT NULL
+         ORDER BY finishedAt DESC LIMIT ${RECENT_RUNS}
+       )`,
+      ...args,
+    )) {
+      const of = runs.get(fingerprint);
+      if (of) of.push(ms);
+      else runs.set(fingerprint, [ms]);
+    }
+    const programs = new Map([...runs].map(([fingerprint, ms]) => [fingerprint, median(ms)]));
+    return new Map(
+      this.all<{ id: number; fingerprint: string; declaredMs: number | null; commandMs: number | null }>(
+        `SELECT id, fingerprint, estimateMinutes * 60000 AS declaredMs, CASE WHEN estimateMinutes IS NULL THEN (
+           SELECT finishedAt - startedAt FROM tasks INDEXED BY tasks_succeeded_command
+           WHERE commandKey = l.commandKey AND state = 'succeeded' AND startedAt IS NOT NULL AND finishedAt IS NOT NULL ORDER BY finishedAt DESC LIMIT 1
+         ) END AS commandMs
+         FROM tasks l WHERE ${which}`,
+        ...args,
+      ).map((t) => [t.id, t.declaredMs ?? t.commandMs ?? programs.get(t.fingerprint) ?? null]),
+    );
+  }
+
+  /** Whether nothing waits in a machine's queue. */
+  queueIsEmpty(machine: string): boolean {
+    return !this.get("SELECT 1 FROM tasks WHERE machine = ? AND state = 'pending' LIMIT 1", machine);
+  }
+
+  /** Whether nothing waits in the queue of some machine that takes tasks: it is ready and not draining. */
+  someQueueIsEmpty(): boolean {
+    return !!this.get(
+      `SELECT 1 FROM machines m WHERE status = 'ready' AND draining = 0
+         AND NOT EXISTS (SELECT 1 FROM tasks WHERE machine = m.name AND state = 'pending') LIMIT 1`,
+    );
+  }
+
+  /** Whether tasks wait in the global queue that may be put in a machine's queue: of a job that its owner does not hold. */
+  hasQueuedTasks(): boolean {
+    return !!this.get("SELECT 1 FROM jobs WHERE held = 0 AND EXISTS (SELECT 1 FROM tasks WHERE jobId = jobs.id AND state = 'queued') LIMIT 1");
   }
 
   /** How many queued tasks of a job, within the range of indices, declare more than `fit` allows. */

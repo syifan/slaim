@@ -11,7 +11,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 const defaults = (): Settings => ({
   ssh: { user: "slaim", workDir: "slaim", extraArgs: [] },
   monitor: { pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 5 },
-  agent: { provider: "openai", maxSteps: 20, apiKeySet: false, apiKeyHint: null },
+  agent: { provider: "openai", maxSteps: 20, wakeMinutes: 10, apiKeySet: false, apiKeyHint: null },
   agentBackup: { provider: "openai", apiKeySet: false, apiKeyHint: null },
 });
 
@@ -63,7 +63,7 @@ test("the policy agent's key is written, never shown, and can be removed", async
   await userEvent.type((await form("Model")).getByLabelText("API key"), "sk-secret-key-wxyz");
   await userEvent.click((await form("Model")).getByRole("button", { name: "Save" }));
   expect(await screen.findByText("The agent is on. API key: ****wxyz")).toBeTruthy();
-  expect(writes).toEqual([{ path: "PUT /api/admin/settings/agent", body: { provider: "openai", model: "some-model", baseURL: null, maxSteps: 20, apiKey: "sk-secret-key-wxyz" } }]);
+  expect(writes).toEqual([{ path: "PUT /api/admin/settings/agent", body: { provider: "openai", model: "some-model", baseURL: null, maxSteps: 20, wakeMinutes: 10, apiKey: "sk-secret-key-wxyz" } }]);
   // The form starts over from the server's answer: the key is gone from the page.
   await waitFor(async () => expect(((await form("Model")).getByLabelText("API key") as HTMLInputElement).value).toBe(""));
   expect(document.body.innerHTML).not.toContain("sk-secret-key-wxyz");
@@ -72,7 +72,7 @@ test("the policy agent's key is written, never shown, and can be removed", async
   await userEvent.selectOptions((await form("Model")).getByLabelText("Provider"), "anthropic");
   await userEvent.click((await form("Model")).getByRole("button", { name: "Save" }));
   await waitFor(() => expect(writes).toHaveLength(2));
-  expect(writes[1]!.body).toEqual({ provider: "anthropic", model: "some-model", baseURL: null, maxSteps: 20 });
+  expect(writes[1]!.body).toEqual({ provider: "anthropic", model: "some-model", baseURL: null, maxSteps: 20, wakeMinutes: 10 });
 
   await userEvent.click((await form("Model")).getByRole("button", { name: "Remove key" }));
   const dialog = within(await screen.findByRole("dialog"));
@@ -103,7 +103,21 @@ test("a saved key leaves the page even when nothing the server returns has chang
   await userEvent.type((await form("Model")).getByLabelText("Model"), "some-model");
   await userEvent.click((await form("Model")).getByRole("button", { name: "Save" }));
   await waitFor(() => expect(writes).toHaveLength(3));
-  expect(writes[2]!.body).toEqual({ provider: "openai", model: "some-model", baseURL: null, maxSteps: 20 });
+  expect(writes[2]!.body).toEqual({ provider: "openai", model: "some-model", baseURL: null, maxSteps: 20, wakeMinutes: 10 });
+});
+
+test("how often tasks that finish wake the agent is a setting of the agent, not of the backup", async () => {
+  const writes = serve();
+  renderApp(<Admin />, "/admin");
+  await openTab("Policy agent");
+  const field = (await form("Model")).getByLabelText("Minutes between routine runs") as HTMLInputElement;
+  expect(field.value).toBe("10");
+  expect((await form("Backup model")).queryByLabelText("Minutes between routine runs")).toBeNull();
+  await userEvent.clear(field);
+  await userEvent.type(field, "2.5");
+  await userEvent.click((await form("Model")).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]!.body).toEqual({ provider: "openai", model: null, baseURL: null, maxSteps: 20, wakeMinutes: 2.5 });
 });
 
 test("a connection test reports the model's answer or the error", async () => {
