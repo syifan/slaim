@@ -32,7 +32,7 @@ const TELL_AGAIN_MS = 1000;
 const RENEW_BEFORE_MS = 5 * 60_000;
 /** OpenAI ends a session that was not renewed for so long. */
 const SESSION_MS = 30 * 24 * 3600_000;
-/** How long the plan is left alone once OpenAI has said that it cannot be used, e.g. as its limit was reached. OpenAI does not say when it can be used again. */
+/** How long the subscription is left alone once OpenAI has said that it cannot be used, e.g. as its limit was reached. OpenAI does not say when it can be used again. */
 export const REST_MS = 30 * 60_000;
 /** Replaced tokens are still kept out of what is stored and shown for so long: a run may have used them. */
 const REMEMBER_MS = 2 * 3600_000;
@@ -50,7 +50,7 @@ interface Connection {
   email?: string | undefined;
   /** When somebody signed in; not set while nobody is. */
   since?: number | undefined;
-  /** The last sign-in did not give the permission to use the plan: OpenAI must be told to ask for it again. */
+  /** The last sign-in did not give the permission to use the subscription: OpenAI must be told to ask for it again. */
   askAgain?: boolean | undefined;
   /** Not set either once OpenAI has ended the session. */
   tokens?: { access: string; refresh: string; accessUntil: number; renewedAt: number } | undefined;
@@ -63,12 +63,12 @@ export interface ChatGPTView {
   /** Of the account; while nobody is signed in, of the last one. */
   email: string | null;
   since: number | null;
-  /** Set while the plan is left alone, as OpenAI has said that it cannot be used; `restReason` is a sentence that says why. */
+  /** Set while the subscription is left alone, as OpenAI has said that it cannot be used; `restReason` is a sentence that says why. */
   restsUntil: number | null;
   restReason: string | null;
 }
 
-/** A while in which the plan is left alone. */
+/** A while in which the subscription is left alone. */
 interface Rest {
   until: number;
   reason: string;
@@ -118,7 +118,7 @@ interface Attempt {
 }
 
 /**
- * The ChatGPT account whose plan the policy agent may use in place of an API
+ * The ChatGPT account whose subscription the policy agent may use in place of an API
  * key ("Sign in with ChatGPT", https://developers.openai.com/siwc). There is
  * one per slaim. An admin signs in on the website, and the head keeps the
  * session going from then on. Its tokens leave this class only for requests
@@ -155,13 +155,13 @@ export class ChatGPT {
     };
   }
 
-  /** Why the plan cannot be used at the moment, for the record of a run; null if it can be. */
+  /** Why the subscription cannot be used at the moment, for the record of a run; null if it can be. */
   get unavailable(): string | null {
     const { state } = this.view();
     const { rest } = this;
     if (state === "none") return "Nobody is signed in to ChatGPT.";
     if (state === "expired") return "The ChatGPT sign-in has ended: an admin must sign in again under Admin > Policy agent.";
-    return rest && `${rest.reason} slaim leaves the plan alone until ${new Date(rest.until).toISOString()}.`;
+    return rest && `${rest.reason} slaim leaves the subscription alone until ${new Date(rest.until).toISOString()}.`;
   }
 
   /** The tokens in use and those replaced lately: none may be stored or shown. */
@@ -261,13 +261,13 @@ export class ChatGPT {
     // Read again: something may have changed while OpenAI was asked.
     const connection = this.connection;
     if (attempt.clientId && connection.subject && payload.sub !== connection.subject) {
-      throw new SignInError(`This is not the ChatGPT account ${connection.email ?? "that was signed in before"}. To change the account, sign out and choose "Use another account".`);
+      throw new SignInError(`This is not the ChatGPT account ${connection.email ?? "that was signed in before"}. To change the account, choose "Use another account".`);
     }
     const account = { hostId: connection.hostId, clientId, subject: payload.sub, email: payload.email };
     if (!given.data.scope.split(" ").includes(PLAN_SCOPE)) {
       // The next sign-in is about this account. If the one before had ended, somebody still has to sign in: `since` keeps the agent on.
       this.save({ ...account, since: connection.since, askAgain: true });
-      throw new SignInError("You are signed in, but did not allow slaim to use your ChatGPT plan. Start again, and allow it.");
+      throw new SignInError("You are signed in, but did not allow slaim to use your ChatGPT subscription. Start again, and allow it.");
     }
     // Only now: without that permission OpenAI may leave out some of the tokens.
     const tokens = tokensSchema.safeParse(body);
@@ -278,9 +278,14 @@ export class ChatGPT {
 
   /** There is one session at most: one that is replaced could not be ended any more. */
   private refuseIfTaken(): void {
-    if (this.view().state === "connected") throw new SignInError("Somebody is signed in to ChatGPT already. Sign out first.");
+    if (this.view().state === "connected") throw new SignInError("Somebody is signed in to ChatGPT already. To sign out, remove the models on the ChatGPT subscription.");
     // A renewal still under way is of the session before, and would put its tokens in place of the new ones.
     if (this.finishing || this.renewal) throw new SignInError(BUSY);
+  }
+
+  /** Throws a SignInError while a sign-in is being finished, which would undo a sign-out. */
+  refuseWhileFinishing(): void {
+    if (this.finishing) throw new SignInError(BUSY);
   }
 
   /**
@@ -290,7 +295,7 @@ export class ChatGPT {
    * sign-in is being finished, which would undo it.
    */
   async signOut(signedOut: (before: ChatGPTView) => void): Promise<boolean> {
-    if (this.finishing) throw new SignInError(BUSY);
+    this.refuseWhileFinishing();
     const before = this.view();
     this.save({ ...this.connection, since: undefined });
     this.resting = null;
@@ -314,7 +319,7 @@ export class ChatGPT {
     }
   }
 
-  // ---- using the plan
+  // ---- using the subscription
 
   /** Throws if the session since `since` is not the present one: whoever began with it must not go on with another one. */
   refuseUnless(since: number | null): void {
@@ -323,7 +328,7 @@ export class ChatGPT {
 
   /**
    * A valid access token of the session since `since`; it is renewed if it
-   * ends soon. Throws if there is another session or none, or if the plan is
+   * ends soon. Throws if there is another session or none, or if the subscription is
    * `unavailable`, but with `evenAtRest` not because it is left alone.
    */
   async accessToken(since: number | null, evenAtRest = false): Promise<string> {
@@ -349,10 +354,10 @@ export class ChatGPT {
         this.save({ ...this.connection, tokens: undefined });
         throw new Error(this.unavailable!);
       }
-      throw new Error(`The access to the ChatGPT plan could not be renewed: ${(e as Error).message}`);
+      throw new Error(`The access to the ChatGPT subscription could not be renewed: ${(e as Error).message}`);
     }
     const given = tokensSchema.safeParse(answer);
-    if (!given.success) throw new Error("The access to the ChatGPT plan could not be renewed: OpenAI's answer is not complete.");
+    if (!given.success) throw new Error("The access to the ChatGPT subscription could not be renewed: OpenAI's answer is not complete.");
     this.save({ ...this.connection, tokens: received(given.data) });
     return given.data.access_token;
   }
@@ -363,18 +368,18 @@ export class ChatGPT {
     if (tokens?.access === access) this.save({ ...this.connection, tokens: { ...tokens, accessUntil: 0 } });
   }
 
-  /** The while in which the plan is left alone, if it is. */
+  /** The while in which the subscription is left alone, if it is. */
   get rest(): Rest | null {
     return this.resting && this.resting.until > Date.now() ? this.resting : null;
   }
 
-  /** OpenAI said, of the session since `since`, that its plan cannot be used: it is left alone for a while. */
+  /** OpenAI said, of the session since `since`, that its subscription cannot be used: it is left alone for a while. */
   leaveAlone(since: number | null, reason: string): void {
     // What was asked with a session that is gone says nothing about the present one.
     if (since === this.view().since) this.resting = { until: Date.now() + REST_MS, reason };
   }
 
-  /** The plan can be used again: ends this rest, unless another one or another session has taken its place. Returns whether it did. */
+  /** The subscription can be used again: ends this rest, unless another one or another session has taken its place. Returns whether it did. */
   endRest(rest: Rest | null): boolean {
     if (!rest || this.resting !== rest) return false;
     this.resting = null;

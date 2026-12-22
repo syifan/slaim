@@ -5,11 +5,11 @@ import type { AgentModel, AgentRun, AgentStatus, PolicyEvent } from "../api/type
 import { clock, count, when } from "../format.ts";
 import { Notice, StateChip } from "./bits.tsx";
 
-/** What pays for a model: an API key, or the ChatGPT plan of whoever signed in. */
+/** What pays for a model: an API key, or the ChatGPT subscription of whoever signed in. */
 export const PROVIDERS: Record<AgentModel["provider"], string> = {
   openai: "OpenAI-compatible API",
   anthropic: "Anthropic API",
-  chatgpt: "ChatGPT plan (subscription)",
+  chatgpt: "ChatGPT subscription",
 };
 
 export const runPath = (id: number): string => `/agent/runs/${id}`;

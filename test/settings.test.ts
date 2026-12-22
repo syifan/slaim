@@ -269,9 +269,6 @@ describe("the API key of a model", () => {
     expect(c.slaim.settings.agentModels()).toEqual([{ id: 1, provider: "openai", model: "other", apiKey: KEY }]);
     expect((await change(c, { provider: "openai", baseURL: "http://elsewhere.test/v1", apiKey: "sk-else-0123456789" })).status).toBe(200);
     expect((await change(c, { provider: "openai" })).status).toBe(400); // nor does it go from there to the provider itself
-    expect((await change(c, { provider: "chatgpt" })).status).toBe(200); // which takes no key: it is forgotten
-    expect(JSON.stringify(c.slaim.store.getParam("agentModels"))).not.toContain("sk-");
-    expect((await change(c, { provider: "openai", baseURL: "http://elsewhere.test/v1" })).status).toBe(400);
   });
 
   it("answers the sessions that came in while the agent was off, once it is set", async () => {

@@ -30,12 +30,12 @@ const modelFetch = ((input: string | URL, init?: object) => undiciFetch(input, {
 export const modelName = ({ model }: ModelSettings): string => model ?? DEFAULT_OPENAI_MODEL;
 
 /**
- * The model as set in the Admin console, or null for the ChatGPT plan while
+ * The model as set in the Admin console, or null for the ChatGPT subscription while
  * nobody is signed in. A sign-in that OpenAI has ended still counts, like a
  * key that does not work any more: nobody has turned the agent off, and its
  * failed runs say what is wrong. The key comes from the settings only, never
  * from the environment: a key some other program on the machine uses must
- * not end up paying for the agent. With `evenAtRest` a ChatGPT plan is used
+ * not end up paying for the agent. With `evenAtRest` a ChatGPT subscription is used
  * also while it is left alone.
  */
 export function agentModel(settings: ModelSettings, chatgpt: ChatGPT, fetch = modelFetch, evenAtRest = false): LanguageModel | null {

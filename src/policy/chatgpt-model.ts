@@ -7,22 +7,22 @@ type Streamed = Awaited<ReturnType<Parameters<Generate>[0]["doStream"]>>;
 type Generated = Awaited<ReturnType<Generate>>;
 type Content = Generated["content"][number];
 
-/** Where people see what each app used of their ChatGPT plan, and set limits. */
+/** Where people see what each app used of their ChatGPT subscription, and set limits. */
 const USAGE_PAGE = "https://chatgpt.com/settings/usage";
 /** What OpenAI refuses with these codes it will refuse again if it is asked again soon. */
 const LEAVE_ALONE = new Map<string, (param: string | null) => string>([
-  ["subscription_sharing_usage_limit_exceeded", () => `The limit of the ChatGPT plan, or the limit set there for slaim, was reached: ${USAGE_PAGE} shows it.`],
-  ["subscription_sharing_user_not_eligible", () => "OpenAI does not let slaim use the ChatGPT plan of this account: the plan, its workspace or a policy does not allow it."],
-  ["subscription_sharing_unsupported_capability", (param) => `With a ChatGPT plan OpenAI does not support something that slaim asks for${param ? `: it names "${param}"` : ", which may be the model"}.`],
+  ["subscription_sharing_usage_limit_exceeded", () => `The limit of the ChatGPT subscription, or the limit set there for slaim, was reached: ${USAGE_PAGE} shows it.`],
+  ["subscription_sharing_user_not_eligible", () => "OpenAI does not let slaim use the ChatGPT subscription of this account: the subscription, its workspace or a policy does not allow it."],
+  ["subscription_sharing_unsupported_capability", (param) => `With a ChatGPT subscription OpenAI does not support something that slaim asks for${param ? `: it names "${param}"` : ", which may be the model"}.`],
 ]);
 const BROKE_OFF = "OpenAI's answer broke off before its end.";
 
 /**
- * A model that is paid from the ChatGPT plan. It is OpenAI's public
- * Responses API, called as OpenAI asks for with a plan: nothing is stored
+ * A model that is paid from the ChatGPT subscription. It is OpenAI's public
+ * Responses API, called as OpenAI asks for with a subscription: nothing is stored
  * there, every answer is streamed, and the tools stand in a namespace. To
  * the caller it is a model like any other, with whole answers. With
- * `evenAtRest` it asks OpenAI also while the plan is left alone.
+ * `evenAtRest` it asks OpenAI also while the subscription is left alone.
  *
  * It is made for one run and belongs to the session of that moment: once
  * somebody has signed out, it asks for nothing more and no answer is used,
@@ -50,7 +50,7 @@ export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globa
   });
 }
 
-/** Sends a request with the plan's access token, and to nobody but OpenAI. */
+/** Sends a request with the subscription's access token, and to nobody but OpenAI. */
 const asPlan = (chatgpt: ChatGPT, fetch: typeof globalThis.fetch, since: number | null, evenAtRest: boolean): typeof globalThis.fetch => async (url, init) => {
   const access = await chatgpt.accessToken(since, evenAtRest);
   const headers = new Headers(init?.headers);
@@ -125,7 +125,7 @@ interface OpenAIError {
   param?: unknown;
 }
 
-/** Says what went wrong, and leaves the plan alone for a while if it is of no use to ask again. */
+/** Says what went wrong, and leaves the subscription alone for a while if it is of no use to ask again. */
 function explained(e: unknown, chatgpt: ChatGPT, since: number | null): unknown {
   // OpenAI's own words are in different places: in the answer to a refused request, in a stream that had just begun, or in the error itself.
   const { data, statusCode, responseBody } = e as { data?: { error?: OpenAIError; response?: { error?: OpenAIError } }; statusCode?: number; responseBody?: string };

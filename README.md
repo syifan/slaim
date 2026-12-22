@@ -16,7 +16,7 @@ members submit work through AI agents.
   per-machine queues, in the order they should start. On each machine a
   deterministic dispatcher starts the tasks of its queue as they fit (a
   resource ledger per worker, memory learning with slow start, a load
-  limit). Without the agent, and so without an API key or a ChatGPT plan for
+  limit). Without the agent, and so without an API key or a ChatGPT subscription for
   it, nothing leaves the global queue; what is already in machines' queues
   still starts.
 
@@ -217,10 +217,10 @@ below). After a success the next run begins at the top.
 
 An API key is write-only: the site shows only its last four characters, and
 none of a key shorter than 12 characters. With a change of the provider or
-base URL it must be entered again; to remove it, remove the model or change it
-to the ChatGPT plan. It is stored in the database in plain text, so keep the
-data directory readable by the head's account only. slaim does not read
-`OPENAI_API_KEY` or `ANTHROPIC_API_KEY` from the environment.
+base URL it must be entered again; to remove it, remove the model. It is
+stored in the database in plain text, so keep the data directory readable by
+the head's account only. slaim does not read `OPENAI_API_KEY` or
+`ANTHROPIC_API_KEY` from the environment.
 
 A change of these settings applies from the agent's next run; a run in
 progress finishes with the model it started with, also if that is removed
@@ -228,42 +228,42 @@ meanwhile. Removing the last model that can be used, however, turns the agent
 off and stops the run at once: it changes nothing any more, and what it was
 given waits until the agent is on again.
 
-**A ChatGPT plan instead of a key.** With the provider "ChatGPT plan
-(subscription)" the runs are paid from the plan of whoever signs in. They then
-share its limits with that person's own use of ChatGPT and Codex, and OpenAI's
-terms do not allow making an account available to others: this suits a slaim
-that one person uses. For a team, use an API key. To sign in:
+**A ChatGPT subscription instead of a key.** With the provider "ChatGPT
+subscription" the runs are paid from the subscription of whoever signs in. They
+then share its limits with that person's own use of ChatGPT and Codex, and
+OpenAI's terms do not allow making an account available to others: this suits a
+slaim that one person uses. For a team, use an API key. To sign in is to add it,
+and to remove it is to sign out:
 
-1. Add a model, choose "ChatGPT plan (subscription)" and press "Continue with
+1. Press "Add model", choose "ChatGPT subscription" and press "Continue with
    ChatGPT". ChatGPT opens in a new tab; allow slaim there to use your plan.
 2. The browser then goes to an address that begins with `http://127.0.0.1:18455/`,
    and shows that it cannot load it. That is expected: OpenAI sends the answer
    only to the computer the browser runs on, and slaim is on another one. Copy
    the whole address, paste it on the Admin page and press "Finish signing in".
-   There are 15 minutes for that.
-3. Press "Add": signing in alone does not put the plan in the list. You can also
-   do that first, and sign in from the list; until then the agent passes this
-   model over. If you change a model with an API key to the plan, its key is
-   forgotten.
+   There are 15 minutes for that. The subscription is then at the end of the
+   list.
 
-There is one sign-in per slaim, for all models on the plan.
-The plan takes a model but no key and no base URL: its tokens go to OpenAI
+There is one sign-in per slaim. You can add more models on the subscription,
+which use the same one; removing the last of them signs out: slaim ends the
+session at OpenAI and deletes the tokens, and a run that was using it uses no
+more answers. To change the account, remove them and sign in with another one.
+
+A model on the subscription has no key and no base URL: its tokens go to OpenAI
 only. The database holds, in plain text like a key, the access token (valid
 for an hour, renewed in time), the refresh token, the account's email and its
 IDs; the API returns none of the tokens. OpenAI ends a session that was not
 used for 30 days, or when you disconnect slaim in ChatGPT's settings: the
-page and the failed runs then ask to sign in again. "Sign out" ends the
-session at OpenAI and deletes the tokens; a run that was using it uses no more
-answers. Who signed in or out is in the audit log.
+page and the failed runs then ask to sign in again. Who signed in or out is in
+the audit log.
 
-When the limit of the plan is reached, or the one set for slaim at
-<https://chatgpt.com/settings/usage>, slaim leaves the plan alone for 30
-minutes. It does the same when OpenAI says that this account's plan may not be
-used by slaim, or that it does not support what slaim asks for, such as the
-model; the Admin page and the runs say which it was. Meanwhile the agent
-passes the plan over and works with its other models; if it has none, the runs
-fail and are tried again later. A successful "Test connection" or a new sign-in ends the
-pause.
+When the limit of the subscription is reached, or the one set for slaim at
+<https://chatgpt.com/settings/usage>, slaim leaves it alone for 30 minutes. It
+does the same when OpenAI says that this account's subscription may not be used
+by slaim, or that it does not support what slaim asks for, such as the model;
+the Admin page and the runs say which it was. Meanwhile the agent passes it over
+and works with its other models; if it has none, the runs fail and are tried
+again later. A successful "Test connection" or a new sign-in ends the pause.
 
 **Every task waits for the agent**: it starts only after the agent has put it
 in a machine's queue, however long that takes. Every submission thus costs a
@@ -381,8 +381,8 @@ A run has no time limit.
 **When runs fail.** A run that fails is tried again at once with the next
 model of the list. Once all models have failed, the agent starts again at the
 top: after 10 s, then after 1 min, then every 10 min, for ever. A model on the
-ChatGPT plan is passed over while the plan cannot be used, unless there is no
-other. A change of the settings ends a pause at once. An attempt is told what
+ChatGPT subscription is passed over while that cannot be used, unless there is
+no other. A change of the settings ends a pause at once. An attempt is told what
 failed ones before it had already changed, at most the 200 latest changes. A
 run that uses up its steps, or whose answer is cut off, counts as failed too.
 While attempts fail, the Policy agent page says so, since when and why.
