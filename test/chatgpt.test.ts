@@ -517,6 +517,18 @@ describe("the limit of the plan", () => {
     expect((await c.api("bob", "GET", "/api/agent/status")).body.failing.nextAttemptAt).toBeGreaterThan(Date.now() + 1e8);
   });
 
+  it("is not the only reason to turn to the backup: a session that OpenAI has ended is another", async () => {
+    const c = await onPlan({ agentRetry: AT_ONCE });
+    await put(c, "agentBackup", backup);
+    openai.disconnect();
+    pass(HOUR);
+    answersFor(plain());
+    await c.api("admin", "PUT", "/api/admin/note", { note: "be kind", expected: "" });
+    await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ provider: "openai", summary: "Done." }));
+    expect((await runs(c))[1]).toMatchObject({ provider: "chatgpt", error: expect.stringMatching(/must sign in again/) });
+    expect((await view(c)).state).toBe("expired");
+  });
+
   it("is over once a test succeeds: what waits is tried at once", async () => {
     const c = await onPlan();
     openai.answers.push(limitReached(), limitReached(), says("OK"), says("Done."));
