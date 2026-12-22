@@ -36,8 +36,7 @@ test("a narrow screen gets a card per row, with labelled values and no empty one
   const cards = screen.getByTestId("card-list").children;
   expect(cards).toHaveLength(2);
   expect(within(cards[0] as HTMLElement).getByText("alpha")).toBeTruthy();
-  expect(within(cards[0] as HTMLElement).getByText("Note")).toBeTruthy();
-  expect(within(cards[0] as HTMLElement).getByText("first")).toBeTruthy();
+  expect(within(cards[0] as HTMLElement).getByText("Note").nextElementSibling!.textContent).toBe("first");
   // beta has no note, so its card does not show the label either.
   expect(within(cards[1] as HTMLElement).queryByText("Note")).toBeNull();
 });
