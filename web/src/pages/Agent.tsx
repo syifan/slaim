@@ -44,7 +44,7 @@ function Runs() {
           { header: "Run", title: true, nowrap: true, cell: (r) => <Link href={runPath(r.id)}>Run #{r.id}</Link> },
           { header: "Woken by", cell: (r) => <WokenBy events={r.events} /> },
           { header: "State", nowrap: true, cell: (r) => <RunState run={r} /> },
-          { header: "Outcome", cell: (r) => <span className="clamp">{r.error ?? r.summary}</span> },
+          { header: "Outcome", cell: (r) => (r.error ?? r.summary) && <span className="clamp">{r.error ?? r.summary}</span> },
           { header: "Changes", align: "right", cell: (r) => count(r.changes.length) },
           { header: "Started", nowrap: true, cell: (r) => when(r.startedAt) },
         ]}
