@@ -5,6 +5,7 @@ import { useState, type ReactNode } from "react";
 import { api } from "../api/client.ts";
 import { useAction } from "../api/hooks.ts";
 import type { AgentModel, ChatGPT, Settings } from "../api/types.ts";
+import { PROVIDERS } from "./agent.tsx";
 import { Notice, StateChip } from "./bits.tsx";
 import { ChatGPTConnection } from "./ChatGPTConnection.tsx";
 import { confirmDestructive } from "./confirm.tsx";
@@ -13,7 +14,6 @@ const SETTINGS = "/api/admin/settings";
 const MODELS = `${SETTINGS}/agentModels`;
 
 const DEFAULT_OPENAI_MODEL = "gpt-6.2-sol";
-const PROVIDERS: Record<AgentModel["provider"], string> = { openai: "OpenAI", anthropic: "Anthropic", chatgpt: "ChatGPT plan" };
 
 const STOPS =
   "The policy agent stops: a run in progress is stopped, and it starts no more. The global queue stands still, so new tasks wait there, while tasks already in machines' queues still start. Sessions and intents get no answer until it has a model again.";
@@ -35,6 +35,7 @@ function useChange<TArgs = void>(run: (args: TArgs) => Promise<Settings>, succes
 export function AgentModels({ settings: { agentModels: models, chatgpt }, changes }: { settings: Settings; changes: string[] }) {
   const [adding, setAdding] = useState(false);
   const order = useChange((ids: number[]) => api<Settings>("PUT", MODELS, { ids }), "Order saved", changes);
+  const addPlan = useChange(() => api<Settings>("POST", MODELS, { provider: "chatgpt" }), "Model added", changes);
   const move = (from: number, to: number) => {
     const ids = models.map((m) => m.id);
     ids.splice(to, 0, ...ids.splice(from, 1));
@@ -83,6 +84,14 @@ export function AgentModels({ settings: { agentModels: models, chatgpt }, change
             );
           })}
         </Box>
+      )}
+      {chatgpt.state === "connected" && usesPlan === undefined && !adding && (
+        <Notice tone="warning" title="Your ChatGPT plan is not in the list">
+          <Stack gap="xs" align="flex-start">
+            <span>Somebody signed in to ChatGPT{chatgpt.email && <> as <b>{chatgpt.email}</b></>}, but the agent uses the plan only once it is a model in this list.</span>
+            <Button size="sm" loading={addPlan.isPending} onClick={() => addPlan.mutate()}>Add the ChatGPT plan</Button>
+          </Stack>
+        </Notice>
       )}
       {adding ? (
         <ModelForm label="New model" signIn={usesPlan === undefined ? signIn : null} changes={changes} onClose={() => setAdding(false)} />
@@ -252,7 +261,7 @@ function ModelForm({ label, saved, signIn, changes, offUntilSignIn, onClose }: M
           )}
         </SimpleGrid>
         {onPlan && (signIn ?? <Text size="sm">It uses the ChatGPT account of the other model on the plan.</Text>)}
-        {onPlan && signIn && saved?.provider !== "chatgpt" && <Text size="sm">Save to use the ChatGPT plan here. You can sign in before that or after.</Text>}
+        {onPlan && signIn && saved?.provider !== "chatgpt" && <Text size="sm">Signing in is not enough: press {saved ? "Save" : "Add"} to use the ChatGPT plan here. You can sign in before that or after.</Text>}
         <Group gap="xs">
           <Button type="submit" loading={save.isPending}>{saved ? "Save" : "Add"}</Button>
           <Button variant="default" onClick={onClose}>Cancel</Button>

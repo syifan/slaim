@@ -88,7 +88,7 @@ test("a run's page has everything: what it was given, its steps and changes; lon
   expect(screen.queryByText("The deadline is near.")).toBeNull(); // collapsed, also when it is short
   await userEvent.click(screen.getByRole("button", { name: /Show reasoning/ }));
   expect(screen.getByText("The deadline is near.")).toBeTruthy();
-  expect(screen.getByText("some-model (openai)")).toBeTruthy();
+  expect(screen.getByText("some-model (OpenAI-compatible API)")).toBeTruthy();
   expect(screen.getByText("paper deadline")).toBeTruthy();
   expect(screen.getByText("a deadline")).toBeTruthy();
   expect(screen.getByText("Put it first.")).toBeTruthy();

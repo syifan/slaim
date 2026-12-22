@@ -90,12 +90,12 @@ test("models are added at the end, and the key that was typed never comes back",
 
   await click("Add model");
   expect(((await form()).getByLabelText("API key") as HTMLInputElement).value).toBe("");
-  await userEvent.selectOptions((await form()).getByLabelText("Provider"), "Anthropic");
+  await userEvent.selectOptions((await form()).getByLabelText("Provider"), "Anthropic API");
   await userEvent.type((await form()).getByLabelText("Model"), "some-claude");
   await userEvent.type((await form()).getByLabelText("Base URL"), "https://proxy.test/v1");
   await userEvent.type((await form()).getByLabelText("API key"), "sk-ant-key-efgh");
   await userEvent.click((await form()).getByRole("button", { name: "Add" }));
-  await waitFor(() => expect(listed()).toEqual(["1. OpenAI · gpt-6.2-sol", "2. Anthropic · some-claude"]));
+  await waitFor(() => expect(listed()).toEqual(["1. OpenAI-compatible API · gpt-6.2-sol", "2. Anthropic API · some-claude"]));
   expect(screen.getByText("API key ****efgh, at https://proxy.test/v1")).toBeTruthy();
   expect(writes).toEqual([
     { path: `POST ${MODELS}`, body: { provider: "openai", apiKey: "sk-secret-key-wxyz" } },
@@ -119,9 +119,9 @@ test("models are moved up and down, which the ends of the list limit", async () 
   const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
   expect(["Move model 1 up", "Move model 1 down", "Move model 3 up", "Move model 3 down"].map((name) => button(name).disabled)).toEqual([true, false, false, true]);
   await click("Move model 3 up");
-  await waitFor(() => expect(listed()).toEqual(["1. OpenAI · gpt-6.2-sol", "2. ChatGPT plan · gpt-6.2-sol", "3. Anthropic · some-claude"]));
+  await waitFor(() => expect(listed()).toEqual(["1. OpenAI-compatible API · gpt-6.2-sol", "2. ChatGPT plan (subscription) · gpt-6.2-sol", "3. Anthropic API · some-claude"]));
   await click("Move model 1 down");
-  await waitFor(() => expect(listed()).toEqual(["1. ChatGPT plan · gpt-6.2-sol", "2. OpenAI · gpt-6.2-sol", "3. Anthropic · some-claude"]));
+  await waitFor(() => expect(listed()).toEqual(["1. ChatGPT plan (subscription) · gpt-6.2-sol", "2. OpenAI-compatible API · gpt-6.2-sol", "3. Anthropic API · some-claude"]));
   expect(writes).toEqual([{ path: `PUT ${MODELS}`, body: { ids: [1, 3, 2] } }, { path: `PUT ${MODELS}`, body: { ids: [3, 1, 2] } }]);
 });
 
@@ -129,7 +129,7 @@ test("a move that comes too late is reported, and the list is read again", async
   await agentPage([OPENAI, CLAUDE], {}, (settings) => ({ [`PUT ${MODELS}`]: () => ((settings.agentModels = [CLAUDE]), json({ error: "models were added or removed meanwhile" }, 409)) }));
   await click("Move model 2 up");
   expect(await screen.findByText("models were added or removed meanwhile")).toBeTruthy();
-  await waitFor(() => expect(listed()).toEqual(["1. Anthropic · some-claude"]));
+  await waitFor(() => expect(listed()).toEqual(["1. Anthropic API · some-claude"]));
 });
 
 test("an edit keeps the key, unless the provider or base URL changes", async () => {
@@ -145,7 +145,7 @@ test("an edit keeps the key, unless the provider or base URL changes", async () 
   expect(key().placeholder).toBe("leave empty to keep the current key");
   await userEvent.type(page.getByLabelText("Model"), "-2");
   await userEvent.click(page.getByRole("button", { name: "Save" }));
-  await waitFor(() => expect(listed()).toEqual(["1. OpenAI · gpt-6.2-sol", "2. Anthropic · some-claude-2"]));
+  await waitFor(() => expect(listed()).toEqual(["1. OpenAI-compatible API · gpt-6.2-sol", "2. Anthropic API · some-claude-2"]));
   expect(writes).toEqual([{ path: `PUT ${MODELS}/2`, body: { provider: "anthropic", model: "some-claude-2", baseURL: "https://proxy.test/v1" } }]);
   expect(screen.getByText(/API key \*\*\*\*wxyz/)).toBeTruthy();
 });
@@ -157,11 +157,11 @@ test("a typed key is dropped when the provider changes, also by way of the ChatG
   const key = () => (page.getByLabelText("API key") as HTMLInputElement).value;
   const choose = (provider: string) => userEvent.selectOptions(page.getByLabelText("Provider"), provider);
   await userEvent.type(page.getByLabelText("API key"), "sk-for-openai");
-  await choose("Anthropic");
+  await choose("Anthropic API");
   expect(key()).toBe("");
   await userEvent.type(page.getByLabelText("API key"), "sk-for-anthropic");
-  await choose("ChatGPT plan");
-  await choose("OpenAI");
+  await choose("ChatGPT plan (subscription)");
+  await choose("OpenAI-compatible API");
   expect(key()).toBe("");
   await userEvent.click(page.getByRole("button", { name: "Add" }));
   await waitFor(() => expect(writes).toEqual([{ path: `POST ${MODELS}`, body: { provider: "openai" } }]));
@@ -179,7 +179,7 @@ test("removing a model says what follows, above all if it is the last that can b
   let dialog = within(await screen.findByRole("dialog"));
   expect(dialog.getByText(/The policy agent goes on with the other models\. slaim forgets the API key \(\*\*\*\*abcd\)/)).toBeTruthy();
   await userEvent.click(dialog.getByRole("button", { name: "Remove" }));
-  await waitFor(() => expect(listed()).toEqual(["1. Anthropic · some-claude", "2. ChatGPT plan · gpt-6.2-sol"]));
+  await waitFor(() => expect(listed()).toEqual(["1. Anthropic API · some-claude", "2. ChatGPT plan (subscription) · gpt-6.2-sol"]));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
   await click("Remove model 1");
@@ -296,7 +296,7 @@ test("signing in with ChatGPT while a model is added: a new tab, the address of 
   const writes = await agentPage([], {}, signingIn);
   await click("Add model");
   const page = await form();
-  await userEvent.selectOptions(page.getByLabelText("Provider"), "ChatGPT plan");
+  await userEvent.selectOptions(page.getByLabelText("Provider"), "ChatGPT plan (subscription)");
   await userEvent.type(page.getByLabelText("Model"), "gpt-6.1-sol");
   expect(page.queryByLabelText("API key")).toBeNull();
   expect(page.queryByLabelText("Base URL")).toBeNull();
@@ -323,7 +323,7 @@ test("signing in with ChatGPT while a model is added: a new tab, the address of 
   expect(writes.map((w) => w.path)).toEqual(["POST /api/admin/chatgpt/sign-in", "POST /api/admin/chatgpt/callback", "POST /api/admin/chatgpt/callback"]);
 
   expect(screen.getByText(/The agent is off: it has no model/)).toBeTruthy();
-  expect(page.getByText(/Save to use the ChatGPT plan here/)).toBeTruthy();
+  expect(page.getByText(/Signing in is not enough: press Add to use the ChatGPT plan here/)).toBeTruthy();
   expect((page.getByLabelText("Model") as HTMLInputElement).value).toBe("gpt-6.1-sol");
   await userEvent.click(page.getByRole("button", { name: "Add" }));
   expect(await screen.findByText("The agent is on.")).toBeTruthy();
@@ -335,16 +335,36 @@ test("a model on the ChatGPT plan can be saved before the sign-in is finished, w
   vi.stubGlobal("open", () => null);
   await agentPage([OPENAI], {}, signingIn);
   await click("Add model");
-  await userEvent.selectOptions((await form()).getByLabelText("Provider"), "ChatGPT plan");
+  await userEvent.selectOptions((await form()).getByLabelText("Provider"), "ChatGPT plan (subscription)");
   await click("Continue with ChatGPT");
   await screen.findByLabelText("Address of the page that does not load");
   await userEvent.click((await form()).getByRole("button", { name: "Add" }));
-  await waitFor(() => expect(listed()).toEqual(["1. OpenAI · gpt-6.2-sol", "2. ChatGPT plan · gpt-6.2-sol"]));
+  await waitFor(() => expect(listed()).toEqual(["1. OpenAI-compatible API · gpt-6.2-sol", "2. ChatGPT plan (subscription) · gpt-6.2-sol"]));
   const added = within(screen.getAllByRole("listitem")[1]!);
   expect(added.getByText("Passed over until somebody signs in to ChatGPT.")).toBeTruthy();
   await userEvent.type(added.getByLabelText("Address of the page that does not load"), `${ADDRESS}{Enter}`);
   expect(await added.findByText("ada@example.com")).toBeTruthy();
   expect(added.queryByText(/Passed over/)).toBeNull();
+});
+
+test("a sign-in that no model uses is pointed out, and one press adds the plan to the list", async () => {
+  const writes = await agentPage([OPENAI], { state: "connected", email: "ada@example.com", since: 1 });
+  expect(screen.getByText("Your ChatGPT plan is not in the list")).toBeTruthy();
+  expect(screen.getByText("ada@example.com")).toBeTruthy();
+  await click("Add model"); // the form can do it too
+  expect(screen.queryByText("Your ChatGPT plan is not in the list")).toBeNull();
+  await userEvent.click((await form()).getByRole("button", { name: "Cancel" }));
+
+  await click("Add the ChatGPT plan");
+  await waitFor(() => expect(listed()).toEqual(["1. OpenAI-compatible API · gpt-6.2-sol", "2. ChatGPT plan (subscription) · gpt-6.2-sol"]));
+  expect(writes).toEqual([{ path: `POST ${MODELS}`, body: { provider: "chatgpt" } }]);
+  expect(screen.queryByText("Your ChatGPT plan is not in the list")).toBeNull();
+  expect(screen.getByRole("button", { name: "Sign out" })).toBeTruthy();
+});
+
+test.each(["none", "expired"] as const)("nothing is pointed out while the sign-in to ChatGPT is: %s", async (state) => {
+  await agentPage([OPENAI], { state });
+  expect(screen.queryByText("Your ChatGPT plan is not in the list")).toBeNull();
 });
 
 test("the sign-in to ChatGPT is shown once, with the first model that uses it", async () => {
@@ -353,7 +373,7 @@ test("the sign-in to ChatGPT is shown once, with the first model that uses it", 
   expect(first!.getByRole("button", { name: "Sign out" })).toBeTruthy();
   expect(second!.getByText("It uses the ChatGPT account above.")).toBeTruthy();
   await click("Add model");
-  await userEvent.selectOptions((await form()).getByLabelText("Provider"), "ChatGPT plan");
+  await userEvent.selectOptions((await form()).getByLabelText("Provider"), "ChatGPT plan (subscription)");
   expect((await form()).getByText("It uses the ChatGPT account of the other model on the plan.")).toBeTruthy();
   expect(screen.getAllByRole("button", { name: "Sign out" })).toHaveLength(1);
 });
@@ -371,7 +391,7 @@ test("a sign-in that cannot begin closes the tab it opened", async () => {
 test.each([["the only model", [OPENAI], true], ["one of two", [OPENAI, CLAUDE], false]])("a change of %s to the ChatGPT plan says before what follows: the stored key is forgotten", async (_, models, stops) => {
   const writes = await agentPage(models);
   await click("Edit model 1");
-  await userEvent.selectOptions((await form("Model 1")).getByLabelText("Provider"), "ChatGPT plan");
+  await userEvent.selectOptions((await form("Model 1")).getByLabelText("Provider"), "ChatGPT plan (subscription)");
   await userEvent.click((await form("Model 1")).getByRole("button", { name: "Save" }));
   const dialog = within(await screen.findByRole("dialog"));
   expect(dialog.getByText(/slaim forgets the one that is stored \(\*\*\*\*abcd\)/)).toBeTruthy();

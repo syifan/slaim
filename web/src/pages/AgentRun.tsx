@@ -2,8 +2,8 @@ import { Anchor, Box, SimpleGrid, Stack, Text } from "@mantine/core";
 import { useState, type ReactNode } from "react";
 import { Link } from "wouter";
 import { POLL, useApiQuery } from "../api/hooks.ts";
-import type { AgentChange, AgentRunDetail, AgentStep, AgentToolCall, PolicyEvent } from "../api/types.ts";
-import { EventName, RunState } from "../components/agent.tsx";
+import type { AgentChange, AgentModel, AgentRunDetail, AgentStep, AgentToolCall, PolicyEvent } from "../api/types.ts";
+import { EventName, PROVIDERS, RunState } from "../components/agent.tsx";
 import { CopyBlock, Fact, Notice, Page, QueryError, Section } from "../components/bits.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { bytes, count, duration, when } from "../format.ts";
@@ -67,7 +67,7 @@ export function AgentRunPage({ id }: { id: string }) {
             <Fact label="Started" value={when(r.startedAt)} />
             <Fact label="Took" value={r.finishedAt === null ? "still running" : duration(r.finishedAt - r.startedAt)} />
             <Fact label="Attempt" value={r.attempt} />
-            <Fact label="Model" value={`${r.model} (${r.provider})`} />
+            <Fact label="Model" value={`${r.model} (${PROVIDERS[r.provider as AgentModel["provider"]] ?? r.provider})`} />
             <Fact label="Tokens in" value={tokens(r.inputTokens)} />
             <Fact label="Tokens out" value={tokens(r.outputTokens)} />
           </SimpleGrid>

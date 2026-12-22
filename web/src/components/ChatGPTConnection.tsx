@@ -62,7 +62,7 @@ export function ChatGPTConnection({ chatgpt, changes, signingOut }: { chatgpt: C
         <>
           <Group gap="xs">
             <StateChip state="connected" />
-            <Text size="sm">Using ChatGPT plan{email && <> of <b>{email}</b></>}, signed in {when(since)}</Text>
+            <Text size="sm">Signed in to ChatGPT{email && <> as <b>{email}</b></>}, {when(since)}</Text>
           </Group>
           {restsUntil && (
             <Notice tone="warning" title="The plan cannot be used at the moment">

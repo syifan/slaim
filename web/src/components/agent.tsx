@@ -1,9 +1,16 @@
 /** Pieces about the policy agent's runs, shared by the pages that show them. */
 import { Fragment } from "react";
 import { Link } from "wouter";
-import type { AgentRun, AgentStatus, PolicyEvent } from "../api/types.ts";
+import type { AgentModel, AgentRun, AgentStatus, PolicyEvent } from "../api/types.ts";
 import { clock, count, when } from "../format.ts";
 import { Notice, StateChip } from "./bits.tsx";
+
+/** What pays for a model: an API key, or the ChatGPT plan of whoever signed in. */
+export const PROVIDERS: Record<AgentModel["provider"], string> = {
+  openai: "OpenAI-compatible API",
+  anthropic: "Anthropic API",
+  chatgpt: "ChatGPT plan (subscription)",
+};
 
 export const runPath = (id: number): string => `/agent/runs/${id}`;
 

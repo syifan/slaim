@@ -206,9 +206,9 @@ again it is probed before it is used.
 
 The agent is off until an admin gives it a model: Admin > Policy agent >
 Models. A model needs a provider and an API key, or a sign-in to ChatGPT (see
-below). With OpenAI it is `gpt-6.2-sol` by default; choose Anthropic and a
-model there, or point either provider at a compatible server with a base URL.
-"Test connection" makes one small call to the model.
+below). With "OpenAI-compatible API" it is `gpt-6.2-sol` by default; choose
+"Anthropic API" and a model there, or point either of them at a compatible
+server with a base URL. "Test connection" makes one small call to the model.
 
 You can add several models and put them in order. The agent tries them **from
 the top down**: when a run fails with one, the next model takes over at once;
@@ -228,22 +228,23 @@ meanwhile. Removing the last model that can be used, however, turns the agent
 off and stops the run at once: it changes nothing any more, and what it was
 given waits until the agent is on again.
 
-**A ChatGPT plan instead of a key.** With the provider "ChatGPT plan" the runs
-are paid from the plan of whoever signs in. They then share its limits with
-that person's own use of ChatGPT and Codex, and OpenAI's terms do not allow
-making an account available to others: this suits a slaim that one person uses.
-For a team, use an API key. To sign in:
+**A ChatGPT plan instead of a key.** With the provider "ChatGPT plan
+(subscription)" the runs are paid from the plan of whoever signs in. They then
+share its limits with that person's own use of ChatGPT and Codex, and OpenAI's
+terms do not allow making an account available to others: this suits a slaim
+that one person uses. For a team, use an API key. To sign in:
 
-1. Add a model, choose "ChatGPT plan" and press "Continue with ChatGPT". ChatGPT opens in a
-   new tab; allow slaim there to use your plan.
+1. Add a model, choose "ChatGPT plan (subscription)" and press "Continue with
+   ChatGPT". ChatGPT opens in a new tab; allow slaim there to use your plan.
 2. The browser then goes to an address that begins with `http://127.0.0.1:18455/`,
    and shows that it cannot load it. That is expected: OpenAI sends the answer
    only to the computer the browser runs on, and slaim is on another one. Copy
    the whole address, paste it on the Admin page and press "Finish signing in".
    There are 15 minutes for that.
-3. Save the model. You can also do that first, and sign in from the list; until
-   then the agent passes this model over. If you change a model with an API key
-   to the plan, its key is forgotten.
+3. Press "Add": signing in alone does not put the plan in the list. You can also
+   do that first, and sign in from the list; until then the agent passes this
+   model over. If you change a model with an API key to the plan, its key is
+   forgotten.
 
 There is one sign-in per slaim, for all models on the plan.
 The plan takes a model but no key and no base URL: its tokens go to OpenAI
