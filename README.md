@@ -131,7 +131,9 @@ also if the extra `ssh` arguments switch that check off or name other files. It
 keeps the key in `host_keys/` in its data directory, even when the machine is
 removed. After a machine was installed anew, run the join command there again:
 once approved, the new host key takes the place of the old one, and the machine
-keeps its labels, limits and note.
+keeps its labels, limits and note. The command sets up the default account only:
+if the machine is registered with an SSH user of its own, create that account
+and authorise the head's public key for it first.
 
 To give a machine labels, or to limit how much of it slaim may use, add it by
 hand. Run the command with `--account-only`, which creates the account and does

@@ -413,6 +413,16 @@ describe("the join script", () => {
     expect(await orphan.done).toMatchObject({ code: 1, err: expect.stringContaining("the head was restarted meanwhile. Run the join command again") });
   });
 
+  it("stops waiting an hour after it showed the link, however long each request takes", async () => {
+    const m = await newMachine();
+    // Each look at the clock finds it 1000 seconds later.
+    m.command("date", `[ "$*" = +%s ] && echo x >> clock && echo $(($(wc -l < clock) * 1000))`);
+    const { code, out, err } = await (await m.run()).done;
+    expect(out).toContain("/join/");
+    expect([code, err]).toEqual([1, "The link has expired. Run the same command again for a new one.\n"]);
+    expect(readFileSync(join(m.dir, "clock"), "utf8")).toBe("x\n".repeat(5)); // the start, three requests, the end
+  });
+
   it("says so when the head refuses the name, or does not answer at all", async () => {
     const m = await newMachine();
     expect(await (await m.run("--name", "a b")).done).toMatchObject({ code: 1, err: expect.stringContaining('no machine named "a b"') });

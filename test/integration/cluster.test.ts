@@ -263,6 +263,14 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     executor.trustHostKey(target, otherKey);
     await refused();
     await expect(executor.probe(target, otherKey)).rejects.toThrow(/Host key verification failed/);
+
+    // The admins' arguments name a socket of their own, which would be shared whatever the key.
+    head.slaim.settings.update("ssh", { extraArgs: [...extraArgs, "-S", join(dataDir, "%C")] }, "admin");
+    executor.trustHostKey(target, hostKey);
+    await accepted();
+    await expect(executor.probe(target, otherKey)).rejects.toThrow(/Host key verification failed/);
+    executor.trustHostKey(target, otherKey);
+    await refused();
     head.slaim.settings.update("ssh", { extraArgs }, "admin");
   });
 

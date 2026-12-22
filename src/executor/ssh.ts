@@ -71,14 +71,12 @@ export class SshExecutor implements Executor {
   }
 
   /**
-   * How ssh checks the target's host key, and which connection it may share.
-   * With a key on record, that one alone is accepted: these options stand
-   * before the admins' arguments, as ssh takes the first value it is given.
-   * The connection is shared only among commands with the same key on
-   * record: one that is open has not been checked against another.
+   * For a target with a host key on record: the options with which ssh
+   * accepts that one alone, and the socket of the connection to share. Only
+   * commands with the same key on record share one, as an open connection
+   * has not been checked against another. Null for a target without a key.
    */
-  private hostKeyArgs(target: Connection): string[] {
-    const shared = (name: string) => ["-o", "ControlMaster=auto", "-o", `ControlPath=${this.controlDir}/${name}`, "-o", "ControlPersist=120"];
+  private pin(target: Connection): { checks: string[]; socket: string } | null {
     const file = target.newHostKey ?? this.hostKeyFile(target);
     let known;
     try {
@@ -86,19 +84,25 @@ export class SshExecutor implements Executor {
     } catch (e) {
       // Any other failure is one of the command: a key that cannot be read must not count as none.
       if (target.newHostKey || (e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-      return [...shared("%C"), "-o", "StrictHostKeyChecking=accept-new"];
+      return null;
     }
-    return [
-      ...(target.newHostKey ? ["-o", "ControlPath=none"] : shared(`%C-${createHash("sha256").update(known).digest("hex").slice(0, 12)}`)),
-      "-o", "StrictHostKeyChecking=yes",
-      "-o", "HostKeyAlgorithms=ssh-ed25519",
-      "-o", `UserKnownHostsFile="${file.replaceAll("%", "%%")}"`,
-      "-o", "GlobalKnownHostsFile=/dev/null",
-    ];
+    return {
+      checks: [
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "HostKeyAlgorithms=ssh-ed25519",
+        "-o", `UserKnownHostsFile="${file.replaceAll("%", "%%")}"`,
+        "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "UpdateHostKeys=no", // else ssh before 8.5 may write further keys into the file
+        "-o", "VerifyHostKeyDNS=no",
+        // Not KnownHostsCommand: ssh before 8.5 does not know it, and refuses to run.
+      ],
+      socket: target.newHostKey ? "none" : `${this.controlDir}/%C-${createHash("sha256").update(known).digest("hex").slice(0, 12)}`,
+    };
   }
 
   /** The command line that gives a POSIX shell on the target, reading its script from stdin. */
   protected argv(target: Connection, ...sshArgs: string[]): string[] {
+    const pin = this.pin(target);
     return [
       "ssh",
       "-o", "BatchMode=yes",
@@ -106,10 +110,15 @@ export class SshExecutor implements Executor {
       // A connection that died silently is given up after 15 s (three
       // unanswered messages by default), long before a slow command is.
       "-o", "ServerAliveInterval=5",
-      ...this.hostKeyArgs(target),
+      "-o", "ControlMaster=auto",
+      "-o", `ControlPath=${this.controlDir}/%C`,
+      "-o", "ControlPersist=120",
+      ...(pin?.checks ?? ["-o", "StrictHostKeyChecking=accept-new"]),
       "-i", this.options.keyPath,
       ...(target.port ? ["-p", String(target.port)] : []),
       ...(this.options.extraArgs?.() ?? []),
+      // Of an option given with -o the first counts, so the checks stand before the admins' arguments. Of -S the last does.
+      ...(pin ? ["-S", pin.socket] : []),
       ...sshArgs,
       "-l", target.user,
       target.host,

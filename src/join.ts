@@ -205,9 +205,8 @@ echo "The machine's SSH host key is $(ssh-keygen -l -f "$host_key" | cut -d ' ' 
 echo "Waiting for the answer. You may stop this with Ctrl-C: the link works for an hour all the same."
 
 # An hour, as long as the link works. The head may be away for a while meanwhile.
-tries=1200
-while [ $tries -gt 0 ]; do
-  tries=$((tries - 1))
+end=$(($(date +%s) + 3600))
+while [ "$(date +%s)" -lt "$end" ]; do
   sleep 3
   ask "$head/api/join/$code" 2> /dev/null || continue
   case $status in

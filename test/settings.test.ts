@@ -438,6 +438,8 @@ describe("settings that apply while the head runs", () => {
     expect(option("hostkeyalgorithms", "m2")).toContain(",");
 
     expect(option("stricthostkeychecking", "m1")).toBe("true");
+    expect(option("updatehostkeys", "m1")).toBe("false");
+    expect(option("verifyhostkeydns", "m1")).toBe("false");
     expect(option("stricthostkeychecking", "m2")).toBe("accept-new");
     expect(option("globalknownhostsfile", "m1")).toBe("/dev/null");
 
@@ -445,10 +447,19 @@ describe("settings that apply while the head runs", () => {
     expect(option("userknownhostsfile", "m1", null, join(hostKeysDir, "m1:2222"))).toBe(join(hostKeysDir, "m1:2222"));
     expect(option("controlpath", "m1", null, join(hostKeysDir, "m1:2222")) ?? "none").toBe("none");
 
-    extraArgs = ["UserKnownHostsFile=/dev/null", "StrictHostKeyChecking=no", "HostKeyAlgorithms=ecdsa-sha2-nistp256", "GlobalKnownHostsFile=/x"].flatMap((o) => ["-o", o]);
-    expect(["userknownhostsfile", "stricthostkeychecking", "hostkeyalgorithms", "globalknownhostsfile"].map((o) => option(o, "m1")))
-      .toEqual([join(hostKeysDir, "m1:22"), "true", "ssh-ed25519", "/dev/null"]);
+    const names = ["userknownhostsfile", "stricthostkeychecking", "hostkeyalgorithms", "globalknownhostsfile", "updatehostkeys", "verifyhostkeydns", "controlpath"];
+    const options = (...target: Parameters<ShownExecutor["line"]>) => names.map((name) => option(name, ...target));
+    const pinned = options("m1");
+    const checked = options("m1", null, join(hostKeysDir, "m1:22"));
+    extraArgs = [
+      "UserKnownHostsFile=/dev/null", "StrictHostKeyChecking=no", "HostKeyAlgorithms=ecdsa-sha2-nistp256", "GlobalKnownHostsFile=/x",
+      "UpdateHostKeys=yes", "VerifyHostKeyDNS=yes", "ControlPath=/x",
+    ].flatMap((o) => ["-o", o]);
+    extraArgs.push("-S", "/x"); // wins over any ControlPath
+    expect(options("m1")).toEqual(pinned);
+    expect(options("m1", null, join(hostKeysDir, "m1:22"))).toEqual(checked);
     expect(option("userknownhostsfile", "m2")).toBe("/dev/null");
+    expect(option("controlpath", "m2")).toBe("/x");
   });
 
   it("fails rather than trust any host key when the one on record cannot be read", () => {
@@ -464,7 +475,7 @@ describe("settings that apply while the head runs", () => {
     class LoggedExecutor extends SshExecutor {
       protected override argv(...args: Parameters<SshExecutor["argv"]>): string[] {
         const line = super.argv(...args);
-        const path = line.find((a) => a.startsWith("ControlPath="))!.slice("ControlPath=".length);
+        const path = line.includes("-S") ? line[line.lastIndexOf("-S") + 1] : line.find((a) => a.startsWith("ControlPath="))!.slice("ControlPath=".length);
         return ["sh", "-c", 'echo "$0" >> "$1"', `${line.includes("-O") ? "close" : "run"} ${path}`, log];
       }
     }
