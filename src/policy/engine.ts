@@ -1,6 +1,6 @@
 import type { AgentEvent, Store } from "../db.ts";
 import { INTERRUPTED, TURNED_OFF } from "./agent.ts";
-import { outlastsOff, redactEvent, type PolicyEvent } from "./events.ts";
+import { outlastsOff, redactEvent, urgency, type PolicyEvent } from "./events.ts";
 import type { Redact } from "./redact.ts";
 
 /** One attempt at a batch of events with one provider; resolves to whether it succeeded. */
@@ -16,6 +16,13 @@ export interface AgentRunner {
  * provider's, `roundPauseMs` passes and it starts over, for ever.
  */
 export const RETRY = { pausesMs: [10_000, 60_000], roundPauseMs: 10 * 60_000 };
+
+/** How long after the last run began an event that is not urgent may start another, in ms, by its `urgency`. */
+export interface Gaps {
+  soon: number;
+  routine: number;
+}
+export const SOON_MS = 60_000;
 
 /** A run is given at most this many events, so that a backlog does not outgrow what a model can read. */
 const BATCH = 100;
@@ -36,14 +43,25 @@ export interface AgentStatus {
 
 /**
  * Decides when the policy agent runs. Events are recorded in the database
- * and wait there until a run that was given them succeeds. At most one run
- * is in progress; everything that arrives meanwhile joins the next one, also
- * if that is another attempt after a failed one.
+ * and wait there until a run that was given them succeeds. How soon one
+ * starts a run depends on its `urgency`; a run is given all that wait then,
+ * urgent or not, up to `BATCH`: if more wait, the next follows at once. At
+ * most one run is in progress; everything that arrives meanwhile joins the
+ * next one, also if that is another attempt after a failed one.
  */
 export class PolicyEngine {
   private running: Promise<void> | null = null;
   private attempt: AbortController | null = null;
   private pause: { until: number; end: () => void } | null = null;
+  /**
+   * When the last run began, and when the events that came since may start
+   * the next: by the clock of `performance`, which nobody sets back. Not kept
+   * over a restart, after which what waits is due at once.
+   */
+  private began = -Infinity;
+  private due = Infinity;
+  /** Set while nothing runs and `due` is still to come. */
+  private timer: NodeJS.Timeout | undefined;
   /** Failed attempts in the current round; see `RETRY`. */
   private failed = 0;
   /** Counts the changes of the agent's settings. */
@@ -57,6 +75,7 @@ export class PolicyEngine {
   private agent: () => AgentRunner[];
   private redact: Redact;
   private retry: typeof RETRY;
+  private gaps: () => Gaps;
 
   /**
    * @param agent the agent as configured at this moment: a runner per provider, the main one
@@ -64,12 +83,14 @@ export class PolicyEngine {
    *   a change of its settings applies from the next run, and a run in progress finishes as it
    *   started; but turning the agent off stops it.
    * @param options.redact takes the agent's API keys out of the events that are recorded.
+   * @param options.gaps as set at this moment.
    */
-  constructor(store: Store, agent: () => AgentRunner[], options: { redact: Redact; retry?: typeof RETRY | undefined }) {
+  constructor(store: Store, agent: () => AgentRunner[], options: { redact: Redact; retry?: typeof RETRY | undefined; gaps: () => Gaps }) {
     this.store = store;
     this.agent = agent;
     this.redact = options.redact;
     this.retry = options.retry ?? RETRY;
+    this.gaps = options.gaps;
     this.wasOn = this.enabled;
   }
 
@@ -92,6 +113,8 @@ export class PolicyEngine {
   emit(event: PolicyEvent): void {
     if (!(this.enabled || outlastsOff(event))) return;
     this.store.addAgentEvent(redactEvent(event, this.redact));
+    const gap = { now: 0, ...this.gaps() }[urgency(event, () => this.store.someQueueIsEmpty())];
+    this.due = Math.min(this.due, this.began + gap);
     this.wake();
   }
 
@@ -99,6 +122,7 @@ export class PolicyEngine {
   start(): void {
     this.store.failUnfinishedAgentRuns(INTERRUPTED);
     this.handOver();
+    this.due = -Infinity;
     this.wake();
   }
 
@@ -112,18 +136,20 @@ export class PolicyEngine {
     // Its events wait until the agent is on again, also if that is at once.
     if (!this.wasOn) this.attempt?.abort(TURNED_OFF);
     if (!wasOn) this.handOver();
+    this.due = -Infinity;
     this.wake();
   }
 
   /** Stops a run in progress, whose events then wait for the next start, and starts no more. */
   async stop(): Promise<void> {
     this.stopped = true;
+    clearTimeout(this.timer);
     this.attempt?.abort(INTERRUPTED);
     this.pause?.end();
     await this.running;
   }
 
-  /** Resolves when no run is in progress and none is about to start, though one may follow after a pause. */
+  /** Resolves when no run is in progress and none is about to start, though one may follow after a pause or when it is due. */
   idle(): Promise<void> {
     return this.running && !this.pause ? new Promise((resolve) => this.whenIdle.push(resolve)) : Promise.resolve();
   }
@@ -136,33 +162,49 @@ export class PolicyEngine {
     });
   }
 
+  /** Starts to run if something is due, or sees to it that this is done when it is. Without effect during a run or a pause after a failed one, which look themselves. */
   private wake(): void {
-    if (!this.stopped) this.running ??= this.drain();
+    if (this.stopped || this.running) return;
+    clearTimeout(this.timer);
+    const wait = this.due - performance.now();
+    if (wait <= 0) this.running = this.drain();
+    else if (wait < Infinity) this.timer = setTimeout(() => this.wake(), wait).unref();
   }
 
   private async drain(): Promise<void> {
     // Yield once, so events emitted together start in the same batch.
     await Promise.resolve();
-    for (;;) {
+    while (this.due <= performance.now()) {
       const { generation } = this;
       const next = this.next();
       if (!next) break;
-      if (await this.run(next)) this.failed = 0;
+      if (await this.run(next)) {
+        this.failed = 0;
+        continue;
+      }
+      // Its events are due, however little urgent, as soon as another attempt may be made.
+      this.due = -Infinity;
       // Settings that changed during a failed run are tried without a pause.
-      else if (generation === this.generation) await this.sleep(this.pauseAfterFailure());
+      if (generation === this.generation) await this.sleep(this.pauseAfterFailure());
     }
-    // No `await` since the look at the events that found none: one that comes from here on starts anew.
+    // No `await` since the look at what is due: an event that comes from here on is seen to anew, as is one that is due later.
     this.running = null;
     this.reportIdle();
+    this.wake();
   }
 
   /** The next attempt, or null if there is nothing to do; a look at the events that fails counts as a failed attempt. */
   private next(): ((signal: AbortSignal) => Promise<boolean>) | null {
     if (this.stopped) return null;
+    this.due = Infinity;
     try {
       const runners = this.agent();
-      const events = runners.length > 0 ? this.store.takeAgentEvents(BATCH) : [];
-      if (events.length === 0) return null;
+      const waiting = runners.length > 0 ? this.store.takeAgentEvents(BATCH + 1) : [];
+      if (waiting.length === 0) return null;
+      this.began = performance.now();
+      const events = waiting.slice(0, BATCH);
+      // What is left over has waited for this run already.
+      if (waiting.length > BATCH) this.due = this.began;
       // None is left if the last one became unusable during a pause: from the start then.
       if (!this.turn(runners)) this.failed = 0;
       const runner = this.turn(runners)!;

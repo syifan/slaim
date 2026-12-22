@@ -171,7 +171,7 @@ function providerState(settings: ProviderSettings, chatgpt: ChatGPT): { setUp: b
 
 interface ProviderFormProps {
   section: keyof typeof PROVIDERS;
-  settings: ProviderSettings & { maxSteps?: number };
+  settings: ProviderSettings & { maxSteps?: number; wakeMinutes?: number };
   chatgpt: ChatGPT;
   /** What follows from signing out of ChatGPT. */
   signingOut: string;
@@ -181,7 +181,7 @@ function ProviderForm({ section, settings, chatgpt, signingOut }: ProviderFormPr
   const says = PROVIDERS[section];
   const queryClient = useQueryClient();
   const { setUp, text } = providerState(settings, chatgpt);
-  const [form, setForm] = useState({ provider: settings.provider, model: settings.model ?? "", baseURL: settings.baseURL ?? "", maxSteps: String(settings.maxSteps ?? ""), apiKey: "" });
+  const [form, setForm] = useState({ provider: settings.provider, model: settings.model ?? "", baseURL: settings.baseURL ?? "", maxSteps: String(settings.maxSteps ?? ""), wakeMinutes: String(settings.wakeMinutes ?? ""), apiKey: "" });
   const save = useSaveSettings(section, section === "agent" ? "Policy agent settings saved" : "Backup settings saved");
   const removeKey = useSaveSettings(section, says.removed);
   // Not an action with a notification: the answer stays on the page, next to the settings it is about.
@@ -198,6 +198,7 @@ function ProviderForm({ section, settings, chatgpt, signingOut }: ProviderFormPr
         provider: form.provider,
         model: form.model.trim() || null,
         ...(settings.maxSteps === undefined ? {} : { maxSteps: Number(form.maxSteps) }),
+        ...(settings.wakeMinutes === undefined ? {} : { wakeMinutes: Number(form.wakeMinutes) }),
         ...(onPlan ? { baseURL: null, apiKey: null } : { baseURL: form.baseURL.trim() || null }),
         // An empty field keeps the stored key.
         ...(!onPlan && form.apiKey ? { apiKey: form.apiKey } : {}),
@@ -247,6 +248,7 @@ function ProviderForm({ section, settings, chatgpt, signingOut }: ProviderFormPr
             />
           )}
           {settings.maxSteps !== undefined && <TextInput label="Maximum steps per run" description="Upper bound on model calls in one agent run." type="number" min={1} step={1} value={form.maxSteps} onChange={(e) => set({ maxSteps: e.currentTarget.value })} />}
+          {settings.wakeMinutes !== undefined && <TextInput label="Minutes between routine runs" description="Tasks that finish start a run no sooner than this after the last one began; new jobs and messages start one at once. The agent is told to give each machine about three times as much work." type="number" min={1} max={1440} step="any" value={form.wakeMinutes} onChange={(e) => set({ wakeMinutes: e.currentTarget.value })} />}
           {!onPlan && (
             <PasswordInput
               label="API key"

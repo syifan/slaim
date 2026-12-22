@@ -53,6 +53,22 @@ describe("job submission", () => {
     expect((await c.api("alice", "POST", "/api/jobs", { tasks: [{ command: "a", resources: { cores: 1, memoryMb: 1 } }] })).status).toBe(201);
   });
 
+  it("takes how long a task is expected to take from the task, else from the job, else from nobody", async () => {
+    const c = testCluster();
+    const estimates = async (body: Record<string, unknown>) => {
+      const res = await c.api("alice", "POST", "/api/jobs", { resources: { cores: 1, memoryMb: 1 }, ...body });
+      expect(res.status).toBe(201);
+      const tasks = (await c.api("alice", "GET", `/api/jobs/${res.body.id}/tasks`)).body;
+      return [res.body.defaultEstimateMinutes, tasks.map((t: any) => t.estimateMinutes)];
+    };
+    expect(await estimates({ estimateMinutes: 45, tasks: [{ command: "a" }, { command: "b", estimateMinutes: 0.25 }] })).toEqual([45, [45, 0.25]]);
+    expect(await estimates({ tasks: [{ command: "a" }, { command: "b", estimateMinutes: 90 }] })).toEqual([null, [null, 90]]);
+    for (const estimateMinutes of [0, -5, "10", null]) {
+      expect((await c.api("alice", "POST", "/api/jobs", job(1, { estimateMinutes }))).status, String(estimateMinutes)).toBe(400);
+      expect((await c.api("alice", "POST", "/api/jobs", job(1, { tasks: [{ command: "a", estimateMinutes }] }))).status, String(estimateMinutes)).toBe(400);
+    }
+  });
+
   it("refuses the whole job if one task is left without cores or memory, and names it", async () => {
     const c = testCluster();
     const res = await c.api("alice", "POST", "/api/jobs", { resources: { cores: 1 }, tasks: [{ command: "a", resources: { memoryMb: 1 } }, { command: "b" }] });

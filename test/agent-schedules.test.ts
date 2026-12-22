@@ -40,6 +40,36 @@ const NEVER = { pausesMs: [1e9, 1e9], roundPauseMs: 1e9 };
 const AT_ONCE = { pausesMs: [1, 1], roundPauseMs: 1 };
 const wakeups = async (c: TestCluster) => ((await c.api("bob", "GET", "/api/agent/wakeups")).body as any[]).map((w) => [w.id, new Date(w.at).toISOString(), w.repeat?.at ?? null]);
 
+describe("how often the agent runs", () => {
+  it("is a setting that applies at once, in what starts a run and in what the agent is told", async () => {
+    const model = reacting(() => null);
+    const c = testCluster({ model, agentGaps: "real" });
+    await c.addMachine("m1");
+    wide(c);
+    await submit(c, job(2));
+    expect(shown(model, 0)).toContain("no sooner than 10 minutes after this run began: give each machine about 30 minutes of work.");
+    c.enqueue(1, "m1");
+    await settle(c);
+    c.executor.finish(dir("1-0"), 0);
+    await tick(c);
+    expect(await runs(c)).toHaveLength(1); // the finished task waits
+
+    const saved = await c.api("admin", "PUT", "/api/admin/settings/agent", { wakeMinutes: 1.5 });
+    expect(saved.body.agent.wakeMinutes).toBe(1.5);
+    await settle(c);
+    expect((await runs(c))[0].events).toMatchObject([{ type: "tasks_finished", jobId: 1 }]);
+    expect(shown(model, -1)).toContain("no sooner than 1.5 minutes after this run began: give each machine about 5 minutes of work.");
+    expect(c.slaim.store.listAudit(1)).toMatchObject([{ user: "admin", key: "agent.wakeMinutes", oldValue: "10", newValue: "1.5" }]);
+
+    // Urgent things do not wait.
+    c.executor.finish(dir("2-0"), 0);
+    await tick(c);
+    expect(await runs(c)).toHaveLength(2);
+    await ask(c, "how is it going?");
+    expect((await runs(c))[0].events.map((e: any) => e.type)).toEqual(["tasks_finished", "session_started"]);
+  });
+});
+
 describe("a new job", () => {
   it("asks for no scheduling pass by itself: the agent's enqueue does, and its tasks start", async () => {
     const model = scripted(say("Job 1 waits for the note."), enqueue("m1", 1), say("Queued."));
@@ -84,7 +114,7 @@ describe("a new job", () => {
     expect(await getJob(c, 1)).toMatchObject({ state: "held", taskCounts: { queued: 2 } });
     await c.api("alice", "POST", "/api/jobs/1/start");
     await settle(c);
-    expect((await runs(c))[0].events).toEqual([{ type: "tasks_queued", jobId: 1, tasks: 2 }]);
+    expect((await runs(c))[0].events).toEqual([{ type: "job_started", jobId: 1, tasks: 2 }]);
     expect(places(c)).toEqual(["m1", "m1"]);
   });
 
@@ -164,9 +194,13 @@ describe("a rule that depends on time", () => {
     first.executor.finish(dir("3-0"), 0);
     await tick(first);
     expect(places(first).slice(0, 4)).toEqual(["succeeded", "queued", "succeeded", "m2"]); // m1 stays empty
-    expect((await runs(first))[0].events).toEqual([
-      { type: "tasks_finished", jobId: 1, machine: "m1", succeeded: 1, failed: 0, cancelled: 0 },
-      { type: "tasks_finished", jobId: 1, machine: "m2", succeeded: 1, failed: 0, cancelled: 0 },
+    // It is told that m2's queue ran empty, but not of m1's, which it emptied itself.
+    expect((await runs(first)).slice(0, 2).map((r: any) => r.events)).toEqual([
+      [{ type: "queue_empty", machine: "m2" }],
+      [
+        { type: "tasks_finished", jobId: 1, machine: "m1", succeeded: 1, failed: 0, cancelled: 0 },
+        { type: "tasks_finished", jobId: 1, machine: "m2", succeeded: 1, failed: 0, cancelled: 0 },
+      ],
     ]);
     await first.slaim.stop();
 
@@ -579,7 +613,8 @@ describe("what the agent does with a job", () => {
     await settle(c);
     c.slaim.policy.emit({ type: "wakeup_due", wakeupId: 1, at: Date.now(), note: "start the oldest" });
     await settle(c);
-    const [run] = await runs(c);
+    // The last run is told that m1's queue is empty again.
+    const [, run] = await runs(c);
     const listed = JSON.parse(c.slaim.store.getAgentRun(run.id)!.prompt.split("## Cluster state\n")[1]!);
     expect([listed.unfinishedJobsNotListed, listed.activeJobs.length, listed.activeJobs.some((j: any) => j.id === 1)]).toEqual([5, 200, false]);
     const [first] = outputs(c, run.id);
@@ -634,7 +669,7 @@ describe("what the agent does with a job", () => {
     await turn(true); // the finished task, and job 2, which came while it was off
     expect((await runs(c))[0]).toMatchObject({
       summary: "Queued.",
-      events: [{ type: "tasks_finished", jobId: 1, machine: "m1", succeeded: 1 }, { type: "job_submitted", jobId: 2 }],
+      events: [{ type: "tasks_finished", jobId: 1, machine: "m1", succeeded: 1 }, { type: "queue_empty", machine: "m1" }, { type: "job_submitted", jobId: 2 }],
     });
     expect(places(c, 2)).toEqual(["pending on m1"]);
   });

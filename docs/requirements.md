@@ -89,6 +89,10 @@ Items under **Deferred** are agreed to be left out of the first version.
 - Each task declares its resources: cores, memory, GPU count, optional disk.
   The job may give defaults, which a task overrides one by one. The user's
   agent estimates these.
+- A task may also say how long it is expected to take, in minutes, with a
+  default for the job. The instructions for users' agents ask for it where
+  there is a basis for it. It only helps to judge how much work a machine's
+  queue holds: it never limits, stops or delays a task.
 - A job may have constraints (OS, arch, labels), which hold for all its tasks.
 - GPUs are only counted. slaim does not pick GPU indices; every task on a
   machine sees all its GPUs and the program decides.
@@ -147,8 +151,16 @@ only to hardware safety.
 ### Machines' queues
 
 - A machine's queue is an ordered list of pending tasks. It has no size
-  limit: the agent keeps each machine supplied, and is woken whenever tasks
-  end.
+  limit: the agent gives each machine about three times as much work as lasts
+  for the interval between its routine runs (30 minutes by default). Tasks beyond that stay
+  in the global queue, from where they can still go to any machine. A small or
+  urgent job does not wait behind a big one merely because the queues are
+  full: the agent then puts its tasks first.
+- How much work a machine has is judged in minutes, of its running and
+  pending tasks, by the resource that they need most of. How long a task
+  takes is what its submission says; else the last successful run of the same
+  command; else the median of the program's recent successful runs; else
+  unknown, and the agent sees how many such tasks there are.
 - The agent's tools, never raw SQL: **enqueue** (a job's queued tasks onto a
   machine, a count in submission order, optionally within a range of
   indices; several entries at once), **dequeue** (back to the global queue:
@@ -305,16 +317,24 @@ only to hardware safety.
   queryable through the API.
 - Every change the agent makes is logged with a reason and shown on the
   website.
-- It is **event-triggered**, not periodic. Every event wakes it: new job or
-  session, a message, end of a lasting session, an admin's change of the
-  global note or of a machine's note, a wake-up, tasks added to the global
-  queue, tasks that ended (succeeded, failed or cancelled), running tasks
-  lost, a machine's status changed (ready, draining, unreachable, error,
-  removed), long-waiting jobs.
-- Events are coalesced: at most one agent run at a time; events arriving
-  during a run are batched into the next run. Events that count tasks add
-  up per kind, job and machine while they wait. They wait in the database
-  until a run that was given them succeeds.
+- It is **event-triggered**, not periodic. Every event wakes it, but few and
+  large runs are wanted, so not every one does so at once:
+  - At once: new job, a held job started by its owner, new session, a
+    message, end of a lasting session, an admin's change of the global note or
+    of a machine's note, a wake-up.
+  - Not before one minute after the last run began: a machine's queue ran
+    empty while tasks wait in the global queue (told once, and not if the
+    agent emptied it), running tasks lost, tasks back in their queue instead
+    of started, a machine's status changed (ready, draining, unreachable,
+    error, removed), long-waiting jobs, and tasks added to an open job while
+    the queue of a machine that takes tasks is empty.
+  - Not before 10 minutes after the last run began (a setting): tasks that
+    ended (succeeded, failed or cancelled), other tasks added to an open job.
+- Events are coalesced: at most one agent run at a time, which is given all
+  that wait, urgent or not, up to 100 events; if more wait, the next run
+  follows at once. Events arriving during a run are batched into the next run.
+  Events that count tasks add up per kind, job and machine while they wait.
+  They wait in the database until a run that was given them succeeds.
 - A run has no time limit. A failed one is tried again for ever: three times
   with the main provider, then three times with the backup provider if one is
   set, then after a longer pause from the start. Each attempt learns what
@@ -464,7 +484,7 @@ only to hardware safety.
 - A separate URL for workers, for when the website is exposed through a
   tunnel while workers stay on the private network.
 - PostgreSQL as the database, and migrating existing deployments' data and
-  configuration.
+  configuration, but for converting the database of the version before.
 - Abuse prevention.
 - Messages that reach users outside the website and the API: e-mail, webhooks.
 - Conversations about single tasks, and attachments.

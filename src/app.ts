@@ -9,7 +9,7 @@ import type { Executor } from "./executor/types.ts";
 import { Monitor } from "./monitor.ts";
 import { runAgent } from "./policy/agent.ts";
 import { ChatGPT } from "./policy/chatgpt.ts";
-import { PolicyEngine, type AgentRunner, type RETRY } from "./policy/engine.ts";
+import { PolicyEngine, SOON_MS, type AgentRunner, type Gaps, type RETRY } from "./policy/engine.ts";
 import { agentModel, isSetUp, modelName } from "./policy/model.ts";
 import { redactor, type Redact } from "./policy/redact.ts";
 import { Settings, type ProviderSettings } from "./settings.ts";
@@ -25,6 +25,8 @@ export interface Dependencies {
   agentModel?: (settings: ProviderSettings) => LanguageModel | null;
   /** The pauses between the agent's attempts; tests pass short ones. */
   agentRetry?: typeof RETRY;
+  /** How long after the last run's begin events that are not urgent start another; tests pass none. */
+  agentGaps?: () => Gaps;
   /** For talking to GitHub, and to OpenAI with a ChatGPT plan; tests pass a fake. */
   fetch?: typeof globalThis.fetch;
 }
@@ -69,7 +71,7 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     return [main, ...(isSetUp(backup, chatgpt) ? [backup] : [])].map((p) => {
       const run: AgentRunner = (events, signal) =>
         runAgent(store, events, {
-          model: model(p)!, provider: p.provider, modelName: modelName(p), maxSteps: main.maxSteps, redact, signal,
+          model: model(p)!, provider: p.provider, modelName: modelName(p), maxSteps: main.maxSteps, wakeMinutes: main.wakeMinutes, redact, signal,
           hooks: {
             emit: (e) => policy.emit(e),
             queuesChanged: () => void monitor.requestSchedule(),
@@ -80,7 +82,11 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
       return run;
     });
   };
-  const policy = new PolicyEngine(store, runners, { redact: (value) => currentRedactor()(value), retry: deps.agentRetry });
+  const policy = new PolicyEngine(store, runners, {
+    redact: (value) => currentRedactor()(value),
+    retry: deps.agentRetry,
+    gaps: deps.agentGaps ?? (() => ({ soon: SOON_MS, routine: settings.get("agent").wakeMinutes * 60_000 })),
+  });
   const monitor = new Monitor(store, executor, dispatcher, (e) => policy.emit(e), () => settings.get("monitor"));
   const closing = new AbortController();
   const auth = new Auth(store, config.auth, deps.fetch);

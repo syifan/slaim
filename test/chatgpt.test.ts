@@ -596,6 +596,57 @@ describe("the settings of a provider that is paid from the plan", () => {
   });
 });
 
+describe("with an interval between routine runs", () => {
+  /** So long that nothing but an urgent event starts a second run by itself. */
+  const agentGaps = () => ({ soon: 1e9, routine: 1e9 });
+  const changed = (c: TestCluster, machine: string) => c.slaim.policy.emit({ type: "machine_changed", machine, status: "ready" });
+
+  it.each<[what: string, act: (c: TestCluster) => Promise<unknown>, provider: string]>([
+    ["a test that ends the pause", async (c) => expect(await test(c)).toEqual({ ok: true }), "chatgpt"],
+    ["a new sign-in", async (c) => (await c.api("admin", "DELETE", "/api/admin/chatgpt"), await signIn(c)), "chatgpt"],
+    ["another provider", (c) => (answersFor(plain()), put(c, "agent", backup)), "openai"],
+  ])("what waits is tried at once after %s", async (_, act, provider) => {
+    const c = await onPlan({ agentGaps });
+    changed(c, "m1");
+    await vi.waitFor(async () => expect((await runs(c))[0]?.summary).toBe("OK"));
+    openai.answers.push(limitReached());
+    expect((await test(c)).ok).toBe(false);
+    changed(c, "m2");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await runs(c)).toHaveLength(1); // it is not due
+    await act(c);
+    await vi.waitFor(async () => expect(await runs(c)).toHaveLength(2));
+    await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ provider, error: null, summary: expect.any(String) }));
+  });
+
+  it("a run that a sign-out stopped leaves its events, which run at the next sign-in, and holds back nothing urgent", async () => {
+    const c = await onPlan({ agentGaps });
+    openai.next.push({ url: RESPONSES, answer: () => new Promise(() => {}) });
+    changed(c, "m1");
+    await vi.waitFor(() => expect(openai.to(RESPONSES)).toHaveLength(1));
+    await c.api("admin", "DELETE", "/api/admin/chatgpt");
+    await c.slaim.policy.idle();
+    expect(await runs(c)).toMatchObject([{ error: expect.any(String) }]);
+    expect(c.slaim.store.takeAgentEvents(10).map((e) => e.event)).toEqual([{ type: "machine_changed", machine: "m1", status: "ready" }]);
+
+    await signIn(c);
+    await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ summary: "OK" }));
+    expect(await runs(c)).toHaveLength(2);
+    expect(c.slaim.store.takeAgentEvents(10)).toEqual([]);
+    await c.api("alice", "POST", "/api/sessions", { text: "please" });
+    await vi.waitFor(async () => expect(await runs(c)).toMatchObject([{ summary: "OK" }, { summary: "OK" }, { error: expect.any(String) }]));
+  });
+
+  it("the interval is kept when the provider changes, and the backup has none", async () => {
+    const c = cluster();
+    expect((await put(c, "agent", { apiKey: KEY, wakeMinutes: 15 })).status).toBe(200);
+    for (const change of [{ provider: "chatgpt", apiKey: null }, { provider: "anthropic", model: "m" }, { provider: "openai" }]) {
+      expect((await put(c, "agent", change)).body.agent).toMatchObject({ provider: change.provider, wakeMinutes: 15 });
+    }
+    expect((await put(c, "agent", { provider: "chatgpt", wakeMinutes: 5 })).body.agent.wakeMinutes).toBe(5);
+  });
+});
+
 describe("a run that is paid from the plan", () => {
   /** The same answer, after which the connection is lost. */
   const cut = (answer: Response) => {
