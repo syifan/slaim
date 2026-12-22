@@ -191,7 +191,13 @@ export class SshExecutor implements Executor {
    */
   protected async stream(target: Target, script: string): Promise<Readable> {
     const release = await this.acquire(target, "stream");
-    const child = this.spawnShell(target, script);
+    let child: ChildProcess;
+    try {
+      child = this.spawnShell(target, script);
+    } catch (e) {
+      release(); // no process, so no `close` below
+      throw e;
+    }
     const out = new PassThrough();
     let stderr = "";
     child.stderr!.on("data", (d) => (stderr += d));

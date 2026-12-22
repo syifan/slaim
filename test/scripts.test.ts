@@ -19,7 +19,10 @@ class LocalExecutor extends SshExecutor {
   constructor() {
     super({ keyPath: "/dev/null", hostKeysDir: "/dev/null" });
   }
+  /** Set while there is no command line to run, as when the host key on record cannot be read. */
+  failure: Error | null = null;
   protected override argv(): string[] {
+    if (this.failure) throw this.failure;
     return ["perl", "-MPOSIX", "-e", "setsid(); exec @ARGV", "env", `HOME=${this.home}`, "sh"];
   }
   /** Streams the output of an arbitrary script, as the file downloads do. */
@@ -194,6 +197,15 @@ describe("worker scripts on this machine", () => {
     expect(Date.now() - begun).toBeLessThan(2000); // well before any download ends
     for (const s of streams) s.destroy();
     for (const s of await Promise.all(waiting)) s.destroy();
+  });
+
+  it("downloads again after downloads that could not even start", async () => {
+    const executor = new LocalExecutor();
+    executor.failure = new Error("the host key cannot be read");
+    // More than there are stream sessions.
+    for (let i = 0; i < 4; i++) await expect(executor.streamOf("printf whole")).rejects.toThrow("the host key cannot be read");
+    executor.failure = null;
+    expect(await text(await executor.streamOf("printf whole"))).toBe("whole");
   });
 
   it("reports load, free memory and free disk", async () => {
