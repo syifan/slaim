@@ -76,6 +76,20 @@ test("the console has a tab per area and opens on the users", async () => {
   expect(await screen.findByText("admin")).toBeTruthy();
 });
 
+test("the open tab is in the address, and stays open when the page is loaded again", async () => {
+  serve();
+  const { unmount, address } = renderApp(<Admin />, "/admin?tab=nonsense");
+  expect(await screen.findByText("admin")).toBeTruthy();
+  await openTab("Policy agent");
+  expect(await screen.findByText(/^The agent is off/)).toBeTruthy();
+  expect(address()).toBe("/admin?tab=agent");
+  unmount();
+  renderApp(<Admin />, "/admin?tab=agent");
+  expect(await screen.findByText(/^The agent is off/)).toBeTruthy();
+  await openTab("Users");
+  expect(await screen.findByText("admin")).toBeTruthy();
+});
+
 test("models are added at the end, and the key that was typed never comes back", async () => {
   const writes = await agentPage([]);
   expect(screen.getByText(/The agent is off: it has no model/)).toBeTruthy();
@@ -326,7 +340,10 @@ test("to sign in with ChatGPT is to add the subscription: a new tab, then the ad
 });
 
 test("a sign-in goes on where it was if the page is loaded again meanwhile", async () => {
-  await agentPage([OPENAI], { signInUrl: SIGN_IN_URL }, signingIn);
+  const settings = { ...defaults(), agentModels: [OPENAI] };
+  settings.chatgpt.signInUrl = SIGN_IN_URL;
+  serve(signingIn(settings), settings);
+  renderApp(<Admin />, "/admin?tab=agent"); // the address keeps the open tab
   await userEvent.type((await form()).getByLabelText("Address of the page that does not load"), `${ADDRESS}{Enter}`);
   await waitFor(() => expect(listed()).toHaveLength(2));
   expect(screen.queryByRole("form", { name: "New model" })).toBeNull();

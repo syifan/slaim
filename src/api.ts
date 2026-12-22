@@ -798,10 +798,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       throw e;
     }
   };
-  const recordSignIn = (c: Context<Env>, before: ChatGPTView) => {
+  const logSignIn = (c: Context<Env>, before: ChatGPTView) => {
     const account = ({ state, email }: ChatGPTView) => (state === "none" ? "(not signed in)" : `signed in${email ? ` as ${email}` : ""}`);
     store.addAudit(c.get("user").login, "chatgpt", account(before), account(chatgpt.view()));
-    policy.settingsChanged();
   };
 
   /** The policy agent's models, which it tries in the order of the list. */
@@ -839,15 +838,21 @@ export function createApi(ctx: ApiContext): Hono<Env> {
    * whether OpenAI ended the session as well.
    */
   app.delete("/api/admin/settings/agentModels/:id", async (c) => {
+    const remove = () => settings.removeModel(modelId(c), c.get("user").login);
     const left = onSubscription();
-    const signsOut = left.length === 1 && left[0]!.id === modelId(c);
-    if (signsOut) await signingIn(() => chatgpt.refuseWhileFinishing());
-    if (!settings.removeModel(modelId(c), c.get("user").login)) throw noModel();
-    if (!signsOut) return changed(c);
-    const revoked = await signingIn(() => chatgpt.signOut((before) => {
-      if (before.state === "none") policy.settingsChanged();
-      else recordSignIn(c, before);
-    }));
+    if (left.length !== 1 || left[0]!.id !== modelId(c)) {
+      if (!remove()) throw noModel();
+      return changed(c);
+    }
+    const revoked = await signingIn(() => {
+      const ended = chatgpt.signOut((before) => {
+        remove();
+        if (before.state !== "none") logSignIn(c, before);
+      });
+      // Not only once OpenAI has answered.
+      policy.settingsChanged();
+      return ended;
+    });
     return c.json({ ...adminSettings(c), revoked });
   });
   /** One minimal call to the model with the saved settings. */
@@ -886,10 +891,11 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.post("/api/admin/chatgpt/callback", async (c) => {
     const { address } = parse(z.strictObject({ address: z.string().max(10_000) }), await json(c));
     const before = chatgpt.view();
-    await signingIn(() => chatgpt.finishSignIn(c.get("user").login, address));
-    if (!onSubscription().length) settings.addModel({ provider: "chatgpt" }, c.get("user").login);
-    recordSignIn(c, before);
-    return c.json(adminSettings(c));
+    await signingIn(() => chatgpt.finishSignIn(c.get("user").login, address, () => {
+      if (!onSubscription().length) settings.addModel({ provider: "chatgpt" }, c.get("user").login);
+      logSignIn(c, before);
+    }));
+    return changed(c);
   });
   app.get("/api/admin/audit", (c) => c.json(store.listAudit(limit(c, 200))));
 

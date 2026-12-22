@@ -325,12 +325,35 @@ describe("signing out of ChatGPT", () => {
     expect(await signOut(c)).toEqual({ status: 200, body: { revoked: true } });
     expect((await view(c)).state).toBe("none");
 
-    // Where nobody is signed in there is nothing to end, nor to log.
+  });
+
+  it("and signing in are one step with the change of the models: if one cannot be stored, neither is", async () => {
+    const c = cluster();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const failing = () => vi.spyOn(c.slaim.store, "addAudit").mockImplementationOnce(() => { throw new Error("disk full"); });
+    failing();
+    expect((await finish(c, openai.consent(await begin(c)))).status).toBe(500);
+    expect((await view(c)).state).toBe("none");
+    expect(await models(c)).toEqual([]);
+    expect(await audit(c)).toEqual([]);
+
+    await signIn(c);
+    failing();
+    expect((await signOut(c)).status).toBe(500);
+    expect((await view(c)).state).toBe("connected");
+    expect(await models(c)).toHaveLength(1);
+    expect(openai.to(REVOKE)).toEqual([]);
+    log.mockRestore();
+    expect(await signOut(c)).toEqual({ status: 200, body: { revoked: true } });
+  });
+
+  it("without having signed in ends and logs nothing", async () => {
+    const c = cluster();
     await addModel(c, { provider: "chatgpt" });
-    const logged = (await audit(c)).filter((a) => a.key === "chatgpt").length;
     expect((await signOut(c)).status).toBe(200);
-    expect((await audit(c)).filter((a) => a.key === "chatgpt")).toHaveLength(logged);
-    expect(openai.to(REVOKE)).toHaveLength(1);
+    expect(await models(c)).toEqual([]);
+    expect((await audit(c)).filter((a) => a.key === "chatgpt")).toEqual([]);
+    expect(openai.requests).toEqual([]);
   });
 
   it("forgets the tokens also when OpenAI cannot be told, and says so", async () => {

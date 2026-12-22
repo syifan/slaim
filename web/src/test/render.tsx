@@ -8,11 +8,11 @@ import { Providers } from "../Providers.tsx";
 
 /**
  * Renders inside the app's providers, at `path`. Also returns the query
- * client, to refetch at will, and `navigate`, to change the address as a link
- * elsewhere on the page would.
+ * client, to refetch at will, `navigate`, to change the address as a link
+ * elsewhere on the page would, and `address`, which says what it is now.
  */
 export function renderApp(ui: ReactElement, path = "/") {
-  const { hook, searchHook, navigate } = memoryLocation({ path });
+  const { hook, searchHook, navigate, history } = memoryLocation({ path, record: true });
   const queryClient = createQueryClient();
   const view = render(
     <Providers env="test">
@@ -21,7 +21,7 @@ export function renderApp(ui: ReactElement, path = "/") {
       </QueryClientProvider>
     </Providers>,
   );
-  return { ...view, queryClient, navigate };
+  return { ...view, queryClient, navigate, address: () => history.at(-1) };
 }
 
 /** Renders the whole app, which brings its own query client, at `path`. */

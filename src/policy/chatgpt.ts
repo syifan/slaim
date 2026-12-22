@@ -210,18 +210,22 @@ export class ChatGPT {
     return attempt && attempt.until > Date.now() ? attempt.url : null;
   }
 
-  /** Ends the admin's sign-in with the address that the browser was sent to. Throws a SignInError if that does not sign in. */
-  async finishSignIn(admin: string, address: string): Promise<void> {
+  /**
+   * Ends the admin's sign-in with the address that the browser was sent to.
+   * What `signedIn` stores is stored together with the session, or neither
+   * is. Throws a SignInError if that does not sign in.
+   */
+  async finishSignIn(admin: string, address: string, signedIn: () => void): Promise<void> {
     this.refuseIfTaken();
     this.finishing = true;
     try {
-      await this.finish(admin, address);
+      await this.finish(admin, address, signedIn);
     } finally {
       this.finishing = false;
     }
   }
 
-  private async finish(admin: string, address: string): Promise<void> {
+  private async finish(admin: string, address: string, signedIn: () => void): Promise<void> {
     const attempt = this.attempts.get(admin);
     if (!attempt || attempt.until <= Date.now()) throw new SignInError("This sign-in has expired, or the head was restarted. Start again.");
     const answer = parseAddress(address);
@@ -273,7 +277,10 @@ export class ChatGPT {
     const tokens = tokensSchema.safeParse(body);
     if (!tokens.success) throw new SignInError(INCOMPLETE);
     this.resting = null;
-    this.save({ ...account, since: Date.now(), tokens: received(tokens.data) });
+    this.store.transaction(() => {
+      this.save({ ...account, since: Date.now(), tokens: received(tokens.data) });
+      signedIn();
+    });
   }
 
   /** There is one session at most: one that is replaced could not be ended any more. */
@@ -283,23 +290,25 @@ export class ChatGPT {
     if (this.finishing || this.renewal) throw new SignInError(BUSY);
   }
 
-  /** Throws a SignInError while a sign-in is being finished, which would undo a sign-out. */
-  refuseWhileFinishing(): void {
+  /**
+   * Ends the session here at once, and calls `signedOut` with what was before:
+   * what that stores is stored together with it, or neither is. Only then tells
+   * OpenAI, which may take a minute; the promise is whether OpenAI ended the
+   * session too. Throws a SignInError while a sign-in is being finished, which
+   * would undo it.
+   */
+  signOut(signedOut: (before: ChatGPTView) => void): Promise<boolean> {
     if (this.finishing) throw new SignInError(BUSY);
+    const before = this.view();
+    this.store.transaction(() => {
+      this.save({ ...this.connection, since: undefined });
+      signedOut(before);
+    });
+    this.resting = null;
+    return this.endSession();
   }
 
-  /**
-   * Ends the session here and calls `signedOut` in the same moment, with what
-   * was before; only then tells OpenAI, which may take a minute. Returns
-   * whether OpenAI ended the session too. Throws a SignInError while a
-   * sign-in is being finished, which would undo it.
-   */
-  async signOut(signedOut: (before: ChatGPTView) => void): Promise<boolean> {
-    this.refuseWhileFinishing();
-    const before = this.view();
-    this.save({ ...this.connection, since: undefined });
-    this.resting = null;
-    signedOut(before);
+  private async endSession(): Promise<boolean> {
     // The tokens are forgotten after a renewal under way, or it would leave a session that nobody can end.
     await this.renewal?.catch(() => {});
     const { hostId, clientId, subject, email, tokens } = this.connection;
