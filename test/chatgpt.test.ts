@@ -454,8 +454,10 @@ describe("signing out of ChatGPT", () => {
     const signedOut = signOut(c);
     await vi.waitFor(async () => expect((await view(c)).state).toBe("none"));
     expect(c.slaim.policy.enabled).toBe(false);
+    expect(await models(c)).toEqual([]);
+    expect(JSON.stringify(c.slaim.store.getParam("chatgpt"))).not.toMatch(/-token-/);
     expect((await audit(c))[0]).toMatchObject({ oldValue: "signed in as ada@example.com", newValue: "(not signed in)" });
-    // The renewal would put its tokens in place of those of a new session.
+    // The renewal would give its tokens to whoever uses a new session.
     expect(await c.api("admin", "POST", SIGN_IN, {})).toMatchObject({ status: 400, body: { error: expect.stringMatching(/just being finished/) } });
     expect(openai.to(REVOKE)).toEqual([]);
 
@@ -464,6 +466,7 @@ describe("signing out of ChatGPT", () => {
     expect((await signedOut).body).toEqual({ revoked: true });
     expect(openai.to(REVOKE).map((r) => r.form.token)).toEqual(["refresh-token-3"]);
     expect(JSON.stringify(c.slaim.store.getParam("chatgpt"))).not.toMatch(/-token-/);
+    expect(c.slaim.chatgpt.secrets()).toEqual(expect.arrayContaining(["refresh-token-2", "access-token-3", "refresh-token-3"]));
     await signIn(c);
   });
 

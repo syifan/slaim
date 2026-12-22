@@ -53,7 +53,14 @@ interface Connection {
   /** The last sign-in did not give the permission to use the subscription: OpenAI must be told to ask for it again. */
   askAgain?: boolean | undefined;
   /** Not set either once OpenAI has ended the session. */
-  tokens?: { access: string; refresh: string; accessUntil: number; renewedAt: number } | undefined;
+  tokens?: Tokens | undefined;
+}
+
+interface Tokens {
+  access: string;
+  refresh: string;
+  accessUntil: number;
+  renewedAt: number;
 }
 
 /** The connection as admins see it. */
@@ -102,7 +109,7 @@ class Refusal extends Error {
 const tokensSchema = z.object({ access_token: z.string().min(1), refresh_token: z.string().min(1), expires_in: z.number().positive() });
 const signedInSchema = z.object({ id_token: z.string(), scope: z.string() });
 
-const received = (t: z.infer<typeof tokensSchema>): Connection["tokens"] => {
+const received = (t: z.infer<typeof tokensSchema>): Tokens => {
   const now = Date.now();
   return { access: t.access_token, refresh: t.refresh_token, accessUntil: now + t.expires_in * 1000, renewedAt: now };
 };
@@ -132,7 +139,7 @@ export class ChatGPT {
   private attempts = new Map<string, Attempt>();
   /** Whether a sign-in is being finished, of whichever admin. */
   private finishing = false;
-  private renewal: Promise<string> | null = null;
+  private renewal: Promise<Tokens> | null = null;
   private resting: Rest | null = null;
   private replaced: { tokens: string[]; until: number }[] = [];
 
@@ -286,35 +293,33 @@ export class ChatGPT {
   /** There is one session at most: one that is replaced could not be ended any more. */
   private refuseIfTaken(): void {
     if (this.view().state === "connected") throw new SignInError("Somebody is signed in to ChatGPT already. To sign out, remove the models on the ChatGPT subscription.");
-    // A renewal still under way is of the session before, and would put its tokens in place of the new ones.
+    // A renewal still under way is of the session before, and whoever uses the new one would be given its tokens.
     if (this.finishing || this.renewal) throw new SignInError(BUSY);
   }
 
   /**
-   * Ends the session here at once, and calls `signedOut` with what was before:
-   * what that stores is stored together with it, or neither is. Only then tells
-   * OpenAI, which may take a minute; the promise is whether OpenAI ended the
-   * session too. Throws a SignInError while a sign-in is being finished, which
-   * would undo it.
+   * Ends the session here at once and forgets its tokens, and calls
+   * `signedOut` with what was before: what that stores is stored together with
+   * it, or neither is. Only then tells OpenAI, which may take a minute; the
+   * promise is whether OpenAI ended the session too. Throws a SignInError
+   * while a sign-in is being finished, which would undo it.
    */
   signOut(signedOut: (before: ChatGPTView) => void): Promise<boolean> {
     if (this.finishing) throw new SignInError(BUSY);
     const before = this.view();
+    const { hostId, clientId, subject, email, tokens } = this.connection;
     this.store.transaction(() => {
-      this.save({ ...this.connection, since: undefined });
+      this.save({ hostId, clientId, subject, email });
       signedOut(before);
     });
     this.resting = null;
-    return this.endSession();
+    return tokens && clientId ? this.revoke(clientId, tokens) : Promise.resolve(true);
   }
 
-  private async endSession(): Promise<boolean> {
-    // The tokens are forgotten after a renewal under way, or it would leave a session that nobody can end.
-    await this.renewal?.catch(() => {});
-    const { hostId, clientId, subject, email, tokens } = this.connection;
-    this.save({ hostId, clientId, subject, email });
-    if (!tokens || !clientId) return true;
-    const tell = () => this.post(REVOKE_URL, { token: tokens.refresh, token_type_hint: "refresh_token", client_id: clientId });
+  private async revoke(clientId: string, tokens: Tokens): Promise<boolean> {
+    // A renewal under way replaces the token that ends the session.
+    const { refresh } = (await this.renewal?.catch(() => null)) ?? tokens;
+    const tell = () => this.post(REVOKE_URL, { token: refresh, token_type_hint: "refresh_token", client_id: clientId });
     try {
       await tell().catch(async (e: unknown) => {
         if (e instanceof Refusal) throw e;
@@ -348,13 +353,13 @@ export class ChatGPT {
     if (tokens.accessUntil - Date.now() > RENEW_BEFORE_MS) return tokens.access;
     // One at a time: each renewal also replaces the refresh token, and a second use of the same one ends the session.
     this.renewal ??= this.renew(tokens.refresh).finally(() => (this.renewal = null));
-    const access = await this.renewal;
+    const { access } = await this.renewal;
     this.refuseUnless(since);
     return access;
   }
 
-  private async renew(refresh: string): Promise<string> {
-    const { clientId } = this.connection;
+  private async renew(refresh: string): Promise<Tokens> {
+    const { clientId, since } = this.connection;
     let answer: unknown;
     try {
       answer = await this.post(TOKEN_URL, { grant_type: "refresh_token", client_id: clientId!, refresh_token: refresh, resource: OPENAI_API });
@@ -367,8 +372,11 @@ export class ChatGPT {
     }
     const given = tokensSchema.safeParse(answer);
     if (!given.success) throw new Error("The access to the ChatGPT subscription could not be renewed: OpenAI's answer is not complete.");
-    this.save({ ...this.connection, tokens: received(given.data) });
-    return given.data.access_token;
+    const tokens = received(given.data);
+    // After a sign-out meanwhile they serve only to end the session, and are not stored again.
+    if (this.connection.since === since) this.save({ ...this.connection, tokens });
+    else this.remember(tokens);
+    return tokens;
   }
 
   /** OpenAI did not accept this access token: the next request gets a new one, or learns that the session is over. */
@@ -403,8 +411,13 @@ export class ChatGPT {
 
   private save(next: Connection): void {
     const { tokens } = this.connection;
-    if (tokens && tokens.access !== next.tokens?.access) this.replaced.push({ tokens: [tokens.access, tokens.refresh], until: Date.now() + REMEMBER_MS });
+    if (tokens && tokens.access !== next.tokens?.access) this.remember(tokens);
     this.store.setParam("chatgpt", next);
+  }
+
+  /** Keeps tokens that are not in use any more among the `secrets` for a while. */
+  private remember({ access, refresh }: Tokens): void {
+    this.replaced.push({ tokens: [access, refresh], until: Date.now() + REMEMBER_MS });
   }
 
   /** Throws a Refusal if OpenAI refused, another error if it could not be asked or has trouble itself. */
