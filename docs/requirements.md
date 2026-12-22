@@ -358,14 +358,16 @@ only to hardware safety.
   key. The key is write-only (only its last four characters are shown, if it
   has at least 12) and is never read from the environment; a change of the
   provider or base URL needs it again, and it goes only with its model.
-  While no model is set up the agent is off. A change applies from the
+  While there is no model the agent is off. A change applies from the
   agent's next run; a run in progress finishes with the model it started with,
-  but removing the last model that is set up stops it. Tests use a fake model.
-- **ChatGPT subscription**: a third provider, in place of an API key. One
-  ChatGPT account per slaim, for all models on the subscription. To sign in
-  adds one to the list if there is none, and removing the last one signs out;
-  no model changes to the subscription or from it. A model that the API adds
-  before anybody has signed in is passed over until then.
+  but removing the last model stops it. Tests use a fake model.
+- **ChatGPT subscription**: a third provider, in place of an API key. There can
+  be several, each with a sign-in of its own, as each API key is of one model.
+  To sign in to an account adds a model on its subscription, and there is no
+  other way to add one; removing it signs out of that account and of no other.
+  Models from version 8 of the database may share an account; it is signed out
+  with the last of them.
+  No model changes to a subscription, from it or to another one.
   - An admin signs in on the website. As OpenAI sends the browser back only to
     its own computer, the admin copies the address of that page, which does
     not load, into the website.
@@ -460,12 +462,12 @@ only to hardware safety.
   wait, its session, and links to the runs about it.
 - An **admin console**, for admins only, with a tab per area: users;
   scheduler parameters; the policy agent (the global note; the list of
-  its models, each with a connection test, and the ChatGPT sign-in; its maximum
+  its models, each with a connection test and, on a ChatGPT subscription, its sign-in; its maximum
   steps and the minutes between routine runs); the monitor (poll interval,
   failed polls before a worker is unreachable, long-wait and re-probe times);
   SSH defaults (user and work directory of new machines, extra ssh
   arguments); and an **audit log** of the changes to the scheduler parameters, the
-  agent's models, other settings and ChatGPT sign-in, the monitor, the SSH defaults, the global note and a
+  agent's models, other settings and ChatGPT sign-ins, the monitor, the SSH defaults, the global note and a
   machine's SSH settings and note, and of the machines let join (not of
   users): who, when, which setting, old and new value (secrets masked).
 

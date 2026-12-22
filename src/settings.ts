@@ -38,8 +38,8 @@ const modelSchema = z.discriminatedUnion("provider", [
   /** `model` defaults to gpt-6.2-sol. */
   z.strictObject({ provider: z.literal("openai"), model: modelName.optional(), ...keyed }),
   z.strictObject({ provider: z.literal("anthropic"), model: modelName, ...keyed }),
-  /** OpenAI's API, paid from the ChatGPT subscription of whoever signed in (see policy/chatgpt.ts), whose tokens go to OpenAI only. */
-  z.strictObject({ provider: z.literal("chatgpt"), model: modelName.optional() }),
+  /** OpenAI's API, paid from the subscription of a ChatGPT account that somebody signed in to: `account` is its ID (see policy/chatgpt.ts). Its tokens go to OpenAI only. */
+  z.strictObject({ provider: z.literal("chatgpt"), model: modelName.optional(), account: z.string() }),
 ]);
 export type ModelSettings = z.infer<typeof modelSchema>;
 /** One of the policy agent's models. The `id` is not used again, so that a page from before a change never means another model. */
@@ -90,7 +90,9 @@ export interface AgentModelView {
   provider: AgentModel["provider"];
   model?: string | undefined;
   baseURL?: string | undefined;
-  /** Null for the ChatGPT subscription, which has no key; the others always have one. */
+  /** The ID of its ChatGPT account, if it is on a subscription. */
+  account?: string | undefined;
+  /** Null for a ChatGPT subscription, which has no key; the others always have one. */
   apiKeyHint: string | null;
 }
 
@@ -178,14 +180,16 @@ export class Settings {
   }
 
   /**
-   * Replaces all fields of a model. Without an API key it keeps its own, but
-   * only for the same provider and base URL: a key must not be sent to
-   * another server than it was entered for. Returns whether there is this model.
+   * Replaces all fields of a model. Without a ChatGPT account it keeps its
+   * own; without an API key too, but only for the same provider and base URL:
+   * a key must not be sent to another server than it was entered for. Returns
+   * whether there is this model.
    */
   changeModel(id: number, fields: Record<string, unknown>, user: string): boolean {
     return this.replaceModel(id, (before) => {
       const sameServer = "apiKey" in before && fields.provider === before.provider && fields.baseURL === before.baseURL;
-      const after = { id, ...modelSchema.parse(sameServer ? { apiKey: before.apiKey, ...fields } : fields) };
+      const kept = sameServer ? { apiKey: before.apiKey } : before.provider === "chatgpt" ? { account: before.account } : {};
+      const after = { id, ...modelSchema.parse({ ...kept, ...fields }) };
       auditChanges(this.store, user, `agentModels.${modelLabel(before)}`, before, after);
       return [after];
     });

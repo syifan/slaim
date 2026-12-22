@@ -61,7 +61,7 @@ describe("admin settings", () => {
       monitor: { pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 5 },
       agent: { maxSteps: 20, wakeMinutes: 10 },
       agentModels: [],
-      chatgpt: { state: "none", email: null, since: null, restsUntil: null, restReason: null, signInUrl: null },
+      chatgpt: { accounts: [], signIn: null },
     });
     const put = (section: string, body: unknown) => c.api("admin", "PUT", `${SETTINGS}/${section}`, body);
     expect((await put("monitor", { reprobeMinutes: 2 })).body.monitor).toEqual({ pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 2 });
@@ -104,7 +104,9 @@ describe("admin settings", () => {
 describe("the policy agent's models", () => {
   const openai = { provider: "openai", apiKey: KEY } as const;
   const claude = { provider: "anthropic", model: "some-claude-model", apiKey: "sk-ant-0123456789wxyz" } as const;
-  const plan = { provider: "chatgpt" } as const;
+  const plan = { provider: "chatgpt", account: "client-1" } as const;
+  /** As a sign-in does it. */
+  const addPlan = (c: TestCluster) => c.slaim.settings.addModel(plan, "admin");
   const list = async (c: TestCluster) => (await c.api("admin", "GET", SETTINGS)).body.agentModels as any[];
   const ids = async (c: TestCluster) => (await list(c)).map((m) => m.id);
 
@@ -113,11 +115,11 @@ describe("the policy agent's models", () => {
     const added = await c.api("admin", "POST", MODELS, openai);
     expect(added).toMatchObject({ status: 201, body: { agentModels: [{ id: 1, provider: "openai", apiKeyHint: "****abcd" }] } });
     await addModel(c, { ...claude, baseURL: "http://localhost:1234/v1" });
-    await addModel(c, plan);
+    addPlan(c);
     expect(await list(c)).toEqual([
       { id: 1, provider: "openai", apiKeyHint: "****abcd" },
       { id: 2, provider: "anthropic", model: "some-claude-model", baseURL: "http://localhost:1234/v1", apiKeyHint: "****wxyz" },
-      { id: 3, provider: "chatgpt", apiKeyHint: null },
+      { id: 3, provider: "chatgpt", account: "client-1", apiKeyHint: null },
     ]);
 
     expect((await c.api("admin", "PUT", MODELS, { ids: [3, 1, 2] })).body.agentModels.map((m: any) => m.id)).toEqual([3, 1, 2]);
@@ -147,7 +149,7 @@ describe("the policy agent's models", () => {
   it("are validated, and a refused one changes nothing", async () => {
     const c = testCluster();
     await addModel(c, openai);
-    await addModel(c, plan);
+    addPlan(c);
     const before = c.slaim.settings.agentModels();
     const refused = [
       {}, { apiKey: KEY }, { provider: "acme", apiKey: KEY },
@@ -168,10 +170,10 @@ describe("the policy agent's models", () => {
     c.slaim.store.upsertUser("carol", true);
     await addModel(c, openai);
     await Promise.all([
-      c.api("admin", "POST", MODELS, claude), c.api("carol", "POST", MODELS, plan),
+      c.api("admin", "POST", MODELS, claude), c.api("carol", "POST", MODELS, { ...claude, model: "another" }),
       c.api("admin", "PUT", `${MODELS}/1`, { provider: "openai", model: "other" }), c.api("carol", "PUT", `${SETTINGS}/agent`, { maxSteps: 7 }),
     ]);
-    expect((await list(c)).map((m) => m.model ?? m.provider).sort()).toEqual(["chatgpt", "other", "some-claude-model"]);
+    expect((await list(c)).map((m) => m.model ?? m.provider).sort()).toEqual(["another", "other", "some-claude-model"]);
     expect(new Set(await ids(c)).size).toBe(3);
     expect(c.slaim.settings.get("agent").maxSteps).toBe(7);
   });
@@ -180,7 +182,7 @@ describe("the policy agent's models", () => {
     const c = testCluster();
     c.slaim.store.upsertUser("carol", true);
     await addModel(c, { ...openai, model: "some-model" });
-    await addModel(c, plan);
+    addPlan(c);
     await c.api("carol", "PUT", `${MODELS}/1`, { provider: "openai", model: "other", apiKey: "sk-other-0123456789wxyz" });
     await c.api("carol", "PUT", `${MODELS}/2`, plan); // no change
     await c.api("carol", "PUT", MODELS, { ids: [2, 1] });
@@ -189,7 +191,7 @@ describe("the policy agent's models", () => {
     const log = (await c.api("admin", "GET", "/api/admin/audit")).body;
     expect(log.map((e: any) => [e.user, e.key, e.oldValue, e.newValue]).reverse()).toEqual([
       ["admin", "agentModels.1", "(not set)", '{"provider":"openai","model":"some-model","apiKey":"****abcd"}'],
-      ["admin", "agentModels.2", "(not set)", '{"provider":"chatgpt"}'],
+      ["admin", "agentModels.2", "(not set)", '{"provider":"chatgpt","account":"client-1"}'],
       ["carol", "agentModels.1 (openai some-model).model", '"some-model"', '"other"'],
       ["carol", "agentModels.1 (openai some-model).apiKey", "****abcd", "****wxyz"],
       ["carol", "agentModels", "1 (openai other), 2 (chatgpt)", "2 (chatgpt), 1 (openai other)"],
@@ -197,16 +199,14 @@ describe("the policy agent's models", () => {
     ]);
   });
 
-  it("turn the agent on while there is one that is set up, without a restart", async () => {
+  it("turn the agent on while there is one, without a restart", async () => {
     const c = testCluster();
     const enabled = async () => (await c.api(null, "GET", "/api/info")).body.agentEnabled;
-    expect(await enabled()).toBe(false);
-    await addModel(c, plan); // nobody is signed in
     expect(await enabled()).toBe(false);
     await addModel(c, openai);
     expect(await enabled()).toBe(true);
     expect(c.slaim.policy.enabled).toBe(true);
-    await c.api("admin", "DELETE", `${MODELS}/2`);
+    await c.api("admin", "DELETE", `${MODELS}/1`);
     expect(await enabled()).toBe(false);
   });
 
@@ -413,12 +413,12 @@ describe("where the policy agent's key can end up", () => {
     try {
       const c = testCluster();
       const settings = { provider, model: "some-model", apiKey: KEY };
-      await testModel(agentModel(settings, c.slaim.chatgpt, fetch)!, redact);
+      await testModel(agentModel(settings, c.slaim.chatgpt, fetch), redact);
       expect(urls).toHaveLength(1);
       expect(urls[0]).toMatch(new RegExp(`^${official}`));
 
       // A base URL from the settings is used.
-      await testModel(agentModel({ ...settings, baseURL: "https://proxy.test/v1" }, c.slaim.chatgpt, fetch)!, redact);
+      await testModel(agentModel({ ...settings, baseURL: "https://proxy.test/v1" }, c.slaim.chatgpt, fetch), redact);
       expect(urls[1]).toMatch(/^https:\/\/proxy\.test\/v1\//);
     } finally {
       delete process.env[variable];

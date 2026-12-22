@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { SCHEMA_VERSION, SchemaVersionError, Store } from "../src/db.ts";
-import { tempDir } from "./helpers.ts";
+import { tempDir, testCluster } from "./helpers.ts";
 
 const versionOf = (path: string) => {
   const db = new DatabaseSync(path, { readOnly: true });
@@ -81,9 +81,9 @@ describe("the database's schema version", () => {
     expect(versionOf(path)).toBe(version);
   });
 
-  describe("of version 7", () => {
-    /** A database as version 7 left it: an open job with a finished, a running and a queued task, and these rows of `params`. */
-    const version7 = (params: Record<string, unknown> = {}) => {
+  describe("of version 8", () => {
+    /** A database as version 8 left it (its tables are those of version 7): an open job with a finished, a running and a queued task, and these rows of `params`. */
+    const version8 = (params: Record<string, unknown> = {}) => {
       const path = join(tempDir(), "slaim.db");
       const db = new DatabaseSync(path);
       db.exec("PRAGMA journal_mode = WAL");
@@ -99,7 +99,7 @@ describe("the database's schema version", () => {
           (1, 0, './sim 0', 2, 100, 0, 0, 2.5, './sim _', 'a', 'succeeded', 'm1', 90, 1000, 1000, 61000),
           (1, 1, './sim 1', 1, 100, 0, 0, NULL, './sim _', 'b', 'running', 'm1', NULL, 2000, 2000, NULL),
           (1, 2, './sim 2', 1, 100, 0, 0, NULL, './sim _', 'c', 'queued', NULL, NULL, NULL, NULL, NULL);
-        PRAGMA user_version = 7;
+        PRAGMA user_version = 8;
       `);
       const insert = db.prepare("INSERT INTO params (key, value) VALUES (?, ?)");
       for (const [key, value] of Object.entries(params)) insert.run(key, JSON.stringify(value));
@@ -107,7 +107,7 @@ describe("the database's schema version", () => {
     };
     /** The same rows after the conversion. */
     const converted = (params: Record<string, unknown>) => {
-      const { path, db } = version7(params);
+      const { path, db } = version8(params);
       db.close();
       new Store(path).close();
       const after = new DatabaseSync(path, { readOnly: true });
@@ -122,9 +122,9 @@ describe("the database's schema version", () => {
         monitor: { pollIntervalSeconds: 30, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 5 },
         scheduler: { memoryMargin: 1.5 },
         globalNote: "alice goes first",
-        chatgpt: { hostId: "urn:uuid:1", since: 5, tokens: { access: "a", refresh: "r", accessUntil: 1, renewedAt: 1 } },
+        agent: { maxSteps: 7, wakeMinutes: 15 },
       };
-      const { path, db } = version7(others);
+      const { path, db } = version8(others);
       db.close();
       const store = new Store(path);
       for (const [key, value] of Object.entries(others)) expect(store.getParam(key), key).toEqual(value);
@@ -144,35 +144,50 @@ describe("the database's schema version", () => {
       new Store(path).close(); // and is not converted again
     });
 
-    const run = { maxSteps: 7, wakeMinutes: 15 };
-    const main = { provider: "anthropic", model: "m", baseURL: "https://proxy.test/v1", apiKey: "sk-main-0123456789" };
-    const backup = { provider: "openai", apiKey: "sk-backup-0123456789" };
-    const subscription = { provider: "chatgpt", model: "gpt-6.1-sol" };
-    const signedIn = { hostId: "urn:uuid:1", since: 5 };
-    const signedOut = { hostId: "urn:uuid:1" };
-    it.each<[what: string, params: Record<string, unknown>, models: unknown[]]>([
-      ["only a main one", { agent: { ...main, ...run } }, [{ id: 1, ...main }]],
-      ["a main one and an empty backup", { agent: { ...main, ...run }, agentBackup: { provider: "openai" } }, [{ id: 1, ...main }]],
-      ["both", { agentBackup: backup, agent: { ...main, ...run } }, [{ id: 1, ...main }, { id: 2, ...backup }]],
-      ["the ChatGPT subscription as the main one", { chatgpt: signedIn, agent: { ...subscription, ...run }, agentBackup: backup }, [{ id: 1, ...subscription }, { id: 2, ...backup }]],
-      ["the ChatGPT subscription as the backup, also if nobody is signed in", { chatgpt: signedOut, agent: { ...main, ...run }, agentBackup: subscription }, [{ id: 1, ...main }, { id: 2, ...subscription }]],
-      // The agent was off, and stays off.
-      ["a backup alone", { agent: { provider: "openai", ...run }, agentBackup: backup }, []],
-      ["a backup alone that is the ChatGPT subscription", { chatgpt: signedIn, agent: { provider: "openai", ...run }, agentBackup: subscription }, []],
-      ["a backup and the ChatGPT subscription as the main one, with nobody signed in", { chatgpt: signedOut, agent: { ...subscription, ...run }, agentBackup: backup }, [{ id: 1, ...subscription }]],
-      ["neither", { agent: { provider: "openai", ...run } }, []],
-    ])("makes a list of the agent's models: %s", (_, params, models) => {
-      const { chatgpt } = params;
-      expect(converted(params)).toEqual({ agent: run, agentModels: { lastId: 2, models }, ...(chatgpt ? { chatgpt } : {}) });
+    const main = { id: 1, provider: "anthropic", model: "m", baseURL: "https://proxy.test/v1", apiKey: "sk-main-0123456789" };
+    const backup = { id: 4, provider: "openai", apiKey: "sk-backup-0123456789" };
+    const plan = { id: 2, provider: "chatgpt" };
+    const other = { id: 5, provider: "chatgpt", model: "gpt-6.1-sol" };
+    const hostId = "urn:uuid:1";
+    const account = { subject: "user-ada", email: "ada@example.com" };
+    const session = { since: 5, tokens: { access: "a", refresh: "r", accessUntil: 1, renewedAt: 1 } };
+    const agentModels = (...models: unknown[]) => ({ lastId: 5, models });
+
+    it.each<[what: string, before: Record<string, unknown>, after: Record<string, unknown>]>([
+      ["who is signed in stays so, and each model on the subscription names the account",
+        { chatgpt: { hostId, clientId: "client-1", ...account, ...session }, agentModels: agentModels(plan, main, other, backup) },
+        { chatgpt: { hostId, accounts: [{ id: "client-1", ...account, ...session }] }, agentModels: agentModels({ ...plan, account: "client-1" }, main, { ...other, account: "client-1" }, backup) }],
+      ["a session that OpenAI has ended is still one to sign in to again",
+        { chatgpt: { hostId, clientId: "client-1", ...account, since: 5, askAgain: true }, agentModels: agentModels(plan) },
+        { chatgpt: { hostId, accounts: [{ id: "client-1", ...account, since: 5, askAgain: true }] }, agentModels: agentModels({ ...plan, account: "client-1" }) }],
+      ["the account is kept without a session, but no model that nobody had signed in for",
+        { chatgpt: { hostId, clientId: "client-1", ...account }, agentModels: agentModels(main, plan, backup) },
+        { chatgpt: { hostId, accounts: [{ id: "client-1", ...account }] }, agentModels: agentModels(main, backup) }],
+      ["a registration that no account is known of is not kept",
+        { chatgpt: { hostId, clientId: "client-1" }, agentModels: agentModels(plan) }, { chatgpt: { hostId, accounts: [] }, agentModels: agentModels() }],
+      ["nobody ever signed in", { chatgpt: { hostId }, agentModels: agentModels(main) }, { chatgpt: { hostId, accounts: [] }, agentModels: agentModels(main) }],
+      ["nor began to", { agentModels: agentModels(plan, main) }, { agentModels: agentModels(main) }],
+      ["there is no model", { agentModels: agentModels() }, { agentModels: agentModels() }],
+      ["there never was one", {}, {}],
+    ])("has several ChatGPT accounts afterwards: %s", (_, before, after) => {
+      expect(converted(before)).toEqual(after);
     });
 
-    it("has no model for the agent if none of its settings was ever stored, or only the backup's", () => {
-      expect(converted({})).toEqual({ agentModels: { lastId: 2, models: [] } });
-      expect(converted({ agentBackup: backup })).toEqual({ agentModels: { lastId: 2, models: [] } });
+    it("is used afterwards as if nothing had happened: the agent goes on with the same session", async () => {
+      const { path, db } = version8({ chatgpt: { hostId, clientId: "client-1", ...account, since: 5, tokens: { ...session.tokens, accessUntil: Date.now() + 3600_000, renewedAt: Date.now() } }, agentModels: agentModels(plan) });
+      db.close();
+      const { slaim, api } = testCluster({ dataDir: dirname(path) });
+      expect(slaim.policy.enabled).toBe(true);
+      expect((await api("admin", "GET", "/api/admin/settings")).body).toMatchObject({
+        agentModels: [{ id: 2, provider: "chatgpt", account: "client-1" }],
+        chatgpt: { accounts: [{ id: "client-1", state: "connected", email: "ada@example.com" }], signIn: null },
+      });
+      expect(await slaim.chatgpt.account("client-1").accessToken(5)).toBe("a");
+      await slaim.stop();
     });
 
     it("has the same tables, columns and indexes afterwards as a new one", () => {
-      const { path, db } = version7();
+      const { path, db } = version8();
       db.close();
       const fresh = join(tempDir(), "slaim.db");
       for (const p of [path, fresh]) new Store(p).close();
@@ -188,22 +203,22 @@ describe("the database's schema version", () => {
     });
 
     it("is converted whole or not at all", () => {
-      const { path, db } = version7({ agent: { ...main, ...run }, agentBackup: backup });
+      const { path, db } = version8({ agentModels: agentModels(plan), chatgpt: { hostId } });
       // In the way of the last step of the conversion.
-      db.exec("CREATE TRIGGER t BEFORE DELETE ON params BEGIN SELECT RAISE(ABORT, 'in the way'); END");
+      db.exec("CREATE TRIGGER t BEFORE UPDATE ON params WHEN OLD.key = 'chatgpt' BEGIN SELECT RAISE(ABORT, 'in the way'); END");
       db.close();
       expect(() => new Store(path)).toThrow(/in the way/);
-      expect(versionOf(path)).toBe(7);
+      expect(versionOf(path)).toBe(8);
       const after = new DatabaseSync(path, { readOnly: true });
       expect(after.prepare("SELECT key, value FROM params ORDER BY key").all()).toEqual([
-        { key: "agent", value: JSON.stringify({ ...main, ...run }) },
-        { key: "agentBackup", value: JSON.stringify(backup) },
+        { key: "agentModels", value: JSON.stringify(agentModels(plan)) },
+        { key: "chatgpt", value: JSON.stringify({ hostId }) },
       ]);
       after.close();
     });
 
     it("is converted with what is still in its write-ahead log, as after a crash", () => {
-      const { path, db } = version7();
+      const { path, db } = version8();
       const store = new Store(path);
       expect(store.countTasks({})).toBe(3);
       store.close();

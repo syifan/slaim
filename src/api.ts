@@ -20,7 +20,7 @@ import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
 import { HOST_KEY, JoinRequests, fingerprint as hostKeyFingerprint, joinScript, type JoinRequest, type JoinRequestView } from "./join.ts";
 import type { Monitor } from "./monitor.ts";
-import { SignInError, type ChatGPT, type ChatGPTView } from "./policy/chatgpt.ts";
+import { SignInError, type Along, type ChatGPT, type ChatGPTAccountView } from "./policy/chatgpt.ts";
 import type { PolicyEngine } from "./policy/engine.ts";
 import { cancelJob, emitRequeued } from "./policy/events.ts";
 import { testModel } from "./policy/model.ts";
@@ -40,8 +40,8 @@ export interface ApiContext {
   dispatcher: Dispatcher;
   monitor: Monitor;
   policy: PolicyEngine;
-  /** The model for these settings, or null if it is not set up. With `evenAtRest` a ChatGPT subscription is used also while it is left alone. */
-  agentModel: (settings: ModelSettings, evenAtRest?: boolean) => LanguageModel | null;
+  /** The model for these settings. With `evenAtRest` a ChatGPT subscription is used also while it is left alone. */
+  agentModel: (settings: ModelSettings, evenAtRest?: boolean) => LanguageModel;
   /** Takes out the API keys the policy agent has at the time of this call, and those it has when the result is used. */
   currentRedactor: () => Redact;
   headPublicKey: string;
@@ -54,9 +54,11 @@ export interface ApiContext {
 /** `tokenName`: of the API token that the call came with; null for the website's. */
 type Env = { Variables: { user: User; tokenName: string | null } };
 
-interface ChatGPTStatus extends ChatGPTView {
-  /** OpenAI's page of the sign-in that this admin has begun, if any. */
-  signInUrl: string | null;
+interface ChatGPTStatus {
+  /** Those of the models on a subscription, and those that were signed out, for the next sign-in. */
+  accounts: ChatGPTAccountView[];
+  /** The sign-in that this admin has begun, if any: OpenAI's page, and the ID of the account if slaim knows it. */
+  signIn: { url: string; account: string | null } | null;
 }
 
 /** What `GET /api/admin/settings` returns. */
@@ -785,7 +787,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
 
   const adminSettings = (c: Context<Env>): AdminSettings => ({
     ...settings.view(),
-    chatgpt: { ...chatgpt.view(), signInUrl: chatgpt.signInUrl(c.get("user").login) },
+    chatgpt: { accounts: chatgpt.views(), signIn: chatgpt.signInUnderWay(c.get("user").login) },
   });
   app.get("/api/admin/settings", (c) => c.json(adminSettings(c)));
 
@@ -798,9 +800,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       throw e;
     }
   };
-  const logSignIn = (c: Context<Env>, before: ChatGPTView) => {
-    const account = ({ state, email }: ChatGPTView) => (state === "none" ? "(not signed in)" : `signed in${email ? ` as ${email}` : ""}`);
-    store.addAudit(c.get("user").login, "chatgpt", account(before), account(chatgpt.view()));
+  const logSignIn = (c: Context<Env>, ...change: Parameters<Along>) => {
+    const [before, after] = change.map(({ state, email }) => (state === "none" ? "(not signed in)" : `signed in${email ? ` as ${email}` : ""}`));
+    store.addAudit(c.get("user").login, "chatgpt", before!, after!);
   };
 
   /** The policy agent's models, which it tries in the order of the list. */
@@ -810,9 +812,11 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     return c.json(adminSettings(c), status);
   };
   const noModel = () => new HTTPException(404, { message: "there is no such model any more: look at the list again" });
-  /** Adds one at the end. */
+  /** Adds one at the end, but none on a ChatGPT subscription: that comes with a sign-in, and goes with a sign-out. */
   app.post("/api/admin/settings/agentModels", async (c) => {
-    settings.addModel(await json(c), c.get("user").login);
+    const fields = parse(z.record(z.string(), z.unknown()), await json(c));
+    if (fields.provider === "chatgpt") throw new HTTPException(400, { message: "a ChatGPT subscription is added by signing in to ChatGPT" });
+    settings.addModel(fields, c.get("user").login);
     return changed(c, 201);
   });
   /** Puts them in the order of `ids`. */
@@ -821,33 +825,37 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     if (!settings.orderModels(ids, c.get("user").login)) throw new HTTPException(409, { message: "models were added or removed meanwhile: look at the list again" });
     return changed(c);
   });
-  const onSubscription = () => settings.agentModels().filter((m) => m.provider === "chatgpt");
+  /** The models on the subscription of this ChatGPT account. */
+  const paidBy = (account: string) => settings.agentModels().filter((m) => m.provider === "chatgpt" && m.account === account);
   /** Replaces all fields of one. Without `apiKey` it keeps its key, as long as the provider and base URL stay. */
   app.put("/api/admin/settings/agentModels/:id", async (c) => {
     const fields = parse(z.record(z.string(), z.unknown()), await json(c));
     const before = settings.agentModels().find((m) => m.id === modelId(c));
-    if (before && (before.provider === "chatgpt") !== (fields.provider === "chatgpt")) {
-      throw new HTTPException(400, { message: "a model cannot change to the ChatGPT subscription or from it: add another one, and remove this one" });
+    const account = before?.provider === "chatgpt" ? before.account : undefined;
+    const stays = fields.provider === "chatgpt" ? account !== undefined && (fields.account ?? account) === account : account === undefined;
+    if (before && !stays) {
+      throw new HTTPException(400, { message: "a model cannot change to a ChatGPT subscription, from it or to another one: add another model, and remove this one" });
     }
     if (!settings.changeModel(modelId(c), fields, c.get("user").login)) throw noModel();
     return changed(c);
   });
   /**
-   * Removes one. The sign-in to ChatGPT goes with the last model on the
-   * subscription, as an API key goes with its model: `revoked` then says
+   * Removes one. The sign-in to a ChatGPT account goes with the last model on
+   * its subscription, as an API key goes with its model: `revoked` then says
    * whether OpenAI ended the session as well.
    */
   app.delete("/api/admin/settings/agentModels/:id", async (c) => {
-    const remove = () => settings.removeModel(modelId(c), c.get("user").login);
-    const left = onSubscription();
-    if (left.length !== 1 || left[0]!.id !== modelId(c)) {
-      if (!remove()) throw noModel();
+    const model = settings.agentModels().find((m) => m.id === modelId(c));
+    if (!model) throw noModel();
+    const remove = () => settings.removeModel(model.id, c.get("user").login);
+    if (model.provider !== "chatgpt" || paidBy(model.account).length > 1) {
+      remove();
       return changed(c);
     }
     const revoked = await signingIn(() => {
-      const ended = chatgpt.signOut((before) => {
+      const ended = chatgpt.signOut(model.account, (before, after) => {
         remove();
-        if (before.state !== "none") logSignIn(c, before);
+        logSignIn(c, before, after);
       });
       // Not only once OpenAI has answered.
       policy.settingsChanged();
@@ -860,13 +868,13 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const saved = settings.agentModels().find((m) => m.id === modelId(c));
     if (!saved) throw noModel();
     const model = ctx.agentModel(saved, true);
-    if (!model) return c.json({ ok: false, error: "nobody is signed in to ChatGPT" });
     // Taken before the call: the keys may be replaced while it is under way.
     const redact = ctx.currentRedactor();
-    const { rest } = chatgpt;
+    const account = saved.provider === "chatgpt" ? chatgpt.account(saved.account) : null;
+    const rest = account?.rest ?? null;
     const result = await testModel(model, redact);
     // What waits is then tried with the subscription again at once.
-    if (saved.provider === "chatgpt" && result.ok && chatgpt.endRest(rest)) policy.settingsChanged();
+    if (result.ok && account?.endRest(rest)) policy.settingsChanged();
     return c.json(result);
   });
 
@@ -880,20 +888,19 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     return c.json(adminSettings(c));
   });
 
-  // ---- admin: signing in to ChatGPT, whose subscription can pay for the policy agent
+  // ---- admin: signing in to ChatGPT, whose subscriptions can pay for the policy agent
 
-  /** Begins a sign-in: returns the page of OpenAI's to open. `newAccount`: with another account than the last one. */
+  /** Begins a sign-in: returns the page of OpenAI's to open. `account`: the ID of one that slaim knows; without it, the admin chooses there. */
   app.post("/api/admin/chatgpt/sign-in", async (c) => {
-    const { newAccount } = parse(z.strictObject({ newAccount: z.boolean().default(false) }), await json(c));
-    return c.json({ url: await signingIn(() => chatgpt.startSignIn(c.get("user").login, newAccount)) });
+    const { account } = parse(z.strictObject({ account: z.string().nullable().default(null) }), await json(c));
+    return c.json({ url: await signingIn(() => chatgpt.startSignIn(c.get("user").login, account)) });
   });
-  /** Ends it with the address that OpenAI sent the browser to. To sign in is to add the subscription to the models. */
+  /** Ends it with the address that OpenAI sent the browser to. To sign in to an account is to add a model on its subscription, unless there is one. */
   app.post("/api/admin/chatgpt/callback", async (c) => {
     const { address } = parse(z.strictObject({ address: z.string().max(10_000) }), await json(c));
-    const before = chatgpt.view();
-    await signingIn(() => chatgpt.finishSignIn(c.get("user").login, address, () => {
-      if (!onSubscription().length) settings.addModel({ provider: "chatgpt" }, c.get("user").login);
-      logSignIn(c, before);
+    await signingIn(() => chatgpt.finishSignIn(c.get("user").login, address, (before, after) => {
+      if (!paidBy(after.id).length) settings.addModel({ provider: "chatgpt", account: after.id }, c.get("user").login);
+      logSignIn(c, before, after);
     }));
     return changed(c);
   });
