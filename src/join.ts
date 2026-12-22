@@ -16,7 +16,7 @@ export const fingerprint = (hostKey: string): string =>
 export interface AskedToJoin {
   name: string;
   host: string;
-  port: number | null;
+  port: number;
   hostKey: string;
 }
 

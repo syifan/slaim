@@ -10,7 +10,7 @@ import { tempDir, testCluster, type TestCluster } from "./helpers.ts";
 const key = (fill: string) => `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${fill.repeat(43)}`;
 const HOSTKEY = key("A");
 const HOUR = 60 * 60_000;
-const asked = { name: "m1", host: "m1", port: null, hostKey: HOSTKEY };
+const asked = { name: "m1", host: "m1", port: 22, hostKey: HOSTKEY };
 
 afterEach(() => void vi.useRealTimers());
 
@@ -127,6 +127,21 @@ describe("a machine that asks to join", () => {
       user: "admin", key: "machines.m1", oldValue: "(not registered)", newValue: `gate.lab:2222, host key ${fingerprint(HOSTKEY)}`,
     });
     expect(c.slaim.store.machineChanges()).toEqual([]); // the agent has been told
+  });
+
+  it("is reached at port 22 if it names no other, as the admin sees; one registered without a port stays so", async () => {
+    const c = testCluster();
+    c.executor.addWorker("m1");
+    await c.addMachine("m2"); // its port is left to the head's ssh configuration
+    const probe = vi.spyOn(c.executor, "probe");
+    for (const [name, port] of [["m1", 22], ["m2", null]] as const) {
+      const { text: code } = await ask(c, { name });
+      expect((await request(c, code)).body.address).toBe(`${name}:22`);
+      expect((await answer(c, code, "approve")).body.state).toBe("joined");
+      expect(probe.mock.lastCall![0]).toMatchObject({ host: name, port });
+      expect(c.slaim.store.getMachine(name)).toMatchObject({ host: name, port });
+      expect(c.executor.hostKeys.get(`${name}:22`)).toBe(HOSTKEY);
+    }
   });
 
   it("can only be let in or refused by an admin, and only by asking for it", async () => {
@@ -380,7 +395,7 @@ describe("the join script", () => {
     expect(out).toContain("To add this machine as m7 at 100.64.0.7, open this link and log in as an admin:");
     expect(out).toContain(`The machine's SSH host key is ${fingerprint(HOSTKEY)}\n`);
     expect(out).toMatch(/\nThis machine is registered as m7, and slaim can use it\.\n$/);
-    expect(m.c.slaim.store.getMachine("m7")).toMatchObject({ host: "100.64.0.7", port: null, status: "ready" });
+    expect(m.c.slaim.store.getMachine("m7")).toMatchObject({ host: "100.64.0.7", port: 22, status: "ready" });
   });
 
   it("asks at the host name without Tailscale, and as told with --name and --address; an approval works without it", async () => {
@@ -394,7 +409,7 @@ describe("the join script", () => {
       await joining.done;
       expect((await answer(m.c, code, "approve")).body.state).toBe("joined");
     }
-    expect(m.c.slaim.store.listMachines()).toMatchObject([{ name: "inner", host: "gate", port: 2222 }, { name: "m7", host: "m7.lab.example", port: null }]);
+    expect(m.c.slaim.store.listMachines()).toMatchObject([{ name: "inner", host: "gate", port: 2222 }, { name: "m7", host: "m7.lab.example", port: 22 }]);
   });
 
   it("fails and says so when the machine is refused, cannot be used, or the head was restarted", async () => {

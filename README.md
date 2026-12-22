@@ -123,7 +123,8 @@ not beyond a restart of the head. Stopping the command does not matter: the
 link still works.
 
 The machine joins under its host name up to the first dot, and at its Tailscale
-IPv4 address if it has one, else at its host name. To choose others:
+IPv4 address if it has one, else at its host name. The port is 22, whatever the
+head's `~/.ssh/config` says. To choose others:
 
     curl -fsSL https://<head>/join.sh | sudo sh -s -- --name m1 --address m1.lab:2222
 

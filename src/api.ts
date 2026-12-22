@@ -324,7 +324,8 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     }
     const hostKey = field("hostKey");
     if (!HOST_KEY.test(hostKey)) return c.text("The machine did not send a valid ed25519 host key.", 400);
-    return c.text(joinRequests.add({ name: asked.data.name, host, port: asked.data.port ?? null, hostKey }).code, 201);
+    // Without a port, ssh could take one from the head's configuration, which the admin would not see.
+    return c.text(joinRequests.add({ name: asked.data.name, host, port: asked.data.port ?? 22, hostKey }).code, 201);
   });
   app.get("/api/join/:code", (c) => {
     const r = joinRequests.get(c.req.param("code"));
@@ -845,7 +846,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     } else if (other) {
       conflict = `The machine at ${addressOf(r)} is registered already, as ${other.name}. To let it join as ${r.name}, remove ${other.name} first.`;
     }
-    const machine = named ?? newMachine({ name: r.name, host: r.host, port: r.port ?? undefined, labels: [] });
+    const machine = named ?? newMachine({ name: r.name, host: r.host, port: r.port, labels: [] });
     return { registered: named?.id, target: targetOf(machine), conflict, machine };
   };
   const joinView = (r: JoinRequest): JoinRequestView => {
