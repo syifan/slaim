@@ -530,7 +530,7 @@ describe("a call to the model", () => {
     server = createServer(handle).listen(0, "127.0.0.1");
     await new Promise((r) => server!.once("listening", r));
     const settings: ModelSettings = { provider: "openai", apiKey: KEY, baseURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1` };
-    return agentModel(settings, testCluster().slaim.chatgpt)!;
+    return agentModel(settings, testCluster().slaim.chatgpt);
   }
 
   it("fails when the connection is lost, before or within the answer", async () => {

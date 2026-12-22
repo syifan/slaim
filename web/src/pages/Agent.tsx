@@ -159,7 +159,7 @@ export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean })
         </>
       ) : (
         <Notice tone="warning" title="The policy agent is off">
-          It has no model that is set up; an admin can add one in the Admin console. Until then new tasks stay in the global queue, tasks already in machines' queues still start, and sessions wait for an answer.
+          It has no model; an admin can add one in the Admin console. Until then new tasks stay in the global queue, tasks already in machines' queues still start, and sessions wait for an answer.
         </Notice>
       )}
 

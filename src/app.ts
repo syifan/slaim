@@ -22,7 +22,7 @@ export interface Dependencies {
   headPublicKey: string;
   webDir?: string;
   /** Makes a model for the policy agent from its settings; tests pass a fake. */
-  agentModel?: (settings: ModelSettings) => LanguageModel | null;
+  agentModel?: (settings: ModelSettings) => LanguageModel;
   /** In place of the engine's `PAUSES_MS`; tests pass short ones. */
   agentPausesMs?: number[];
   /** How long after the last run's begin events that are not urgent start another; tests pass none. */
@@ -62,13 +62,12 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     const atStart = apiKeys();
     return (value) => redactor([...atStart, ...apiKeys()])(value);
   };
-  /** The agent with each of its models that is set up, in their order. */
+  /** The agent with each of its models, in their order. */
   const runners = (): AgentRunner[] => {
     const { maxSteps, wakeMinutes } = settings.get("agent");
     const redact = currentRedactor();
-    return settings.agentModels().flatMap((m) => {
+    return settings.agentModels().map((m) => {
       const languageModel = model(m);
-      if (!languageModel) return [];
       const run: AgentRunner = (events, signal) =>
         runAgent(store, events, {
           model: languageModel, provider: m.provider, modelName: modelName(m), maxSteps, wakeMinutes, redact, signal,
@@ -78,8 +77,8 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
             killsWaiting: () => void monitor.requestTick().catch((e) => console.error("monitor tick failed:", e)),
           },
         });
-      run.unusable = m.provider === "chatgpt" && chatgpt.unavailable !== null;
-      return [run];
+      run.unusable = m.provider === "chatgpt" && chatgpt.account(m.account).unavailable !== null;
+      return run;
     });
   };
   const policy = new PolicyEngine(store, runners, {

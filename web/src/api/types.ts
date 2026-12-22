@@ -512,26 +512,32 @@ export interface JoinRequest {
 /** One of the policy agent's models. */
 export interface AgentModel {
   id: number;
-  /** `chatgpt`: OpenAI's API, paid from the ChatGPT subscription of whoever signed in, without a key. */
+  /** `chatgpt`: OpenAI's API, paid from the subscription of a ChatGPT account, without a key. */
   provider: "openai" | "anthropic" | "chatgpt";
   model?: string | undefined;
   baseURL?: string | undefined;
-  /** The API key is write-only: the server says only how it ends. Null for the ChatGPT subscription, which has none; the others always have one. */
+  /** The ID of its ChatGPT account, if it is on a subscription. */
+  account?: string | undefined;
+  /** The API key is write-only: the server says only how it ends. Null for a ChatGPT subscription, which has none; the others always have one. */
   apiKeyHint: string | null;
 }
 
-/** The ChatGPT account whose subscription can pay for the policy agent. */
-export interface ChatGPT {
-  /** `expired`: OpenAI ended the session, and somebody must sign in again. */
+/** A ChatGPT account whose subscription can pay for the policy agent. */
+export interface ChatGPTAccount {
+  id: string;
+  /** `none`: signed out, and known from before. `expired`: OpenAI ended the session, and somebody must sign in again. */
   state: "none" | "connected" | "expired";
-  /** Of the account; while nobody is signed in, of the last one. */
   email: string | null;
   since: number | null;
   /** Set while the subscription is left alone, as OpenAI has said that it cannot be used; `restReason` is a sentence that says why. */
   restsUntil: number | null;
   restReason: string | null;
-  /** OpenAI's page of the sign-in that this admin has begun, if any. */
-  signInUrl: string | null;
+}
+
+/** A sign-in to ChatGPT that this admin has begun: OpenAI's page, and the ID of the account if slaim knows it. */
+export interface ChatGPTSignIn {
+  url: string;
+  account: string | null;
 }
 
 /** The settings admins edit in the Admin console, as `GET /api/admin/settings` returns them. */
@@ -552,7 +558,8 @@ export interface Settings {
   agent: { maxSteps: number; wakeMinutes: number };
   /** In the order the agent tries them in. */
   agentModels: AgentModel[];
-  chatgpt: ChatGPT;
+  /** The accounts are those of the models on a subscription, and those that were signed out. */
+  chatgpt: { accounts: ChatGPTAccount[]; signIn: ChatGPTSignIn | null };
 }
 
 /** One change an admin made to a setting; a secret value is masked. */

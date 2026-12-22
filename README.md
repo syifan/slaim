@@ -224,12 +224,12 @@ the head's account only. slaim does not read `OPENAI_API_KEY` or
 
 A change of these settings applies from the agent's next run; a run in
 progress finishes with the model it started with, also if that is removed
-meanwhile. Removing the last model that can be used, however, turns the agent
+meanwhile. Removing the last model, however, turns the agent
 off and stops the run at once: it changes nothing any more, and what it was
 given waits until the agent is on again.
 
 **A ChatGPT subscription instead of a key.** With the provider "ChatGPT
-subscription" the runs are paid from the subscription of whoever signs in. They
+subscription" the runs are paid from the subscription of the person who signs in. They
 then share its limits with that person's own use of ChatGPT and Codex, and
 OpenAI's terms do not allow making an account available to others: this suits a
 slaim that one person uses. For a team, use an API key. To sign in is to add it,
@@ -244,20 +244,24 @@ and to remove it is to sign out:
    There are 15 minutes for that. The subscription is then at the end of the
    list.
 
-There is one sign-in per slaim. You can add more models on the subscription,
-which use the same one; removing the last of them signs out: slaim ends the
-session at OpenAI and deletes the tokens, and a run that was using it uses no
-more answers. To change the account, remove them and sign in with another one.
+Each subscription has a sign-in of its own: to add another one, do the same
+again with another ChatGPT account. Each has its own limit, and when one is
+reached the next model in the list takes over. An account that you add twice does
+not give you more: both share one limit, unless they are in different ChatGPT
+workspaces. Removing a subscription signs out of its account and of no other:
+slaim ends the session at OpenAI and deletes the tokens, and a run that was using
+it uses no more answers. slaim remembers the account without a session, and offers
+it when you add a subscription again.
 
-A model on the subscription has no key and no base URL: its tokens go to OpenAI
+A model on a subscription has no key and no base URL: its tokens go to OpenAI
 only. The database holds, in plain text like a key, the access token (valid
 for an hour, renewed in time), the refresh token, the account's email and its
-IDs; the API returns none of the tokens. OpenAI ends a session that was not
+IDs, for each account; the API returns none of the tokens. OpenAI ends a session that was not
 used for 30 days, or when you disconnect slaim in ChatGPT's settings: the
 page and the failed runs then ask to sign in again. Who signed in or out is in
 the audit log.
 
-When the limit of the subscription is reached, or the one set for slaim at
+When the limit of a subscription is reached, or the one set for slaim at
 <https://chatgpt.com/settings/usage>, slaim leaves it alone for 30 minutes. It
 does the same when OpenAI says that this account's subscription may not be used
 by slaim, or that it does not support what slaim asks for, such as the model;
@@ -453,13 +457,12 @@ The data directory holds:
 | `users/<user>/jobs/<job>/inputs/` | The input files uploaded for a job. `<user>` is the GitHub login in lower case. |
 | `staging/` | Uploads in progress. |
 
-This version of slaim keeps its database in schema version 8. It converts a
-`slaim.db` of version 7, the one before, when it starts: in place, all of it or
-nothing. Version 8 has a list of models for the policy agent, in place of a main
-and a backup provider, which become the first two of the list. If the main one was
-not set up, the agent was off, and it stays off: the backup and its key are then
-dropped, and you add the model again if you want it. Everything else stays as it
-was. The slaim that wrote it cannot open the file any more after that, so copy
+This version of slaim keeps its database in schema version 9. It converts a
+`slaim.db` of version 8, the one before, when it starts: in place, all of it or
+nothing. In version 9 each ChatGPT subscription has a sign-in of its own, in place
+of one for all. Whoever is signed in stays so, and the models on the subscription
+go on with that account. If nobody is signed in, those models were passed over;
+they are taken out of the list. Everything else stays as it was. The slaim that wrote it cannot open the file any more after that, so copy
 the data directory first, with the head stopped, if you may want to go back. A
 database of any other version is refused and left as it is: start with a new
 data directory.
@@ -475,7 +478,7 @@ The Admin page, for admins only:
 | Policy agent | The global note in plain language; the agent's models in the order it tries them, each with its provider, model, base URL and API key or ChatGPT sign-in; maximum steps per run (20) and minutes between routine runs (10). |
 | Monitor | Poll interval (default 10 s), failed polls before a worker is unreachable and its tasks are requeued (3), minutes between probes of a machine in the `error` state (5), minutes a job waits before the agent is told (60). |
 | SSH defaults | SSH user (`slaim`) and work directory (`slaim`, relative to that user's home) of newly added machines, and extra arguments for every `ssh` call. |
-| Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's models, its other settings and the ChatGPT sign-in, monitor settings, SSH defaults, the global note, and a machine's SSH settings and note; and which machines were let join. Changes of users are not recorded, nor the agent's: its changes of notes are in its runs. |
+| Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's models, its other settings and the ChatGPT sign-ins, monitor settings, SSH defaults, the global note, and a machine's SSH settings and note; and which machines were let join. Changes of users are not recorded, nor the agent's: its changes of notes are in its runs. |
 
 The policy agent cannot change these settings, apart from the global note on
 an admin's word.

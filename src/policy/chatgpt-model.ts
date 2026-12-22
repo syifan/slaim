@@ -1,6 +1,6 @@
 import { createOpenAI } from "@ai-sdk/openai";
 import { wrapLanguageModel, type LanguageModel, type LanguageModelMiddleware } from "ai";
-import { OPENAI_API, type ChatGPT } from "./chatgpt.ts";
+import { OPENAI_API, type ChatGPTAccount } from "./chatgpt.ts";
 
 type Generate = NonNullable<LanguageModelMiddleware["wrapGenerate"]>;
 type Streamed = Awaited<ReturnType<Parameters<Generate>[0]["doStream"]>>;
@@ -18,7 +18,7 @@ const LEAVE_ALONE = new Map<string, (param: string | null) => string>([
 const BROKE_OFF = "OpenAI's answer broke off before its end.";
 
 /**
- * A model that is paid from the ChatGPT subscription. It is OpenAI's public
+ * A model that is paid from the ChatGPT subscription of this account. It is OpenAI's public
  * Responses API, called as OpenAI asks for with a subscription: nothing is stored
  * there, every answer is streamed, and the tools stand in a namespace. To
  * the caller it is a model like any other, with whole answers. With
@@ -28,10 +28,10 @@ const BROKE_OFF = "OpenAI's answer broke off before its end.";
  * somebody has signed out, it asks for nothing more and no answer is used,
  * also if somebody else has signed in since.
  */
-export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globalThis.fetch, evenAtRest: boolean): LanguageModel {
-  const { since } = chatgpt.view();
+export function chatgptModel(name: string, account: ChatGPTAccount, fetch: typeof globalThis.fetch, evenAtRest: boolean): LanguageModel {
+  const { since } = account.view();
   // The SDK wants a key; `asPlan` puts the access token in its place.
-  const openai = createOpenAI({ apiKey: "the-chatgpt-plan", baseURL: OPENAI_API, fetch: asPlan(chatgpt, fetch, since, evenAtRest) });
+  const openai = createOpenAI({ apiKey: "the-chatgpt-plan", baseURL: OPENAI_API, fetch: asPlan(account, fetch, since, evenAtRest) });
   return wrapLanguageModel({
     model: openai(name),
     middleware: {
@@ -40,10 +40,10 @@ export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globa
       wrapGenerate: async ({ doStream, params }) => {
         try {
           const answer = await whole(await doStream());
-          chatgpt.refuseUnless(since);
+          account.refuseUnless(since);
           return answer;
         } catch (e) {
-          throw params.abortSignal?.aborted ? e : explained(e, chatgpt, since);
+          throw params.abortSignal?.aborted ? e : explained(e, account, since);
         }
       },
     },
@@ -51,12 +51,12 @@ export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globa
 }
 
 /** Sends a request with the subscription's access token, and to nobody but OpenAI. */
-const asPlan = (chatgpt: ChatGPT, fetch: typeof globalThis.fetch, since: number | null, evenAtRest: boolean): typeof globalThis.fetch => async (url, init) => {
-  const access = await chatgpt.accessToken(since, evenAtRest);
+const asPlan = (account: ChatGPTAccount, fetch: typeof globalThis.fetch, since: number | null, evenAtRest: boolean): typeof globalThis.fetch => async (url, init) => {
+  const access = await account.accessToken(since, evenAtRest);
   const headers = new Headers(init?.headers);
   headers.set("authorization", `Bearer ${access}`);
   const res = await fetch(url, { ...init, headers, body: withNamespace(String(init?.body)), redirect: "error" });
-  if (res.status === 401) chatgpt.notAccepted(access);
+  if (res.status === 401) account.notAccepted(access);
   return res;
 };
 
@@ -126,7 +126,7 @@ interface OpenAIError {
 }
 
 /** Says what went wrong, and leaves the subscription alone for a while if it is of no use to ask again. */
-function explained(e: unknown, chatgpt: ChatGPT, since: number | null): unknown {
+function explained(e: unknown, account: ChatGPTAccount, since: number | null): unknown {
   // OpenAI's own words are in different places: in the answer to a refused request, in a stream that had just begun, or in the error itself.
   const { data, statusCode, responseBody } = e as { data?: { error?: OpenAIError; response?: { error?: OpenAIError } }; statusCode?: number; responseBody?: string };
   const error = data?.error ?? data?.response?.error ?? (e as OpenAIError);
@@ -134,7 +134,7 @@ function explained(e: unknown, chatgpt: ChatGPT, since: number | null): unknown 
   if (leaveAlone) {
     // The name of a field, and no other text of OpenAI's: admins are shown it as it is.
     const reason = leaveAlone(typeof error.param === "string" && /^[\w.[\]-]{1,60}$/.test(error.param) ? error.param : null);
-    chatgpt.leaveAlone(since, reason);
+    account.leaveAlone(since, reason);
     return new Error(reason, { cause: e });
   }
   // What `fetch` says when a connection is lost during an answer; if that was at its very beginning, the SDK has put it into an error of its own.

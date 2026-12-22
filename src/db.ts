@@ -14,32 +14,25 @@ import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, ty
  * in the file as SQLite's `user_version`, which is 0 in those from before
  * versions were counted.
  */
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 /**
  * Makes a database of the version before this one what this one says of it; all rows of the tables stay.
  *
- * The policy agent had a main model, in the row `agent`, and one to fall back
- * to, in `agentBackup`; now it has a list. Without a main model it was off
- * whatever the other was, and it must not begin to spend by itself: the other
- * one is taken over only along with a main one that was set up.
+ * There was one ChatGPT account, and all models on a subscription used it;
+ * now there are several, and each such model names its own. Those that nobody
+ * had signed in for were passed over; there is no such model any more.
  */
 const FROM_BEFORE = `
-WITH
-  given AS (
-    SELECT iif(key = 'agent', 1, 2) AS id, value,
-      value ->> 'apiKey' IS NOT NULL AS hasKey, ifnull(value ->> 'provider', '') = 'chatgpt' AS onPlan
-    FROM params WHERE key IN ('agent', 'agentBackup')
-  ),
-  signedIn AS (SELECT 1 FROM params WHERE key = 'chatgpt' AND value ->> 'since' IS NOT NULL)
-INSERT INTO params (key, value)
-  SELECT 'agentModels', json_object('lastId', 2, 'models',
-    json_group_array(json_remove(json_set(value, '$.id', id), '$.maxSteps', '$.wakeMinutes') ORDER BY id))
-  FROM given
-  WHERE (hasKey OR onPlan)
-    AND (id = 1 OR EXISTS (SELECT 1 FROM given WHERE id = 1 AND (hasKey OR (onPlan AND EXISTS (SELECT 1 FROM signedIn)))));
-UPDATE params SET value = json_remove(value, '$.provider', '$.model', '$.baseURL', '$.apiKey') WHERE key = 'agent';
-DELETE FROM params WHERE key = 'agentBackup';
+WITH signedIn AS (SELECT value ->> 'clientId' AS account FROM params WHERE key = 'chatgpt' AND value ->> 'since' IS NOT NULL)
+UPDATE params SET value = json_set(value, '$.models', json((
+  SELECT json_group_array(json(iif(m.value ->> 'provider' = 'chatgpt', json_set(m.value, '$.account', (SELECT account FROM signedIn)), m.value)) ORDER BY m.key)
+  FROM json_each(params.value, '$.models') m
+  WHERE m.value ->> 'provider' <> 'chatgpt' OR EXISTS (SELECT 1 FROM signedIn)
+))) WHERE key = 'agentModels';
+UPDATE params SET value = json_object('hostId', value ->> 'hostId', 'accounts', iif(value ->> 'subject' IS NULL, json('[]'),
+  json_array(json_remove(json_set(value, '$.id', value ->> 'clientId'), '$.hostId', '$.clientId'))
+)) WHERE key = 'chatgpt';
 `;
 
 /**

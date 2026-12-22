@@ -748,7 +748,7 @@ describe("the agent and a session", () => {
   });
 
   it("is open, without its old answer, from the message on", async () => {
-    const c = testCluster({ agentModel: () => null });
+    const c = testCluster();
     c.slaim.store.startSession("alice", { text: "x", token: null });
     c.slaim.store.resolveSession(1, "declined", "no", 1);
     await write(c, 1, "please");
