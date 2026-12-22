@@ -905,6 +905,18 @@ const SESSION_COLUMNS = `sessions.*, jobs.id AS jobId, coalesce((SELECT text FRO
 /** A job's intent, read from `jobs`. */
 const JOB_INTENT = opening("jobs.sessionId");
 
+/** How long a program's tasks take is judged by this many of its last runs. */
+const RECENT_RUNS = 20;
+/** And how long a job's tasks take by this many of them. */
+const TYPICAL_OF = 20;
+
+/** The middle one, or the mean of the two in the middle; null of nothing. */
+function median(values: number[]): number | null {
+  const sorted = [...values].sort((a, b) => a - b);
+  const half = sorted.length / 2;
+  return sorted.length === 0 ? null : (sorted[Math.ceil(half) - 1]! + sorted[Math.floor(half)]!) / 2;
+}
+
 /** `text` for a LIKE pattern that matches it anywhere. */
 const contains = (text: string) => `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 
@@ -1545,6 +1557,63 @@ export class Store {
        FROM tasks WHERE jobId = ? AND state = 'succeeded' AND startedAt IS NOT NULL
        GROUP BY fingerprint ORDER BY succeeded DESC, fingerprint LIMIT ?`,
       jobId, limit,
+    );
+  }
+
+  /**
+   * How long pending and running tasks can be expected to take, start to
+   * end, by task id: in ms, null if nothing tells.
+   */
+  expectedDurations(): Map<number, number | null> {
+    return this.expected("state IN ('pending', 'running')");
+  }
+
+  /**
+   * How long a task of the job can be expected to take, in ms: the median of
+   * those the agent would get next from the global queue, or of those in
+   * machines' queues or running if none is left there. Only of the first few,
+   * and of those for which something tells; null if there is none.
+   */
+  typicalDuration(jobId: number): number | null {
+    const some = (states: string, order: string) =>
+      this.expected(`id IN (SELECT id FROM tasks WHERE jobId = ? AND state IN (${states}) ${order} LIMIT ${TYPICAL_OF})`, jobId);
+    const next = some("'queued'", "ORDER BY idx");
+    const tasks = next.size > 0 ? next : some("'pending', 'running'", "");
+    return median([...tasks.values()].filter((ms) => ms !== null));
+  }
+
+  /**
+   * What tells how long a task takes, the first of these that there is: what
+   * its owner said, who knows what its arguments mean; the last run of the
+   * exact command that succeeded (and was long enough to be measured, see
+   * COMPLETED); the median of the program's last runs that succeeded, with
+   * whatever arguments and in whichever job. `which` is a condition on tasks.
+   */
+  private expected(which: string, ...args: SQLInputValue[]): Map<number, number | null> {
+    // Each program's and command's runs are looked up through an index, as for their memory (see programMemory and commandPeaks).
+    const runs = new Map<string, number[]>();
+    for (const { fingerprint, ms } of this.all<{ fingerprint: string; ms: number }>(
+      `SELECT p.fingerprint, t.finishedAt - t.startedAt AS ms
+       FROM (SELECT DISTINCT fingerprint FROM tasks WHERE estimateMinutes IS NULL AND ${which}) p CROSS JOIN tasks t ON t.id IN (
+         SELECT id FROM tasks WHERE fingerprint = p.fingerprint AND state = 'succeeded' AND startedAt IS NOT NULL AND finishedAt IS NOT NULL
+         ORDER BY finishedAt DESC LIMIT ${RECENT_RUNS}
+       )`,
+      ...args,
+    )) {
+      const of = runs.get(fingerprint);
+      if (of) of.push(ms);
+      else runs.set(fingerprint, [ms]);
+    }
+    const programs = new Map([...runs].map(([fingerprint, ms]) => [fingerprint, median(ms)]));
+    return new Map(
+      this.all<{ id: number; fingerprint: string; declaredMs: number | null; commandMs: number | null }>(
+        `SELECT id, fingerprint, estimateMinutes * 60000 AS declaredMs, CASE WHEN estimateMinutes IS NULL THEN (
+           SELECT finishedAt - startedAt FROM tasks INDEXED BY tasks_completed_command
+           WHERE commandKey = l.commandKey AND ${COMPLETED} AND startedAt IS NOT NULL ORDER BY finishedAt DESC LIMIT 1
+         ) END AS commandMs
+         FROM tasks l WHERE ${which}`,
+        ...args,
+      ).map((t) => [t.id, t.declaredMs ?? t.commandMs ?? programs.get(t.fingerprint) ?? null]),
     );
   }
 
