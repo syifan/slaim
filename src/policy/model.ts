@@ -3,6 +3,8 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { generateText, type LanguageModel } from "ai";
 import { Agent, fetch as undiciFetch } from "undici";
 import type { ProviderSettings } from "../settings.ts";
+import { chatgptModel } from "./chatgpt-model.ts";
+import type { ChatGPT } from "./chatgpt.ts";
 import type { Redact } from "./redact.ts";
 
 export const DEFAULT_OPENAI_MODEL = "gpt-6.2-sol";
@@ -28,14 +30,25 @@ const modelFetch = ((input: string | URL, init?: object) => undiciFetch(input, {
 export const modelName = ({ model }: ProviderSettings): string => model ?? DEFAULT_OPENAI_MODEL;
 
 /**
- * The model as set in the Admin console, or null if there is no API key.
- * The key comes from the settings only, never from the environment: a key
- * some other program on the machine uses must not end up paying for the
+ * Whether an admin has set this provider up: it has an API key, or somebody
+ * signed in to ChatGPT. A sign-in that OpenAI has ended still counts, like a
+ * key that does not work any more: nobody has turned the agent off, and its
+ * failed runs say what is wrong.
+ */
+export const isSetUp = ({ provider, apiKey }: ProviderSettings, chatgpt: ChatGPT): boolean =>
+  provider === "chatgpt" ? chatgpt.view().state !== "none" : apiKey !== undefined;
+
+/**
+ * The model as set in the Admin console, or null if its provider is not set
+ * up. The key comes from the settings only, never from the environment: a
+ * key some other program on the machine uses must not end up paying for the
  * agent.
  */
-export function agentModel(settings: ProviderSettings, fetch = modelFetch): LanguageModel | null {
-  const { provider, baseURL = PROVIDER_URL[provider], apiKey } = settings;
-  if (!apiKey) return null;
+export function agentModel(settings: ProviderSettings, chatgpt: ChatGPT, fetch = modelFetch): LanguageModel | null {
+  if (!isSetUp(settings, chatgpt)) return null;
+  const { provider, apiKey } = settings;
+  if (provider === "chatgpt") return chatgptModel(modelName(settings), chatgpt, fetch);
+  const { baseURL = PROVIDER_URL[provider] } = settings;
   return (provider === "anthropic" ? createAnthropic : createOpenAI)({ apiKey, baseURL, fetch })(modelName(settings));
 }
 

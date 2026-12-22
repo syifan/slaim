@@ -20,12 +20,13 @@ import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
 import { HOST_KEY, JoinRequests, fingerprint as hostKeyFingerprint, joinScript, type JoinRequest, type JoinRequestView } from "./join.ts";
 import type { Monitor } from "./monitor.ts";
+import { SignInError, type ChatGPT, type ChatGPTView } from "./policy/chatgpt.ts";
 import type { PolicyEngine } from "./policy/engine.ts";
 import { cancelJob, emitRequeued } from "./policy/events.ts";
 import { testModel } from "./policy/model.ts";
 import type { Redact } from "./policy/redact.ts";
 import { fingerprint, learntMemory } from "./scheduler.ts";
-import { auditChanges, isProviderSection, isSection, sshUserSchema, workDirSchema, type ProviderSettings, type Settings } from "./settings.ts";
+import { auditChanges, isProviderSection, isSection, sshUserSchema, workDirSchema, type ProviderSettings, type Settings, type SettingsView } from "./settings.ts";
 import { clusterSummary, machineViews } from "./views.ts";
 
 export interface ApiContext {
@@ -33,12 +34,13 @@ export interface ApiContext {
   dataDir: string;
   store: Store;
   settings: Settings;
+  chatgpt: ChatGPT;
   auth: Auth;
   executor: Executor;
   dispatcher: Dispatcher;
   monitor: Monitor;
   policy: PolicyEngine;
-  /** The model for these settings of a provider, or null without an API key. */
+  /** The model for these settings of a provider, or null if it is not set up. */
   agentModel: (settings: ProviderSettings) => LanguageModel | null;
   /** Takes the API keys the policy agent has at the time of this call out of what is returned. */
   currentRedactor: () => Redact;
@@ -51,6 +53,16 @@ export interface ApiContext {
 
 /** `tokenName`: of the API token that the call came with; null for the website's. */
 type Env = { Variables: { user: User; tokenName: string | null } };
+
+interface ChatGPTStatus extends ChatGPTView {
+  /** OpenAI's page of the sign-in that this admin has begun, if any. */
+  signInUrl: string | null;
+}
+
+/** What `GET /api/admin/settings` returns. */
+export interface AdminSettings extends SettingsView {
+  chatgpt: ChatGPTStatus;
+}
 
 /** After this many messages sent with API tokens in a row, a session goes on only once someone writes on the website: two agents must not talk for ever. */
 export const TOKEN_MESSAGES = 20;
@@ -240,7 +252,7 @@ const download = (stream: Readable, type = "application/octet-stream") =>
   new Response(Readable.toWeb(stream) as ReadableStream, { headers: { "content-type": type } });
 
 export function createApi(ctx: ApiContext): Hono<Env> {
-  const { config, store, settings, auth, executor, dispatcher, monitor, policy } = ctx;
+  const { config, store, settings, chatgpt, auth, executor, dispatcher, monitor, policy } = ctx;
   const app = new Hono<Env>();
   const inputDir = (job: Job) => join(ctx.dataDir, jobDir(job), "inputs");
   const stagingDir = join(ctx.dataDir, "staging");
@@ -764,7 +776,11 @@ export function createApi(ctx: ApiContext): Hono<Env> {
 
   // ---- admin: settings, applied without a restart, and the log of their changes
 
-  app.get("/api/admin/settings", (c) => c.json(settings.view()));
+  const adminSettings = (c: Context<Env>): AdminSettings => ({
+    ...settings.view(),
+    chatgpt: { ...chatgpt.view(), signInUrl: chatgpt.signInUrl(c.get("user").login) },
+  });
+  app.get("/api/admin/settings", (c) => c.json(adminSettings(c)));
   /** Changes the given fields of one section (`ssh`, `monitor`, `agent` or `agentBackup`); null unsets a field. */
   app.put("/api/admin/settings/:section", async (c) => {
     const section = c.req.param("section");
@@ -776,7 +792,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       const elsewhere = ["provider", "baseURL"].some((k) => k in changes && changes[k] !== (before[k as "provider" | "baseURL"] ?? null));
       if (before.apiKey !== undefined && elsewhere && !("apiKey" in changes)) {
         // The stored key belongs to the old provider or server and must not be sent to another one.
-        throw new HTTPException(400, { message: "a change of the provider or base URL needs the API key to be entered again" });
+        throw new HTTPException(400, { message: "a change of the provider or base URL needs the API key to be entered again, or to be removed (null)" });
       }
       settings.update(section, changes, user);
       policy.settingsChanged();
@@ -784,16 +800,62 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       settings.update(section, changes, user);
       if (section === "monitor") monitor.rearm();
     }
-    return c.json(settings.view());
+    return c.json(adminSettings(c));
   });
   /** One minimal call to the model with the saved settings. */
   app.post("/api/admin/settings/:section/test", async (c) => {
     const section = c.req.param("section");
     if (!isSection(section) || !isProviderSection(section)) throw new HTTPException(404, { message: "nothing to test" });
-    const model = ctx.agentModel(settings.get(section));
+    const provider = settings.get(section);
+    const model = ctx.agentModel(provider);
+    if (!model) return c.json({ ok: false, error: provider.provider === "chatgpt" ? "nobody is signed in to ChatGPT" : "no API key is set" });
     // Taken before the call: the keys may be replaced while it is under way.
     const redact = ctx.currentRedactor();
-    return c.json(model ? await testModel(model, redact) : { ok: false, error: "no API key is set" });
+    if (provider.provider !== "chatgpt") return c.json(await testModel(model, redact));
+    const wasUsable = chatgpt.unavailable === null;
+    // To find out whether the plan can be used again, OpenAI must be asked; if not, it is left alone anew.
+    chatgpt.endRest();
+    const result = await testModel(model, redact);
+    // The agent has another choice of providers now.
+    if (wasUsable !== (chatgpt.unavailable === null)) policy.settingsChanged();
+    return c.json(result);
+  });
+
+  // ---- admin: signing in to ChatGPT, whose plan can pay for the policy agent
+
+  /** What went wrong is for the admin to read. */
+  const signingIn = async <T>(step: () => T | Promise<T>): Promise<T> => {
+    try {
+      return await step();
+    } catch (e) {
+      if (e instanceof SignInError) throw new HTTPException(400, { message: e.message });
+      throw e;
+    }
+  };
+  const recordSignIn = (c: Context<Env>, before: ChatGPTView) => {
+    const account = ({ state, email }: ChatGPTView) => (state === "none" ? "(not signed in)" : `signed in${email ? ` as ${email}` : ""}`);
+    store.addAudit(c.get("user").login, "chatgpt", account(before), account(chatgpt.view()));
+    policy.settingsChanged();
+  };
+  /** Begins a sign-in: returns the page of OpenAI's to open. `newAccount`: with another account than the last one. */
+  app.post("/api/admin/chatgpt/sign-in", async (c) => {
+    const { newAccount } = parse(z.strictObject({ newAccount: z.boolean().default(false) }), await json(c));
+    return c.json({ url: await signingIn(() => chatgpt.startSignIn(c.get("user").login, newAccount)) });
+  });
+  /** Ends it with the address that OpenAI sent the browser to. */
+  app.post("/api/admin/chatgpt/callback", async (c) => {
+    const { address } = parse(z.strictObject({ address: z.string().max(10_000) }), await json(c));
+    const before = chatgpt.view();
+    await signingIn(() => chatgpt.finishSignIn(c.get("user").login, address));
+    recordSignIn(c, before);
+    return c.json(adminSettings(c));
+  });
+  /** Signs out. `revoked`: whether OpenAI ended the session as well. */
+  app.delete("/api/admin/chatgpt", async (c) => {
+    const before = chatgpt.view();
+    const revoked = await chatgpt.signOut();
+    if (before.state !== "none") recordSignIn(c, before);
+    return c.json({ revoked });
   });
   app.get("/api/admin/audit", (c) => c.json(store.listAudit(limit(c, 200))));
 

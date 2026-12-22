@@ -28,8 +28,10 @@ describe("config", () => {
 });
 
 describe("policy agent model", () => {
-  const model = (agent: Record<string, unknown>) =>
-    agentModel(testCluster().slaim.settings.update("agent", agent, "admin")) as { provider: string; modelId: string } | null;
+  const model = (agent: Record<string, unknown>) => {
+    const { settings, chatgpt } = testCluster().slaim;
+    return agentModel(settings.update("agent", agent, "admin"), chatgpt) as { provider: string; modelId: string } | null;
+  };
 
   it("defaults to OpenAI gpt-6.2-sol", () => {
     expect(model({ apiKey: "sk-test-key" })).toMatchObject({ modelId: "gpt-6.2-sol" });

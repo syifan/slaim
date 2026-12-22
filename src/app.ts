@@ -8,8 +8,9 @@ import { Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { Monitor } from "./monitor.ts";
 import { runAgent } from "./policy/agent.ts";
+import { ChatGPT } from "./policy/chatgpt.ts";
 import { PolicyEngine, type AgentRunner, type RETRY } from "./policy/engine.ts";
-import { agentModel, modelName } from "./policy/model.ts";
+import { agentModel, isSetUp, modelName } from "./policy/model.ts";
 import { redactor, type Redact } from "./policy/redact.ts";
 import { Settings, type ProviderSettings } from "./settings.ts";
 import { machineUse } from "./views.ts";
@@ -24,7 +25,7 @@ export interface Dependencies {
   agentModel?: (settings: ProviderSettings) => LanguageModel | null;
   /** The pauses between the agent's attempts; tests pass short ones. */
   agentRetry?: typeof RETRY;
-  /** For talking to GitHub; tests pass a fake. */
+  /** For talking to GitHub, and to OpenAI with a ChatGPT plan; tests pass a fake. */
   fetch?: typeof globalThis.fetch;
 }
 
@@ -32,6 +33,7 @@ export interface Slaim {
   app: ReturnType<typeof createApi>;
   store: Store;
   settings: Settings;
+  chatgpt: ChatGPT;
   dispatcher: Dispatcher;
   monitor: Monitor;
   policy: PolicyEngine;
@@ -50,19 +52,23 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
   const { executor } = deps;
 
   const dispatcher = new Dispatcher(store, executor, config.publicUrl, (e) => policy.emit(e));
-  const model = deps.agentModel ?? ((provider: ProviderSettings) => agentModel(provider));
-  const apiKeys = () => [settings.get("agent").apiKey, settings.get("agentBackup").apiKey];
+  const chatgpt = new ChatGPT(store, deps.fetch ?? fetch);
+  const model = deps.agentModel ?? ((provider: ProviderSettings) => agentModel(provider, chatgpt, deps.fetch));
+  const apiKeys = () => [settings.get("agent").apiKey, settings.get("agentBackup").apiKey, ...chatgpt.secrets()];
   /** Takes out the API keys of this moment, also once they have been replaced. */
   const currentRedactor = (): Redact => redactor(apiKeys());
-  /** The agent with each provider that is set up, the main one first; none if that has no key. */
+  /** The agent with each provider that is set up, the main one first; none if that one is not. */
   const runners = (): AgentRunner[] => {
     const main = settings.get("agent");
     const backup = settings.get("agentBackup");
     if (!model(main)) return [];
+    const setUp = [main, ...(isSetUp(backup, chatgpt) ? [backup] : [])];
+    // A plan that cannot be used at the moment is left out, unless there is nothing else: its attempts then fail at once and say why.
+    const usable = setUp.filter((p) => p.provider !== "chatgpt" || chatgpt.unavailable === null);
     // A key may be replaced during a run: both the old and the new one are taken out then.
     const atStart = apiKeys();
     const redact: Redact = (value) => redactor([...atStart, ...apiKeys()])(value);
-    return [main, ...(backup.apiKey ? [backup] : [])].map((p) => (events, signal) =>
+    return (usable.length > 0 ? usable : setUp).map((p) => (events, signal) =>
       runAgent(store, events, {
         model: model(p)!, provider: p.provider, modelName: modelName(p), maxSteps: main.maxSteps, redact, signal,
         hooks: {
@@ -91,6 +97,7 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     dataDir: deps.dataDir,
     store,
     settings,
+    chatgpt,
     auth,
     executor,
     dispatcher,
@@ -107,6 +114,7 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     app,
     store,
     settings,
+    chatgpt,
     dispatcher,
     monitor,
     policy,

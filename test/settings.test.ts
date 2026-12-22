@@ -56,6 +56,7 @@ describe("admin settings", () => {
       monitor: { pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 5 },
       agent: { provider: "openai", maxSteps: 20, apiKeySet: false, apiKeyHint: null },
       agentBackup: { provider: "openai", apiKeySet: false, apiKeyHint: null },
+      chatgpt: { state: "none", email: null, since: null, restsUntil: null, signInUrl: null },
     });
     const put = (section: string, body: unknown) => c.api("admin", "PUT", `${SETTINGS}/${section}`, body);
     expect((await put("monitor", { reprobeMinutes: 2 })).body.monitor).toEqual({ pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 2 });
@@ -351,12 +352,12 @@ describe("where the policy agent's key can end up", () => {
     try {
       const c = testCluster();
       const settings = c.slaim.settings.update("agent", { provider, model: "some-model", apiKey: KEY }, "admin");
-      await testModel(agentModel(settings, fetch)!, redact);
+      await testModel(agentModel(settings, c.slaim.chatgpt, fetch)!, redact);
       expect(urls).toHaveLength(1);
       expect(urls[0]).toMatch(new RegExp(`^${official}`));
 
       // A base URL from the settings is used.
-      await testModel(agentModel({ ...settings, baseURL: "https://proxy.test/v1" }, fetch)!, redact);
+      await testModel(agentModel({ ...settings, baseURL: "https://proxy.test/v1" }, c.slaim.chatgpt, fetch)!, redact);
       expect(urls[1]).toMatch(/^https:\/\/proxy\.test\/v1\//);
     } finally {
       delete process.env[variable];
