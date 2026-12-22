@@ -1088,10 +1088,6 @@ export class Store {
     this.run("DELETE FROM users WHERE login = ?", login);
   }
 
-  countAdmins(): number {
-    return this.get<{ n: number }>("SELECT count(*) AS n FROM users WHERE isAdmin = 1")!.n;
-  }
-
   addToken(user: string, name: string, kind: Token["kind"], hash: string): number {
     return this.run(
       "INSERT INTO tokens (user, name, kind, hash, createdAt) VALUES (?, ?, ?, ?, ?)",

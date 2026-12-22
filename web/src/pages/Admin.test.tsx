@@ -81,6 +81,17 @@ test("the console has a tab per area and opens on the users", async () => {
   expect(await screen.findByText("admin")).toBeTruthy();
 });
 
+test("an admin's own row says so and offers neither to remove nor to demote them", async () => {
+  const users = [{ login: "admin", isAdmin: true, createdAt: 1 }, { login: "bob", isAdmin: false, createdAt: 1 }, { login: "carol", isAdmin: true, createdAt: 1 }];
+  serve({ "GET /api/admin/users": () => json(users), "GET /api/me": () => json(users[0]) });
+  renderApp(<Admin />, "/admin");
+  const row = async (login: string) => within((await screen.findByText(login)).closest("tr")!);
+  expect((await row("admin")).getByText("Admin (you)")).toBeTruthy();
+  expect((await row("admin")).queryAllByRole("button")).toEqual([]);
+  expect((await row("bob")).getAllByRole("button").map((b) => b.textContent)).toEqual(["Make admin", "Remove"]);
+  expect((await row("carol")).getAllByRole("button").map((b) => b.textContent)).toEqual(["Make user", "Remove"]);
+});
+
 test("the open tab is in the address, and stays open when the page is loaded again", async () => {
   serve();
   const { unmount, address } = renderApp(<Admin />, "/admin?tab=nonsense");

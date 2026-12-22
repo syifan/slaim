@@ -476,7 +476,7 @@ The Admin page, for admins only:
 
 | Tab | Settings |
 | --- | --- |
-| Users | Who may log in, who is an admin. |
+| Users | Who may log in, who is an admin. Nobody can remove or demote themselves; another admin can. |
 | Scheduler | The dispatcher's hardware safety: slow start, memory margin, load factor. Admins only. |
 | Policy agent | The global note in plain language; the agent's models in the order it tries them, each with its provider, model, base URL and API key or ChatGPT sign-in; maximum steps per run (20) and minutes between routine runs (10). |
 | Monitor | Poll interval (default 10 s), failed polls before a worker is unreachable and its tasks are requeued (3), minutes between probes of a machine in the `error` state (5), minutes a job waits before the agent is told (60). |

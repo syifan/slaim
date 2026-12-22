@@ -103,6 +103,11 @@ a {
   .page { padding: 18px 14px 40px; }
 }
 
+/* iOS zooms the page in on a field whose text is under 16 px, and leaves it zoomed. */
+@media (pointer: coarse) {
+  .mantine-Input-input { font-size: 16px; }
+}
+
 /* ---- page parts */
 
 .page-title { font-size: 34px; font-weight: 800; letter-spacing: -0.03em; line-height: 1.1; overflow-wrap: anywhere; }

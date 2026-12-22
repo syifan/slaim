@@ -158,7 +158,6 @@ describe("users and admins", () => {
     // "Add user" names no role.
     expect((await c.api("admin", "PUT", "/api/admin/users/ALICE", {})).body).toMatchObject({ login: "alice", isAdmin: true });
     expect((await c.api("alice", "PUT", "/api/admin/users/Admin", {})).body).toMatchObject({ login: "admin", isAdmin: true });
-    expect(c.slaim.store.countAdmins()).toBe(2);
     expect((await c.api("admin", "PUT", "/api/admin/users/carol", {})).body).toMatchObject({ login: "carol", isAdmin: false });
     expect((await c.api("admin", "PUT", "/api/admin/users/Alice", { isAdmin: false })).body).toMatchObject({ login: "alice", isAdmin: false });
   });
@@ -183,9 +182,15 @@ describe("users and admins", () => {
     expect((await c.api(null, "POST", `/api/jobs/${j.id}/cancel`, undefined, asAlice)).status).toBe(200);
   });
 
-  it("keeps at least one admin", async () => {
+  it("an admin cannot demote or remove themselves, so there always is an admin; another admin can", async () => {
     const c = testCluster();
-    expect((await c.api("admin", "PUT", "/api/admin/users/admin", { isAdmin: false })).status).toBe(409);
-    expect((await c.api("admin", "DELETE", "/api/admin/users/admin")).status).toBe(409);
+    await c.api("admin", "PUT", "/api/admin/users/alice", { isAdmin: true });
+    expect((await c.api("admin", "PUT", "/api/admin/users/ADMIN", { isAdmin: false })).status).toBe(409);
+    expect((await c.api("admin", "DELETE", "/api/admin/users/ADMIN")).status).toBe(409);
+    expect(c.slaim.store.getUser("admin")).toMatchObject({ isAdmin: true });
+
+    expect((await c.api("alice", "PUT", "/api/admin/users/admin", { isAdmin: false })).status).toBe(200);
+    expect((await c.api("alice", "DELETE", "/api/admin/users/admin")).status).toBe(200);
+    expect(c.slaim.store.getUser("admin")).toBeUndefined();
   });
 });

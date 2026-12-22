@@ -912,8 +912,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     if (!GITHUB_LOGIN.test(login)) throw new HTTPException(400, { message: "not a GitHub username" });
     const body = parse(z.strictObject({ isAdmin: z.boolean().optional() }), await json(c));
     const existing = store.getUser(login);
-    if (existing?.isAdmin && body.isAdmin === false && store.countAdmins() === 1) {
-      throw new HTTPException(409, { message: "the last admin cannot be demoted" });
+    // Whoever asks is an admin and stays one, so there always is an admin.
+    if (existing?.login === c.get("user").login && body.isAdmin === false) {
+      throw new HTTPException(409, { message: "you cannot give up your own admin role; another admin can take it from you" });
     }
     // Without a role, an existing user keeps theirs: adding a user again changes nothing.
     store.upsertUser(existing?.login ?? login, body.isAdmin ?? existing?.isAdmin ?? false);
@@ -922,7 +923,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.delete("/api/admin/users/:login", (c) => {
     const user = store.getUser(c.req.param("login"));
     if (!user) throw new HTTPException(404, { message: "no such user" });
-    if (user.isAdmin && store.countAdmins() === 1) throw new HTTPException(409, { message: "the last admin cannot be removed" });
+    if (user.login === c.get("user").login) throw new HTTPException(409, { message: "you cannot remove yourself; another admin can" });
     store.deleteUser(user.login);
     return c.json({ ok: true });
   });

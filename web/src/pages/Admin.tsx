@@ -57,13 +57,13 @@ function GlobalNote() {
 
 function Users() {
   const users = useApiQuery<User[]>(USERS, { poll: POLL.slow });
+  const me = useApiQuery<User>("/api/me", { poll: POLL.never });
   const [login, setLogin] = useState("");
   // Without a role, an existing user keeps theirs.
   const put = useAction({
     run: ({ user, isAdmin }: { user: string; isAdmin?: boolean; done: string }) => api<User>("PUT", `${USERS}/${user}`, { isAdmin }),
     success: (_, { done }) => done,
-    // A change of one's own role also changes what the site shows, which follows /api/me.
-    invalidates: [USERS, "/api/me"],
+    invalidates: [USERS],
   });
   const remove = useAction({ run: (user: User) => api("DELETE", `${USERS}/${user.login}`), success: (_, user) => `${user.login} removed`, invalidates: [USERS] });
 
@@ -76,10 +76,11 @@ function Users() {
         empty="No users."
         columns={[
           { header: "GitHub user", title: true, cell: (u) => u.login },
-          { header: "Role", cell: (u) => (u.isAdmin ? "Admin" : "User") },
+          { header: "Role", cell: (u) => (u.isAdmin ? "Admin" : "User") + (u.login === me.data?.login ? " (you)" : "") },
           {
             header: "",
-            cell: (u) => (
+            // Only another admin can remove or demote an admin.
+            cell: (u) => u.login !== me.data?.login && (
               <Group gap={6} wrap="nowrap">
                 <Button variant="default" size="sm" onClick={() => put.mutate({ user: u.login, isAdmin: !u.isAdmin, done: `${u.login} is now ${u.isAdmin ? "a user" : "an admin"}` })}>
                   {u.isAdmin ? "Make user" : "Make admin"}
