@@ -345,6 +345,13 @@ test("the sign-in to ChatGPT is shown once, with the first model that uses it", 
   expect(screen.getAllByText("ada@example.com")).toHaveLength(1);
 });
 
+test("while a model on the subscription waits for the sign-in, which is in the list, no other one can be added", async () => {
+  await agentPage([OPENAI, PLAN]);
+  expect(within(screen.getAllByRole("listitem")[1]!).getByRole("button", { name: "Continue with ChatGPT" })).toBeTruthy();
+  await click("Add model");
+  expect(within((await form()).getByLabelText("Provider")).getAllByRole("option").map((o) => o.textContent)).toEqual(["OpenAI-compatible API", "Anthropic API"]);
+});
+
 test("the subscription can be added without a new sign-in if somebody is signed in already", async () => {
   const writes = await agentPage([OPENAI], { state: "connected", email: "ada@example.com", since: 1 });
   await click("Add model");

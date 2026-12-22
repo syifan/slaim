@@ -214,8 +214,9 @@ function ModelForm({ label, saved, chatgpt, signsIn, changes, onClose }: ModelFo
   const hint = saved?.apiKeyHint;
   // The stored key goes to no other server than it was entered for.
   const keepsKey = hint && form.provider === saved?.provider && form.baseURL.trim() === (saved.baseURL ?? "");
-  // The subscription comes and goes with the sign-in, so no saved model changes to it or from it.
-  const providers = Object.entries(PROVIDERS).filter(([value]) => !saved || (value === "chatgpt") === subscription);
+  // The subscription comes and goes with the sign-in: no saved model changes to it or from it, and while one waits for the sign-in there is no other.
+  const offersSubscription = saved ? subscription : signsIn || chatgpt.state !== "none";
+  const providers = Object.entries(PROVIDERS).filter(([value]) => (value === "chatgpt" ? offersSubscription : !saved || !subscription));
 
   return (
     <form aria-label={label} style={{ width: "100%" }} onSubmit={(e) => (e.preventDefault(), submit())}>

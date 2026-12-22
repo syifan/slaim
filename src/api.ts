@@ -844,9 +844,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     if (signsOut) await signingIn(() => chatgpt.refuseWhileFinishing());
     if (!settings.removeModel(modelId(c), c.get("user").login)) throw noModel();
     if (!signsOut) return changed(c);
-    policy.settingsChanged();
     const revoked = await signingIn(() => chatgpt.signOut((before) => {
-      if (before.state !== "none") recordSignIn(c, before);
+      if (before.state === "none") policy.settingsChanged();
+      else recordSignIn(c, before);
     }));
     return c.json({ ...adminSettings(c), revoked });
   });
