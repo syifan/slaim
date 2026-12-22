@@ -3,9 +3,9 @@ import type { Redact } from "./redact.ts";
 
 /**
  * Things that happen in the cluster and that the policy agent may care about;
- * every one wakes it. An event that carries a message (`messageId`) gives it
- * to the run that is given the event: the first words of a session, a job's
- * intent, or a later message.
+ * every one wakes it, some later than others (see `urgency`). An event that
+ * carries a message (`messageId`) gives it to the run that is given the
+ * event: the first words of a session, a job's intent, or a later message.
  *
  * Tasks are counted: an event about tasks is about those of one job, on one
  * machine, and those that come before a run is given it add up (see
@@ -16,7 +16,9 @@ export type PolicyEvent =
   // `messageId` and `intent`: its intent, the first message of its session, if it has one.
   | { type: "job_submitted"; jobId: number; sessionId: number; messageId?: number; user: string; intent: string }
   | { type: "global_note_changed" }
-  // Tasks joined the global queue: added to an open job, or of a held job that its owner started.
+  // Its owner started a job they had held: so many of its tasks may now be put in machines' queues.
+  | { type: "job_started"; jobId: number; tasks: number }
+  // Tasks joined the global queue: added to an open job, or back from the queue of a machine that was removed.
   | { type: "tasks_queued"; jobId: number; tasks: number }
   // Tasks ended: on a machine, or in the global queue (`machine` null: cancelled before they were put in a machine's queue).
   | { type: "tasks_finished"; jobId: number; machine: string | null; succeeded: number; failed: number; cancelled: number }
@@ -26,6 +28,8 @@ export type PolicyEvent =
   | { type: "tasks_returned"; jobId: number; machine: string; tasks: number }
   // `status` as the agent sees it: "ready", "draining", "unreachable", "error", or "removed".
   | { type: "machine_changed"; machine: string; status: string }
+  // The last task in the machine's queue was started, while tasks waited in the global queue. Not told of a queue that the agent emptied.
+  | { type: "queue_empty"; machine: string }
   | { type: "job_waiting_long"; jobId: number }
   | { type: "session_ended"; sessionId: number; user: string }
   // `user` is whose session it is; `jobId` that of its job, if it is a job's. The text is in the session.
@@ -38,6 +42,39 @@ export const COUNT_EVENTS = ["tasks_queued", "tasks_finished", "tasks_lost", "ta
 export type CountEvent = Extract<PolicyEvent, { type: (typeof COUNT_EVENTS)[number] }>;
 
 export const isCount = (event: PolicyEvent): event is CountEvent => (COUNT_EVENTS as readonly string[]).includes(event.type);
+
+/**
+ * How soon an event starts a run of the agent: `now`, or not before some time
+ * after the last run began (`soon` a minute, `routine` as an admin sets it),
+ * so that one run deals with more. `now` is what someone waits for, a change
+ * of the rules, and a time that has come; `soon` is what may leave a machine
+ * without work, or tasks on a machine that does not run them; `routine` is
+ * what happens all the time, as machines have work in their queues.
+ * `queueIsEmpty` tells whether a machine that takes tasks has none in its queue.
+ */
+export function urgency(event: PolicyEvent, queueIsEmpty: () => boolean): "now" | "soon" | "routine" {
+  switch (event.type) {
+    case "session_started":
+    case "session_ended":
+    case "message_posted":
+    case "job_submitted":
+    case "job_started":
+    case "global_note_changed":
+    case "machine_note_changed":
+    case "wakeup_due":
+      return "now";
+    case "queue_empty":
+    case "machine_changed":
+    case "tasks_lost":
+    case "tasks_returned":
+    case "job_waiting_long":
+      return "soon";
+    case "tasks_queued":
+      return queueIsEmpty() ? "soon" : "routine";
+    case "tasks_finished":
+      return "routine";
+  }
+}
 
 /** The counts of two events of the same kind, job and machine, added up. */
 export function addCounts<T extends CountEvent>(a: T, b: T): T {
@@ -58,7 +95,7 @@ export function addCounts<T extends CountEvent>(a: T, b: T): T {
 export const outlastsOff = (event: PolicyEvent): boolean =>
   [
     "global_note_changed", "session_ended", "wakeup_due", "message_posted", "machine_note_changed",
-    "tasks_queued", "tasks_finished", "tasks_lost", "tasks_returned", "machine_changed",
+    "job_started", "tasks_queued", "tasks_finished", "tasks_lost", "tasks_returned", "machine_changed", "queue_empty",
   ].includes(event.type);
 
 /**

@@ -1617,6 +1617,24 @@ export class Store {
     );
   }
 
+  /** Whether nothing waits in a machine's queue. */
+  queueIsEmpty(machine: string): boolean {
+    return !this.get("SELECT 1 FROM tasks WHERE machine = ? AND state = 'pending' LIMIT 1", machine);
+  }
+
+  /** Whether nothing waits in the queue of some machine that takes tasks: it is ready and not draining. */
+  someQueueIsEmpty(): boolean {
+    return !!this.get(
+      `SELECT 1 FROM machines m WHERE status = 'ready' AND draining = 0
+         AND NOT EXISTS (SELECT 1 FROM tasks WHERE machine = m.name AND state = 'pending') LIMIT 1`,
+    );
+  }
+
+  /** Whether tasks wait in the global queue that may be put in a machine's queue: of a job that its owner does not hold. */
+  hasQueuedTasks(): boolean {
+    return !!this.get("SELECT 1 FROM jobs WHERE held = 0 AND EXISTS (SELECT 1 FROM tasks WHERE jobId = jobs.id AND state = 'queued') LIMIT 1");
+  }
+
   /** How many queued tasks of a job, within the range of indices, declare more than `fit` allows. */
   countTooLarge(e: { jobId: number; firstIndex?: number; lastIndex?: number; fit: Resources }): number {
     return this.get<{ n: number }>(

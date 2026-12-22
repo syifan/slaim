@@ -440,7 +440,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const job = ownJob(c);
     store.transaction(() => {
       const tasks = store.startJob(job.id);
-      if (tasks) policy.emit({ type: "tasks_queued", jobId: job.id, tasks });
+      if (tasks) policy.emit({ type: "job_started", jobId: job.id, tasks });
     });
     return c.json(store.getJobSummary(id(c)));
   });

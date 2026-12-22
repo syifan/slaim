@@ -37,6 +37,9 @@ export interface TestCluster {
   enqueue(jobId: number, machine: string, count?: number): number;
 }
 
+/** Every event starts a run of the agent at once. */
+export const NO_GAPS = { soon: 0, routine: 0 };
+
 export const tempDir = () => mkdtempSync(join(tmpdir(), "slaim-test-"));
 
 const most = Number.MAX_SAFE_INTEGER;
@@ -69,6 +72,8 @@ export function testCluster(
     agentModel?: Dependencies["agentModel"];
     /** The pauses between the agent's attempts, in place of the real ones. */
     agentRetry?: Dependencies["agentRetry"];
+    /** How long events that are not urgent wait after a run; none by default, so that each starts one. `real`: as the real head does. */
+    agentGaps?: Dependencies["agentGaps"] | "real";
     executor?: FakeExecutor;
     fetch?: typeof fetch;
     config?: Record<string, unknown>;
@@ -86,6 +91,7 @@ export function testCluster(
     // By default the real rule applies: the agent is on only with an API key.
     agentModel: options.agentModel ?? (model ? () => model : undefined),
     agentRetry: options.agentRetry,
+    agentGaps: options.agentGaps === "real" ? undefined : (options.agentGaps ?? (() => NO_GAPS)),
     headPublicKey: "ssh-ed25519 AAAATEST slaim-head",
     fetch: options.fetch,
   });

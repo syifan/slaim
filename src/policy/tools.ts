@@ -697,8 +697,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           // What the run that answered it was given, the answer has taken into account.
           if ("messageId" in because && store.wasRead(store.getMessage(because.messageId)!, session.runId!)) return `message ${because.messageId} is from before your answer`;
           store.endSession(sessionId, "ended", reason);
-          // The engine looks for new events after each run.
-          store.addAgentEvent({ type: "session_ended", sessionId, user: session.user });
+          hooks.emit({ type: "session_ended", sessionId, user: session.user });
           return { sessionId, because };
         }),
     }),

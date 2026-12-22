@@ -76,21 +76,25 @@ describe("events that wait for the agent", () => {
     expect(shown(model, 1)).toContain("three");
   });
 
-  it("start a run also when they come just as the last one found nothing more to do", async () => {
-    const c = testCluster({ model: scripted(say("First."), say("Second.")) });
-    const { store, policy } = c.slaim;
-    const take = store.takeAgentEvents.bind(store);
-    let late = false;
-    store.takeAgentEvents = (limit) => {
-      const events = take(limit);
-      if (events.length === 0 && !late) {
+  it("start a run also when they come just as the last one ends", async () => {
+    // At every step between the end of the run and the engine's rest.
+    for (let steps = 0; steps < 12; steps++) {
+      const c = testCluster({ model: scripted(say("First."), say("Second.")) });
+      const { store, policy } = c.slaim;
+      const finish = store.finishAgentRun.bind(store);
+      let late = false;
+      store.finishAgentRun = (...args) => {
+        finish(...args);
+        if (late) return;
         late = true;
-        queueMicrotask(() => policy.emit({ type: "global_note_changed" }));
-      }
-      return events;
-    };
-    await ask(c, "please");
-    await vi.waitFor(async () => expect(await runs(c)).toMatchObject([{ summary: "Second.", events: [{ type: "global_note_changed" }] }, { summary: "First." }]));
+        void (async () => {
+          for (let i = 0; i < steps; i++) await null;
+          policy.emit({ type: "global_note_changed" });
+        })();
+      };
+      await ask(c, "please");
+      await vi.waitFor(async () => expect(await runs(c)).toMatchObject([{ summary: "Second.", events: [{ type: "global_note_changed" }] }, { summary: "First." }]));
+    }
   });
 
   it("include every open session when the agent is turned on, the oldest first", async () => {

@@ -53,6 +53,7 @@ A task's command is a shell command line; this job needs no input files:
         "name": "hello",
         "intent": "urgent, paper deadline Friday",
         "resources": {"cores": 1, "memoryMb": 500, "gpus": 0, "diskMb": 100},
+        "estimateMinutes": 1,
         "tasks": [
           {"command": "echo \\"task $SLAIM_TASK_INDEX says $GREETING\\" > result.txt", "env": {"GREETING": "hi"}},
           {"command": "uname -a > result.txt"}
@@ -66,6 +67,14 @@ A task's command is a shell command line; this job needs no input files:
   \`cores\` and \`memoryMb\`, or the whole job is refused; \`gpus\` and
   \`diskMb\` default to 0. GPUs are only counted: a task sees all GPUs of
   its machine.
+- \`estimateMinutes\` is how long one task takes, in minutes. Please give it
+  whenever you have a basis for it: an earlier run, or a formula in the size
+  of the input. If the job's tasks are alike, give it once for the job; if
+  they differ much, give each its own, e.g.
+  \`{"command": "./sim --size 10000", "estimateMinutes": 90}\`. Without a
+  basis leave it out rather than guess: slaim then goes by how long the same
+  program took before. It is used only to decide how much work a machine's
+  queue gets; a wrong value never kills or limits a task.
 - \`constraints\` is optional, e.g.
   \`"constraints": {"os": "linux", "arch": "x86_64", "labels": ["bigmem"]}\`:
   \`os\` is "linux" or "macos", \`arch\` is
@@ -100,7 +109,7 @@ If you choose later tasks from the results of earlier ones, submit the job
 with \`"open": true\`. It then takes more tasks until you close it, and may
 start with none:
 
-    # 1. Create the job and keep its id. Its resources are the defaults for every batch.
+    # 1. Create the job and keep its id. Its resources (and estimateMinutes, if given) are the defaults for every batch.
     JOB_ID=$(curl -sS -X POST "${url}/api/jobs" \\
       -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
       -d '{"name": "search", "open": true, "resources": {"cores": 1, "memoryMb": 2000}}' | jq .id)
@@ -108,7 +117,7 @@ start with none:
     # 2. Add a batch, look at its results, add the next one, and so on.
     curl -X POST "${url}/api/jobs/$JOB_ID/tasks" \\
       -H "Authorization: Bearer $SLAIM_TOKEN" -H "Content-Type: application/json" \\
-      -d '{"batchId": "round-1", "tasks": [{"command": "./sim --size 64"}, {"command": "./sim --size 128"}]}'
+      -d '{"batchId": "round-1", "tasks": [{"command": "./sim --size 64", "estimateMinutes": 5}, {"command": "./sim --size 128", "estimateMinutes": 40}]}'
 
     # 3. No more tasks will come.
     curl -X POST -H "Authorization: Bearer $SLAIM_TOKEN" "${url}/api/jobs/$JOB_ID/close"

@@ -6,7 +6,7 @@ import { isCount, type PolicyEvent } from "../src/policy/events.ts";
 import { INTERRUPTED } from "../src/policy/agent.ts";
 import { PolicyEngine } from "../src/policy/engine.ts";
 import { agentTools, concernedWith, snapshot } from "../src/policy/tools.ts";
-import { anySize, dir, job, newJob, putGlobalNote, tempDir, testCluster } from "./helpers.ts";
+import { anySize, dir, job, newJob, NO_GAPS, putGlobalNote, tempDir, testCluster } from "./helpers.ts";
 import { call, enqueue, say, scripted } from "./model.ts";
 
 /** What the model was shown in its n-th call, as text. */
@@ -61,7 +61,7 @@ describe("coalescing", () => {
         active--;
         return true;
       }],
-      { redact: (x) => x },
+      { redact: (x) => x, gaps: () => NO_GAPS },
     );
     const session = (sessionId: number): PolicyEvent => ({ type: "session_started", sessionId, messageId: sessionId, user: "a", text: "x" });
 
@@ -369,7 +369,7 @@ describe("agent", () => {
     expect(store.listTasks({ jobId: 1, limit: 3 }).map((t) => [t.idx, t.state, t.machine])).toEqual([[0, "running", "x86"], [1, "running", "x86"], [2, "running", "x86"]]);
     expect(store.getJobSummary(4)).toMatchObject({ taskCounts: { running: 1, queued: 1 } });
     // Each entry that put tasks in a queue is on record with the reason.
-    const [run] = (await c.api("admin", "GET", "/api/agent/runs")).body;
+    const run = (await c.api("admin", "GET", "/api/agent/runs")).body.at(-1);
     expect(run.changes.map((e: any) => [e.action, e.detail.jobId, e.detail.tasks, e.reason])).toEqual([
       ["enqueue", 4, 1, "fill x86"], ["enqueue", 1, 1, "fill x86"], ["enqueue", 1, 2, "fill x86"],
     ]);
@@ -550,6 +550,7 @@ describe("agent", () => {
     await c.slaim.policy.idle();
     expect(events().filter((e: any) => e.type !== "job_submitted")).toEqual([
       { type: "machine_changed", machine: "m1", status: "ready" },
+      { type: "queue_empty", machine: "m1" }, // both of its tasks were started, and a third is queued
       { type: "tasks_lost", jobId: 1, machine: "m1", tasks: 2 },
       { type: "machine_changed", machine: "m1", status: "unreachable" },
       { type: "machine_changed", machine: "m1", status: "ready" },

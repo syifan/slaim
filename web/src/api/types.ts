@@ -409,11 +409,13 @@ export type PolicyEvent =
   | { type: "session_started"; sessionId: number; messageId: number; user: string; text: string }
   | { type: "job_submitted"; jobId: number; sessionId: number; messageId?: number; user: string; intent: string }
   | { type: "global_note_changed" }
+  | { type: "job_started"; jobId: number; tasks: number }
   | { type: "tasks_queued"; jobId: number; tasks: number }
   | { type: "tasks_finished"; jobId: number; machine: string | null; succeeded: number; failed: number; cancelled: number }
   | { type: "tasks_lost"; jobId: number; machine: string; tasks: number }
   | { type: "tasks_returned"; jobId: number; machine: string; tasks: number }
   | { type: "machine_changed"; machine: string; status: string }
+  | { type: "queue_empty"; machine: string }
   | { type: "job_waiting_long"; jobId: number }
   | { type: "session_ended"; sessionId: number; user: string }
   | { type: "message_posted"; messageId: number; user: string; sessionId: number; jobId?: number }
@@ -532,7 +534,7 @@ export interface Settings {
     longWaitMinutes: number;
     reprobeMinutes: number;
   };
-  agent: ProviderSettings & { maxSteps: number };
+  agent: ProviderSettings & { maxSteps: number; wakeMinutes: number };
   /** Tried when the main provider keeps failing; without a key there is none. */
   agentBackup: ProviderSettings;
 }

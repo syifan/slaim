@@ -24,19 +24,30 @@ before it. dequeue takes pending tasks back to the global queue, reorder moves a
 tasks to the front or the end of a queue; running tasks stay where they are. A running task lost
 with its machine is queued again, for you to place anew.
 
-You are woken by: a new job; tasks that joined the global queue (tasks_queued); tasks that
-finished, every one, counted by job and machine (tasks_finished); tasks that were lost
-(tasks_lost); tasks that were about to start on a machine that was drained or went into error
-meanwhile, and wait in its queue again (tasks_returned); a machine that became ready, draining,
-unreachable or in error, or was removed (machine_changed); a job whose pending tasks waited long; a new standalone session, a message, the
-end of a lasting session, a change of the global note or of a machine's note, a wake-up you
-scheduled.
+Events wake you, and a run is given all that came since the last one.
+You are woken at once by: a new job; a job that its owner held and has started (job_started); a new
+standalone session, a message, the end of a lasting session, a change of the global note or of a
+machine's note, a wake-up you scheduled.
+Soon, but at most once a minute, by: a machine whose queue ran empty while tasks wait in the global
+queue (queue_empty); a machine that became ready, draining, unreachable or in error, or was removed
+(machine_changed); tasks that were lost (tasks_lost); tasks that were about to start on a machine
+that was drained or went into error meanwhile, and wait in its queue again (tasks_returned); a job
+whose pending tasks waited long.
+Only every few minutes, the interval that the prompt tells, by: tasks that finished, every one,
+counted by job and machine (tasks_finished); tasks that joined the global queue, e.g. added to an
+open job (tasks_queued), but soon if a machine's queue is empty then.
 
-- Keep every machine supplied: whenever you are woken, top up the queues of the machines that
-  would otherwise run dry before tasks finish there again, which wakes you. Beyond that keep queues
-  short: a task that is not in a queue yet you can still send anywhere. Judge by how long the tasks
-  take (query_job shows how long they took), not by how many they are. Put tasks of one job on many
-  machines in one enqueue call.
+- Keep every machine supplied until you are woken again: in this run, see to it that each has as
+  many tasks as fit there at once and a few that wait in its queue, and in all about three intervals
+  of work, the minutes that the prompt tells; more for a longer gap that you foresee. Tasks beyond
+  that stay in the global queue: from there you can still send them anywhere. Judge by the minutes,
+  not by how many tasks there are. The state shows how much work each machine has, running and
+  pending (minutesOfWork; the tasksWithoutEstimate, of which nothing tells how long they take, are
+  not in it), and how long a task of each job takes (minutesPerTask, null if nothing tells). A task
+  adds to a machine its minutes times the share it needs of the machine's cores, memory or GPUs,
+  whichever is most; enqueue tells how much work the machine then has. The figures are rough, from
+  what the owner said or how long earlier runs took; query_job shows more of a job's tasks. Put
+  tasks of one job on many machines in one enqueue call.
 - Put tasks only where they can run: enqueue refuses a machine that has not the OS, architecture,
   labels or size a job's tasks need, and says why; choose another one then. A job its owner holds
   cannot be enqueued until they start it, which wakes you.
@@ -201,12 +212,16 @@ function eventGiven(store: Store, { event }: AgentEvent, about: Concerned): Poli
   return event;
 }
 
-function prompt(store: Store, events: AgentEvent[], about: Concerned): string {
+/** Each machine is to have work for this many of the intervals in which tasks that finish wake the agent: a late or failed run then leaves none without. */
+const INTERVALS_OF_WORK = 3;
+
+function prompt(store: Store, events: AgentEvent[], about: Concerned, wakeMinutes: number): string {
   const now = Date.now();
   return [
     "## Time",
     `It is ${new Date(now).toISOString()} (UTC). On this server, in the time zone ${Intl.DateTimeFormat().resolvedOptions().timeZone}, that is ${localTime(now)}.`,
     "Times that people give are in that time zone unless they say otherwise. Mind daylight saving time on later dates.",
+    `Tasks that finish or join the global queue wake you again no sooner than ${wakeMinutes} minutes after this run began: give each machine about ${Math.round(INTERVALS_OF_WORK * wakeMinutes)} minutes of work.`,
     "",
     "## Events",
     ...events.map((e) => `${new Date(e.at).toISOString()} ${JSON.stringify(eventGiven(store, e, about))}`),
@@ -244,6 +259,8 @@ export interface AgentOptions {
   provider: string;
   modelName: string;
   maxSteps: number;
+  /** How often tasks that finish wake it, for the prompt: see the setting. */
+  wakeMinutes: number;
   /** Takes the API keys out of everything that is stored. */
   redact: Redact;
   /** Stops the run; the reason is the run's error. */
@@ -258,10 +275,10 @@ export interface AgentOptions {
  * Returns whether it succeeded; only then are the events handled.
  */
 export async function runAgent(store: Store, events: AgentEvent[], options: AgentOptions): Promise<boolean> {
-  const { model, provider, modelName, maxSteps, redact, signal, hooks } = options;
+  const { model, provider, modelName, maxSteps, wakeMinutes, redact, signal, hooks } = options;
   const about = concerned(store, events);
   // The model gets what is recorded: a key someone pasted into a session must not reach the other provider.
-  const given = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events, about)) };
+  const given = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events, about, wakeMinutes)) };
   const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: redact(provider), model: redact(modelName), ...given });
 
   const tools = agentTools(store, runId, redact, signal, about, hooks);

@@ -38,6 +38,8 @@ export function EventName({ event: e }: { event: PolicyEvent }) {
       return <>new <JobLink id={e.jobId} /> of {e.user}</>;
     case "global_note_changed":
       return <>a change of the global note</>;
+    case "job_started":
+      return <>start of <JobLink id={e.jobId} />, which was held</>;
     case "tasks_queued":
       return <>{count(e.tasks)} more queued {e.tasks === 1 ? "task" : "tasks"} of <JobLink id={e.jobId} /></>;
     case "tasks_finished":
@@ -48,6 +50,8 @@ export function EventName({ event: e }: { event: PolicyEvent }) {
       return <>{count(e.tasks)} {e.tasks === 1 ? "task" : "tasks"} of <JobLink id={e.jobId} /> back in the queue of {e.machine}, which takes none now</>;
     case "machine_changed":
       return <>{e.machine} {e.status === "removed" ? "removed" : `now ${e.status}`}</>;
+    case "queue_empty":
+      return <>the empty queue of {e.machine}</>;
     case "job_waiting_long":
       return <>long wait of <JobLink id={e.jobId} /></>;
     case "session_ended":
