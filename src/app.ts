@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import type { LanguageModel } from "ai";
-import { createApi } from "./api.ts";
+import { createApi, type ApiContext } from "./api.ts";
 import { Auth } from "./auth.ts";
 import type { Config } from "./config.ts";
 import { Store, USAGE_SAMPLE_MS } from "./db.ts";
@@ -53,7 +53,7 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
 
   const dispatcher = new Dispatcher(store, executor, config.publicUrl, (e) => policy.emit(e));
   const chatgpt = new ChatGPT(store, deps.fetch ?? fetch);
-  const model = deps.agentModel ?? ((provider: ProviderSettings) => agentModel(provider, chatgpt, deps.fetch));
+  const model: ApiContext["agentModel"] = deps.agentModel ?? ((provider, evenAtRest) => agentModel(provider, chatgpt, deps.fetch, evenAtRest));
   const apiKeys = () => [settings.get("agent").apiKey, settings.get("agentBackup").apiKey, ...chatgpt.secrets()];
   /** Takes out the API keys of this moment, also once they have been replaced, and those there are when it is used. */
   const currentRedactor = (): Redact => {

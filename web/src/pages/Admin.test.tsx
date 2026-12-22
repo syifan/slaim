@@ -13,7 +13,7 @@ const defaults = (): Settings => ({
   monitor: { pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 5 },
   agent: { provider: "openai", maxSteps: 20, apiKeySet: false, apiKeyHint: null },
   agentBackup: { provider: "openai", apiKeySet: false, apiKeyHint: null },
-  chatgpt: { state: "none", email: null, since: null, restsUntil: null, signInUrl: null },
+  chatgpt: { state: "none", email: null, since: null, restsUntil: null, restReason: null, signInUrl: null },
 });
 
 /** A head that keeps settings as the real one does: the key goes in and never comes out. */
@@ -285,12 +285,12 @@ test("a change to the ChatGPT plan says that the stored key is forgotten before 
 });
 
 test("a connected ChatGPT plan shows its account and use, and can be signed out", async () => {
-  const { writes, page } = await planPage({ state: "connected", email: "ada@example.com", since: 1, restsUntil: Date.now() + 60_000 }, { provider: "chatgpt" }, (settings) => ({
-    "DELETE /api/admin/chatgpt": () => (Object.assign(settings.chatgpt, { state: "none", since: null, restsUntil: null }), json({ revoked: false })),
+  const { writes, page } = await planPage({ state: "connected", email: "ada@example.com", since: 1, restsUntil: Date.now() + 60_000, restReason: "OpenAI does not let slaim use this plan." }, { provider: "chatgpt" }, (settings) => ({
+    "DELETE /api/admin/chatgpt": () => (Object.assign(settings.chatgpt, { state: "none", since: null, restsUntil: null, restReason: null }), json({ revoked: false })),
   }));
   expect(page.getByText("ada@example.com")).toBeTruthy();
   expect(page.getByRole("link", { name: "Manage usage" }).getAttribute("href")).toBe("https://chatgpt.com/settings/usage");
-  expect(page.getByText(/slaim leaves the plan alone until/)).toBeTruthy();
+  expect(page.getByText(/OpenAI does not let slaim use this plan\. slaim leaves the plan alone until/)).toBeTruthy();
 
   await userEvent.click(page.getByRole("button", { name: "Sign out" }));
   const dialog = within(await screen.findByRole("dialog"));

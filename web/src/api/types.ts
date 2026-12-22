@@ -521,8 +521,9 @@ export interface ChatGPT {
   /** Of the account; while nobody is signed in, of the last one. */
   email: string | null;
   since: number | null;
-  /** Set while the plan is left alone because its limit was reached. */
+  /** Set while the plan is left alone, as OpenAI has said that it cannot be used; `restReason` is a sentence that says why. */
   restsUntil: number | null;
+  restReason: string | null;
   /** OpenAI's page of the sign-in that this admin has begun, if any. */
   signInUrl: string | null;
 }

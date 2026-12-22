@@ -42,12 +42,12 @@ export const isSetUp = ({ provider, apiKey }: ProviderSettings, chatgpt: ChatGPT
  * The model as set in the Admin console, or null if its provider is not set
  * up. The key comes from the settings only, never from the environment: a
  * key some other program on the machine uses must not end up paying for the
- * agent.
+ * agent. With `evenAtRest` a ChatGPT plan is used also while it is left alone.
  */
-export function agentModel(settings: ProviderSettings, chatgpt: ChatGPT, fetch = modelFetch): LanguageModel | null {
+export function agentModel(settings: ProviderSettings, chatgpt: ChatGPT, fetch = modelFetch, evenAtRest = false): LanguageModel | null {
   if (!isSetUp(settings, chatgpt)) return null;
   const { provider, apiKey } = settings;
-  if (provider === "chatgpt") return chatgptModel(modelName(settings), chatgpt, fetch);
+  if (provider === "chatgpt") return chatgptModel(modelName(settings), chatgpt, fetch, evenAtRest);
   const { baseURL = PROVIDER_URL[provider] } = settings;
   return (provider === "anthropic" ? createAnthropic : createOpenAI)({ apiKey, baseURL, fetch })(modelName(settings));
 }

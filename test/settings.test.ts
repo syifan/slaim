@@ -56,7 +56,7 @@ describe("admin settings", () => {
       monitor: { pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 5 },
       agent: { provider: "openai", maxSteps: 20, apiKeySet: false, apiKeyHint: null },
       agentBackup: { provider: "openai", apiKeySet: false, apiKeyHint: null },
-      chatgpt: { state: "none", email: null, since: null, restsUntil: null, signInUrl: null },
+      chatgpt: { state: "none", email: null, since: null, restsUntil: null, restReason: null, signInUrl: null },
     });
     const put = (section: string, body: unknown) => c.api("admin", "PUT", `${SETTINGS}/${section}`, body);
     expect((await put("monitor", { reprobeMinutes: 2 })).body.monitor).toEqual({ pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 2 });

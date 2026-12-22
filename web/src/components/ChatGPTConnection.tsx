@@ -18,7 +18,7 @@ const EXPECTED = "After you allow slaim there, your browser shows a page that wi
  * follows from a sign-out.
  */
 export function ChatGPTConnection({ chatgpt, changes, signingOut }: { chatgpt: ChatGPT; changes: string[]; signingOut: string }) {
-  const { state, email, since, restsUntil, signInUrl } = chatgpt;
+  const { state, email, since, restsUntil, restReason, signInUrl } = chatgpt;
   const [address, setAddress] = useState("");
   const start = useAction({
     run: (newAccount: boolean) => api<{ url: string }>("POST", `${PATH}/sign-in`, { newAccount }),
@@ -65,8 +65,8 @@ export function ChatGPTConnection({ chatgpt, changes, signingOut }: { chatgpt: C
             <Text size="sm">Using ChatGPT plan{email && <> of <b>{email}</b></>}, signed in {when(since)}</Text>
           </Group>
           {restsUntil && (
-            <Notice tone="warning" title="The limit was reached">
-              The plan's limit, or the one set there for slaim, was reached. slaim leaves the plan alone until {when(restsUntil)}; Test connection asks again now.
+            <Notice tone="warning" title="The plan cannot be used at the moment">
+              {restReason} slaim leaves the plan alone until {when(restsUntil)}; Test connection asks again now.
             </Notice>
           )}
           <Group gap="xs">

@@ -40,8 +40,8 @@ export interface ApiContext {
   dispatcher: Dispatcher;
   monitor: Monitor;
   policy: PolicyEngine;
-  /** The model for these settings of a provider, or null if it is not set up. */
-  agentModel: (settings: ProviderSettings) => LanguageModel | null;
+  /** The model for these settings of a provider, or null if it is not set up. With `evenAtRest` a ChatGPT plan is used also while it is left alone. */
+  agentModel: (settings: ProviderSettings, evenAtRest?: boolean) => LanguageModel | null;
   /** Takes out the API keys the policy agent has at the time of this call, and those it has when the result is used. */
   currentRedactor: () => Redact;
   headPublicKey: string;
@@ -807,15 +807,14 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const section = c.req.param("section");
     if (!isSection(section) || !isProviderSection(section)) throw new HTTPException(404, { message: "nothing to test" });
     const provider = settings.get(section);
-    const model = ctx.agentModel(provider);
+    const model = ctx.agentModel(provider, true);
     if (!model) return c.json({ ok: false, error: provider.provider === "chatgpt" ? "nobody is signed in to ChatGPT" : "no API key is set" });
     // Taken before the call: the keys may be replaced while it is under way.
     const redact = ctx.currentRedactor();
-    if (provider.provider !== "chatgpt") return c.json(await testModel(model, redact));
-    const wasUsable = chatgpt.unavailable === null;
-    const result = await chatgpt.tryNow(() => testModel(model, redact));
-    // What waits is tried with the plan again at once.
-    if (result.ok && !wasUsable) policy.settingsChanged();
+    const { rest } = chatgpt;
+    const result = await testModel(model, redact);
+    // What waits is then tried with the plan again at once.
+    if (provider.provider === "chatgpt" && result.ok && chatgpt.endRest(rest)) policy.settingsChanged();
     return c.json(result);
   });
 
@@ -850,9 +849,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   });
   /** Signs out. `revoked`: whether OpenAI ended the session as well. */
   app.delete("/api/admin/chatgpt", async (c) => {
-    const before = chatgpt.view();
-    const revoked = await chatgpt.signOut();
-    if (before.state !== "none") recordSignIn(c, before);
+    const revoked = await chatgpt.signOut((before) => {
+      if (before.state !== "none") recordSignIn(c, before);
+    });
     return c.json({ revoked });
   });
   app.get("/api/admin/audit", (c) => c.json(store.listAudit(limit(c, 200))));

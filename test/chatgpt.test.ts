@@ -42,7 +42,7 @@ async function onPlan(options: Parameters<typeof testCluster>[0] = {}) {
 describe("signing in with ChatGPT", () => {
   it("asks OpenAI for the permission to use the plan and keeps the session", async () => {
     const c = cluster();
-    expect(await view(c)).toEqual({ state: "none", email: null, since: null, restsUntil: null, signInUrl: null });
+    expect(await view(c)).toEqual({ state: "none", email: null, since: null, restsUntil: null, restReason: null, signInUrl: null });
     const url = await begin(c);
     const { origin, pathname, searchParams } = new URL(url);
     expect(origin + pathname).toBe("https://auth.openai.com/api/accounts/authorize");
@@ -65,7 +65,7 @@ describe("signing in with ChatGPT", () => {
     expect((await c.api("eve", "GET", SETTINGS)).body.chatgpt.signInUrl).toBeNull();
 
     const done = await finish(c, `  ${openai.consent(url)}\n`);
-    const signedIn = { state: "connected", email: "ada@example.com", since: Date.now(), restsUntil: null, signInUrl: null };
+    const signedIn = { state: "connected", email: "ada@example.com", since: Date.now(), restsUntil: null, restReason: null, signInUrl: null };
     expect(done).toMatchObject({ status: 200, body: { chatgpt: signedIn } });
     expect(await view(c)).toEqual(signedIn);
     const [exchange] = openai.to(TOKEN);
@@ -171,6 +171,26 @@ describe("signing in with ChatGPT", () => {
     expect(new URL(await begin(again)).searchParams.get("prompt")).toBeNull();
   });
 
+  it("asks the account that did not allow the plan again, not the one before it", async () => {
+    const c = cluster();
+    await signIn(c);
+    await c.api("admin", "DELETE", "/api/admin/chatgpt");
+    openai.account = { sub: "user-bob", email: "bob@example.com" };
+    openai.scope = "openid profile email offline_access resource.invoke";
+    const declined = openai.consent(await begin(c, true));
+    const theirs = new URL(declined).searchParams.get("client_id")!;
+    expect(theirs).not.toBe("client-1");
+    expect((await finish(c, declined)).body.error).toMatch(/did not allow slaim to use your ChatGPT plan/);
+    expect(JSON.stringify(c.slaim.store.getParam("chatgpt"))).not.toMatch(/-token-/);
+    await c.slaim.stop();
+
+    const again = cluster({ dataDir: c.dataDir });
+    const url = await begin(again);
+    expect(Object.fromEntries(new URL(url).searchParams)).toMatchObject({ prompt: "consent", client_id: theirs, login_hint: "bob@example.com" });
+    openai.scope += " chatgpt.tokens.use.direct";
+    expect((await finish(again, openai.consent(url))).body.chatgpt).toMatchObject({ state: "connected", email: "bob@example.com" });
+  });
+
   it("is finished one at a time: no session is replaced by another one that ends in the same moment", async () => {
     const c = cluster();
     c.slaim.store.upsertUser("eve", true);
@@ -254,6 +274,47 @@ describe("signing out of ChatGPT", () => {
     expect(openai.to(REVOKE)).toHaveLength(2);
     expect((await view(c)).state).toBe("none");
     expect(JSON.stringify(c.slaim.store.getParam("chatgpt"))).not.toMatch(/-token-/);
+  });
+
+  it("does not wait for OpenAI's answer: a run is stopped at once, and the audit is right also if somebody signs in meanwhile", async () => {
+    const c = await onPlan();
+    c.slaim.store.upsertUser("eve", true);
+    openai.next.push({ url: RESPONSES, answer: () => new Promise(() => {}) });
+    await c.api("alice", "POST", "/api/sessions", { text: "please" });
+    await vi.waitFor(() => expect(openai.to(RESPONSES)).toHaveLength(1));
+
+    let answer!: (r: Response) => void;
+    openai.next.push({ url: REVOKE, answer: () => new Promise((r) => (answer = r)) });
+    const signedOut = c.api("admin", "DELETE", "/api/admin/chatgpt");
+    await vi.waitFor(() => expect(openai.to(REVOKE)).toHaveLength(1));
+    await vi.waitFor(async () => expect(await runs(c)).toMatchObject([{ error: expect.any(String), finishedAt: expect.any(Number) }]));
+    expect(c.slaim.policy.enabled).toBe(false);
+
+    openai.account = { sub: "user-bob", email: "bob@example.com" };
+    expect((await finish(c, openai.consent(await begin(c, true, "eve")), "eve")).status).toBe(200);
+    answer(json(200, {}));
+    expect((await signedOut).body).toEqual({ revoked: true });
+    expect(await view(c)).toMatchObject({ state: "connected", email: "bob@example.com" });
+    expect((await audit(c)).filter((a) => a.key === "chatgpt")).toMatchObject([
+      { user: "eve", oldValue: "(not signed in)", newValue: "signed in as bob@example.com" },
+      { user: "admin", oldValue: "signed in as ada@example.com", newValue: "(not signed in)" },
+      { user: "admin", oldValue: "(not signed in)", newValue: "signed in as ada@example.com" },
+    ]);
+  });
+
+  it.each<[what: string, body: unknown, logged: string]>([
+    ["with a code", { error: "invalid_request", error_description: "Cannot end refresh-token-2." }, "invalid_request"],
+    ["with a text in place of a code", { error: "What is refresh-token-2?" }, "HTTP 400"],
+  ])("logs why OpenAI refused %s, but not its text, which may repeat the token", async (_, body, logged) => {
+    const c = await onPlan();
+    openai.next.push({ url: REVOKE, answer: json(400, body) });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const answer = await c.api("admin", "DELETE", "/api/admin/chatgpt");
+    const { calls } = log.mock;
+    log.mockRestore();
+    expect(answer.body).toEqual({ revoked: false });
+    expect(calls).toEqual([[expect.any(String), logged]]);
+    expect(openai.to(REVOKE)).toHaveLength(1); // a refusal is final
   });
 
   it("tells OpenAI once more if it could not be reached", async () => {
@@ -349,6 +410,14 @@ describe("the access to the ChatGPT plan", () => {
     openai.next.push({ url: RESPONSES, answer: json(400, { error: { message: "Bad token access-token-3, not access-token-2.", code: "odd" } }) });
     expect(await test(c)).toEqual({ ok: false, error: "Bad token [API key], not [API key]. (odd)" });
     expect(openai.to(RESPONSES)[0]!.authorization).toBe("Bearer access-token-3");
+  });
+
+  it("is not shown in part either, when a long refusal to renew it repeats it", async () => {
+    const c = await onPlan();
+    pass(HOUR);
+    openai.next.push({ url: TOKEN, answer: json(400, { error: "odd", error_description: `${"x".repeat(270)} refresh-token-2` }) });
+    const { error } = await test(c);
+    expect(error).toMatch(/could not be renewed: OpenAI refused: x+ \[API key\] \(odd\)$/);
   });
 
   it("never shows its tokens, nor stores them with a run, also those that were replaced", async () => {
@@ -487,7 +556,7 @@ describe("a run that is paid from the plan", () => {
     ["is incomplete for no given reason", () => stream(...toolCall("a", "query_state", {}), incomplete()), /did not complete its answer: it gave no reason/],
     ["fails at once", () => stream(failed("server_error", "Something broke.")), /^Something broke\. \(server_error\)$/],
     ["fails after it began", () => stream(...text("msg_1", "I will"), failed("server_error", "Something broke.")), /^Something broke\. \(server_error\)$/],
-    ["is refused", () => json(403, { error: { code: "subscription_sharing_user_not_eligible", message: "Not with this plan." } }), /^Not with this plan\. \(subscription_sharing_user_not_eligible\)$/],
+    ["is refused", () => json(403, { error: { code: "subscription_sharing_route_not_supported", message: "Not this way." } }), /^Not this way\. \(subscription_sharing_route_not_supported\)$/],
     ["is refused at the door", () => json(403, { detail: "Not in your region." }), /^Not in your region\. \(HTTP 403\)$/],
     ["cannot be asked for", () => new TypeError("fetch failed", { cause: new Error("connect ECONNREFUSED") }), /ECONNREFUSED/],
   ])("fails if the answer %s", async (_, answer, error) => {
@@ -516,12 +585,13 @@ describe("the limit of the plan", () => {
     await c.slaim.policy.idle();
     expect(openai.to(RESPONSES)).toHaveLength(1);
     for (const run of await runs(c)) expect(run.error).toMatch(/limit of the ChatGPT plan.*reached: https:\/\/chatgpt\.com\/settings\/usage shows it/);
-    const { state, restsUntil } = await view(c);
+    const { state, restsUntil, restReason } = await view(c);
     expect(state).toBe("connected");
+    expect(restReason).toMatch(/limit of the ChatGPT plan/);
     expect(restsUntil - Date.now()).toBeGreaterThan(REST_MS - 5000);
 
     pass(REST_MS);
-    expect((await view(c)).restsUntil).toBeNull();
+    expect(await view(c)).toMatchObject({ restsUntil: null, restReason: null });
     expect(await c.slaim.chatgpt.accessToken()).toBe("access-token-2");
   });
 
@@ -578,7 +648,7 @@ describe("the limit of the plan", () => {
     await put(c, "agentBackup", { provider: "chatgpt" });
     await signIn(c);
     answersFor(down(), down(), down(), plain());
-    openai.next.push({ url: RESPONSES, answer: async () => (setTimeout(() => c.slaim.chatgpt.rest(), 20), down()) });
+    openai.next.push({ url: RESPONSES, answer: async () => (setTimeout(() => c.slaim.chatgpt.leaveAlone(c.slaim.chatgpt.view().since, "The limit was reached."), 20), down()) });
     await c.api("alice", "POST", "/api/sessions", { text: "please" });
     await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ summary: "Done." }));
     expect((await runs(c)).map((r) => r.provider)).toEqual(["openai", "chatgpt", "openai", "openai", "openai"]);
@@ -639,6 +709,57 @@ describe("the limit of the plan", () => {
     expect((await view(c)).restsUntil).toBeNull();
   });
 
+  it("holds for runs also while a test is under way", async () => {
+    const c = await onPlan();
+    await put(c, "agentBackup", backup);
+    openai.answers.push(limitReached());
+    await test(c);
+    let answer!: (r: Response) => void;
+    openai.next.push({ url: RESPONSES, answer: () => new Promise((r) => (answer = r)) });
+    const testing = test(c);
+    await vi.waitFor(() => expect(openai.to(RESPONSES)).toHaveLength(2));
+    answersFor(plain());
+    await c.api("alice", "POST", "/api/sessions", { text: "please" });
+    await vi.waitFor(async () => expect((await runs(c))[0]?.finishedAt).toBeTruthy());
+    expect(await runs(c)).toMatchObject([{ provider: "openai", summary: "Done." }]);
+    expect((await view(c)).restsUntil).not.toBeNull();
+    answer(says("OK"));
+    expect(await testing).toEqual({ ok: true });
+    expect((await view(c)).restsUntil).toBeNull();
+  });
+
+  it("is left as it is by a test that began before it, or with another session", async () => {
+    const c = await onPlan();
+    const testing = async () => {
+      let answer!: (r: Response) => void;
+      const before = openai.to(RESPONSES).length;
+      openai.next.push({ url: RESPONSES, answer: () => new Promise((r) => (answer = r)) });
+      const result = test(c);
+      await vi.waitFor(() => expect(openai.to(RESPONSES)).toHaveLength(before + 1));
+      return async (r: Response) => (answer(r), result);
+    };
+    const reach = async () => (openai.answers.push(limitReached()), await test(c), (await view(c)).restsUntil);
+
+    // Begun before the limit was reached, and again during an earlier rest.
+    for (let i = 0; i < 2; i++) {
+      const end = await testing();
+      pass(1000);
+      const restsUntil = await reach();
+      expect(await end(says("OK"))).toEqual({ ok: true });
+      expect((await view(c)).restsUntil).toBe(restsUntil);
+    }
+
+    const ends = [await testing(), await testing()];
+    await c.api("admin", "DELETE", "/api/admin/chatgpt");
+    pass(1000);
+    await signIn(c);
+    expect((await ends[0]!(limitReached())).ok).toBe(false);
+    expect((await view(c)).restsUntil).toBeNull();
+    const restsUntil = await reach();
+    expect(await ends[1]!(says("OK"))).toEqual({ ok: true });
+    expect((await view(c)).restsUntil).toBe(restsUntil);
+  });
+
   it("is over with a new sign-in", async () => {
     const c = await onPlan();
     openai.answers.push(limitReached());
@@ -647,5 +768,44 @@ describe("the limit of the plan", () => {
     await c.api("admin", "DELETE", "/api/admin/chatgpt");
     await signIn(c);
     expect((await view(c)).restsUntil).toBeNull();
+  });
+
+  const refused = (status: number, code: string, param: unknown) => () => json(status, { error: { code: `subscription_sharing_${code}`, message: "No.", param } });
+  const refusals: [what: string, answer: () => Response, reason: RegExp][] = [
+    ["an account that may not use its plan here", refused(403, "user_not_eligible", null), /^OpenAI does not let slaim use the ChatGPT plan of this account: .*does not allow it\.$/],
+    ["a request that is not supported", refused(400, "unsupported_capability", "tools[0].type"), /^With a ChatGPT plan OpenAI does not support something that slaim asks for: it names "tools\[0\]\.type"\.$/],
+    ["a request that is not supported, with more than the name of a field", refused(400, "unsupported_capability", "you sent access-token-2"), /asks for, which may be the model\.$/],
+  ];
+
+  it.each(refusals)("is not the only reason to leave it alone: %s is another, asked about once per rest", async (_, answer, reason) => {
+    const c = await onPlan({ agentRetry: { pausesMs: [1, 1], roundPauseMs: 20 } });
+    openai.answers.push(answer(), answer());
+    await c.api("alice", "POST", "/api/sessions", { text: "please" });
+    for (const asked of [1, 2]) {
+      const before = (await runs(c)).length;
+      await vi.waitFor(async () => expect((await runs(c)).length).toBeGreaterThan(before + 9)); // three rounds
+      expect(openai.to(RESPONSES)).toHaveLength(asked);
+      expect((await view(c)).restReason).toMatch(reason);
+      expect((await runs(c))[0].error).toContain((await view(c)).restReason);
+      pass(REST_MS);
+    }
+    await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ summary: "OK" }));
+    expect(openai.to(RESPONSES)).toHaveLength(3);
+    expect((await view(c)).restsUntil).toBeNull();
+  });
+
+  it.each(refusals)("leaves the work to the backup after %s", async (_, answer, reason) => {
+    const c = await onPlan({ agentRetry: AT_ONCE });
+    await put(c, "agentBackup", backup);
+    openai.answers.push(answer());
+    answersFor(plain(), plain());
+    for (const text of ["please", "once more"]) {
+      await c.api("alice", "POST", "/api/sessions", { text });
+      await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ provider: "openai", summary: "Done." }));
+      await c.slaim.policy.idle();
+    }
+    expect((await runs(c)).map((r) => r.provider)).toEqual(["openai", "openai", "chatgpt"]);
+    expect((await runs(c))[2].error).toMatch(reason);
+    expect(openai.to(RESPONSES)).toHaveLength(1);
   });
 });

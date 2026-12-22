@@ -349,8 +349,10 @@ only to hardware safety.
     the agent on: its attempts fail and say that somebody must sign in again,
     or go to the other provider if that is set up. Signing out ends the
     session at OpenAI and turns the agent off, like removing a key.
-  - Once the plan's limit is reached, the plan is left alone for 30 minutes, and the
-    other provider, if set up, is used from the next attempt on. A successful
+  - Once the plan's limit is reached, or OpenAI says that the account may not
+    use its plan here or that it does not support the request, the plan is
+    left alone for 30 minutes, and the website says why. The other provider,
+    if set up, is used from the next attempt on. A successful
     connection test or a new sign-in ends the pause.
   - The website says that the runs use up the plan of whoever signed in, and
     that a team should use an API key.

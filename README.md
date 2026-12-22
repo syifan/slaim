@@ -246,9 +246,12 @@ log.
 
 When the limit of the plan is reached, or the one set for slaim at
 <https://chatgpt.com/settings/usage>, slaim leaves the plan alone for 30
-minutes. Meanwhile the other provider, if one is set up, does all the work;
-otherwise the runs fail and are tried again later. A successful "Test
-connection" ends the pause.
+minutes. It does the same when OpenAI says that this account's plan may not be
+used by slaim, or that it does not support what slaim asks for, such as the
+model; the Admin page and the runs say which it was. Meanwhile the other
+provider, if one is set up, does all the work; otherwise the runs fail and are
+tried again later. A successful "Test connection" or a new sign-in ends the
+pause.
 
 **Every task waits for the agent**: it starts only after the agent has put it
 in a machine's queue, however long that takes. Every submission thus costs a

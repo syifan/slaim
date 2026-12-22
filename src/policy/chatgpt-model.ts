@@ -7,28 +7,37 @@ type Streamed = Awaited<ReturnType<Parameters<Generate>[0]["doStream"]>>;
 type Generated = Awaited<ReturnType<Generate>>;
 type Content = Generated["content"][number];
 
-const LIMIT_REACHED = "subscription_sharing_usage_limit_exceeded";
+/** Where people see what each app used of their ChatGPT plan, and set limits. */
+const USAGE_PAGE = "https://chatgpt.com/settings/usage";
+/** What OpenAI refuses with these codes it will refuse again if it is asked again soon. */
+const LEAVE_ALONE = new Map<string, (param: string | null) => string>([
+  ["subscription_sharing_usage_limit_exceeded", () => `The limit of the ChatGPT plan, or the limit set there for slaim, was reached: ${USAGE_PAGE} shows it.`],
+  ["subscription_sharing_user_not_eligible", () => "OpenAI does not let slaim use the ChatGPT plan of this account: the plan, its workspace or a policy does not allow it."],
+  ["subscription_sharing_unsupported_capability", (param) => `With a ChatGPT plan OpenAI does not support something that slaim asks for${param ? `: it names "${param}"` : ", which may be the model"}.`],
+]);
 const BROKE_OFF = "OpenAI's answer broke off before its end.";
 
 /**
  * A model that is paid from the ChatGPT plan. It is OpenAI's public
  * Responses API, called as OpenAI asks for with a plan: nothing is stored
  * there, every answer is streamed, and the tools stand in a namespace. To
- * the caller it is a model like any other, with whole answers.
+ * the caller it is a model like any other, with whole answers. With
+ * `evenAtRest` it asks OpenAI also while the plan is left alone.
  */
-export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globalThis.fetch): LanguageModel {
+export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globalThis.fetch, evenAtRest: boolean): LanguageModel {
   // The SDK wants a key; `asPlan` puts the access token in its place.
-  const openai = createOpenAI({ apiKey: "the-chatgpt-plan", baseURL: OPENAI_API, fetch: asPlan(chatgpt, fetch) });
+  const openai = createOpenAI({ apiKey: "the-chatgpt-plan", baseURL: OPENAI_API, fetch: asPlan(chatgpt, fetch, evenAtRest) });
   return wrapLanguageModel({
     model: openai(name),
     middleware: {
       // With `forceReasoning` also a model that the SDK does not know yet gets its reasoning back, and instructions as developer messages.
       transformParams: async ({ params }) => ({ ...params, includeRawChunks: true, providerOptions: { openai: { store: false, forceReasoning: true } } }),
       wrapGenerate: async ({ doStream, params }) => {
+        const { since } = chatgpt.view();
         try {
           return await whole(await doStream());
         } catch (e) {
-          throw params.abortSignal?.aborted ? e : explained(e, chatgpt);
+          throw params.abortSignal?.aborted ? e : explained(e, chatgpt, since);
         }
       },
     },
@@ -36,8 +45,8 @@ export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globa
 }
 
 /** Sends a request with the plan's access token, and to nobody but OpenAI. */
-const asPlan = (chatgpt: ChatGPT, fetch: typeof globalThis.fetch): typeof globalThis.fetch => async (url, init) => {
-  const access = await chatgpt.accessToken();
+const asPlan = (chatgpt: ChatGPT, fetch: typeof globalThis.fetch, evenAtRest: boolean): typeof globalThis.fetch => async (url, init) => {
+  const access = await chatgpt.accessToken(evenAtRest);
   const headers = new Headers(init?.headers);
   headers.set("authorization", `Bearer ${access}`);
   const res = await fetch(url, { ...init, headers, body: withNamespace(String(init?.body)), redirect: "error" });
@@ -107,16 +116,20 @@ async function whole({ stream, request, response }: Streamed): Promise<Generated
 interface OpenAIError {
   message?: string;
   code?: string | null;
+  param?: unknown;
 }
 
-/** Says what went wrong, and leaves the plan alone for a while if its limit was reached. */
-function explained(e: unknown, chatgpt: ChatGPT): unknown {
+/** Says what went wrong, and leaves the plan alone for a while if it is of no use to ask again. */
+function explained(e: unknown, chatgpt: ChatGPT, since: number | null): unknown {
   // OpenAI's own words are in different places: in the answer to a refused request, in a stream that had just begun, or in the error itself.
   const { data, statusCode, responseBody } = e as { data?: { error?: OpenAIError; response?: { error?: OpenAIError } }; statusCode?: number; responseBody?: string };
   const error = data?.error ?? data?.response?.error ?? (e as OpenAIError);
-  if (error.code === LIMIT_REACHED) {
-    chatgpt.rest();
-    return new Error(chatgpt.unavailable ?? error.message);
+  const leaveAlone = LEAVE_ALONE.get(error.code ?? "");
+  if (leaveAlone) {
+    // The name of a field, and no other text of OpenAI's: admins are shown it as it is.
+    const reason = leaveAlone(typeof error.param === "string" && /^[\w.[\]-]{1,60}$/.test(error.param) ? error.param : null);
+    chatgpt.leaveAlone(since, reason);
+    return new Error(reason, { cause: e });
   }
   // What `fetch` says when a connection is lost during an answer; if that was at its very beginning, the SDK has put it into an error of its own.
   if ([e, (e as Error).cause].some((x) => (x as Error | undefined)?.message === "terminated")) return new Error(BROKE_OFF, { cause: e });
