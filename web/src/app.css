@@ -228,6 +228,17 @@ table.dense th button { all: unset; cursor: pointer; }
 table.dense th button:focus-visible { outline: 2px solid var(--s-run); }
 table.dense th[aria-sort="ascending"], table.dense th[aria-sort="descending"] { color: var(--s-text); }
 
+/* A table's row on a narrow screen: its name with the actions beside it, and each value right after its label. */
+.card-head { display: flex; align-items: center; gap: 8px; }
+.card-title { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.card-facts { display: flex; flex-wrap: wrap; gap: 2px 16px; margin: 0; font-size: 13px; }
+.card-facts > div { display: flex; gap: 6px; min-width: 0; }
+.card-facts > div:has(dd:empty) { display: none; }
+.card-facts dt { flex: none; color: var(--s-muted); }
+.card-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+/* Here gray tells the labels from the values. */
+.card-facts dd .muted { color: inherit; }
+
 .pager { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; font-size: 13px; color: var(--s-muted); gap: 12px; }
 
 /* Two columns: the main one and a narrower one beside it; one column on small screens. */

@@ -66,7 +66,7 @@ export function Account({ me, onLogout }: { me: User; onLogout: () => void }) {
               cell: (t) => (
                 <Button
                   variant="default"
-                  size="sm"
+                  size="xs"
                   onClick={() =>
                     confirmDestructive({
                       title: "Revoke token",

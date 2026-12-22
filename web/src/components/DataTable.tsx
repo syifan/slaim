@@ -1,6 +1,6 @@
-import { Box, Group, Loader, Stack, Text } from "@mantine/core";
+import { Box, Loader, Stack, Text } from "@mantine/core";
 import { useMediaQuery } from "@mantine/hooks";
-import { useState, type Key, type ReactNode } from "react";
+import { Fragment, useState, type Key, type ReactNode } from "react";
 import { QueryError } from "./bits.tsx";
 
 export interface Column<T> {
@@ -81,24 +81,24 @@ export function DataTable<T>({ rows, columns, rowKey, empty, error = null, updat
       <Stack gap={0}>
         {stale}
         <div data-testid="card-list" className="rule-list">
-          {shown.map((row) => (
-            <Box key={rowKey(row)} py="sm" {...rowProps(row)}>
-              <Stack gap={6}>
-                {columns.map((column, i) => {
-                  const value = column.cell(row);
-                  if (isBlank(value)) return null;
-                  if (column.title) return <Box key={i} fw={600} miw={0} style={{ overflowWrap: "anywhere" }}>{value}</Box>;
-                  if (!column.header) return <Box key={i} mt={4}>{value}</Box>;
-                  return (
-                    <Group key={i} justify="space-between" align="flex-start" wrap="nowrap" gap="md">
-                      <Text size="sm" c="dimmed" style={{ flexShrink: 0 }}>{column.header}</Text>
-                      <Box fz="sm" ta="right" miw={0} style={{ overflowWrap: "anywhere" }}>{value}</Box>
-                    </Group>
-                  );
-                })}
-              </Stack>
-            </Box>
-          ))}
+          {shown.map((row) => {
+            const cells = columns.map((column, i) => ({ ...column, i, value: column.cell(row) })).filter((c) => !isBlank(c.value));
+            const actions = cells.filter((c) => !c.title && !c.header);
+            const facts = cells.filter((c) => !c.title && c.header);
+            return (
+              <div key={rowKey(row)} {...rowProps(row)}>
+                <div className="card-head">
+                  <div className="card-title">{cells.filter((c) => c.title).map((c) => <Fragment key={c.i}>{c.value}</Fragment>)}</div>
+                  {actions.map((c) => <div key={c.i}>{c.value}</div>)}
+                </div>
+                {facts.length > 0 && (
+                  <dl className="card-facts">
+                    {facts.map((c) => <div key={c.i}><dt>{c.header}</dt><dd>{c.value}</dd></div>)}
+                  </dl>
+                )}
+              </div>
+            );
+          })}
         </div>
         {footer}
       </Stack>

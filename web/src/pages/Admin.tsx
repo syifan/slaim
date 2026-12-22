@@ -82,12 +82,12 @@ function Users() {
             // Only another admin can remove or demote an admin.
             cell: (u) => u.login !== me.data?.login && (
               <Group gap={6} wrap="nowrap">
-                <Button variant="default" size="sm" onClick={() => put.mutate({ user: u.login, isAdmin: !u.isAdmin, done: `${u.login} is now ${u.isAdmin ? "a user" : "an admin"}` })}>
+                <Button variant="default" size="xs" onClick={() => put.mutate({ user: u.login, isAdmin: !u.isAdmin, done: `${u.login} is now ${u.isAdmin ? "a user" : "an admin"}` })}>
                   {u.isAdmin ? "Make user" : "Make admin"}
                 </Button>
                 <Button
                   variant="default"
-                  size="sm"
+                  size="xs"
                   onClick={() =>
                     confirmDestructive({
                       title: `Remove ${u.login}?`,
