@@ -9,6 +9,7 @@ import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { NoteEditor } from "../components/NoteEditor.tsx";
 import { when } from "../format.ts";
+import { useQueryParams } from "../useQueryParams.ts";
 
 const NOTE = "/api/note";
 const USERS = "/api/admin/users";
@@ -144,7 +145,7 @@ function Params() {
 function Models() {
   const settings = useSettings();
   return (
-    <Section title="Models" hint="The policy agent tries them from the top down: if a run fails with one, the next takes over at once. If all fail, it starts again at the top after a pause. A change applies from the agent's next run; a run in progress finishes with the model it started with, unless the agent is turned off or somebody signs out of the ChatGPT plan it uses. Test connection makes one small call to a model with its saved settings.">
+    <Section title="Models" hint="The policy agent tries them from the top down: if a run fails with one, the next takes over at once. If all fail, it starts again at the top after a pause. A change applies from the agent's next run; a run in progress finishes with the model it started with, unless the agent is turned off or slaim signs out of the ChatGPT subscription it uses. Test connection makes one small call to a model with its saved settings.">
       <QueryError error={settings.error} updatedAt={settings.dataUpdatedAt} />
       {settings.data && <AgentModels settings={settings.data} changes={SETTINGS_CHANGED} />}
     </Section>
@@ -258,18 +259,22 @@ const TABS = [
   { value: "audit", label: "Audit log", content: <AuditLog /> },
 ];
 
-/** The admin console. Only the open tab is mounted, so only it asks the server. */
-export const Admin = () => (
-  <Page title="Admin">
-    <Tabs defaultValue="users" keepMounted={false}>
-      <Tabs.List mb="md">
-        {TABS.map((t) => <Tabs.Tab key={t.value} value={t.value}>{t.label}</Tabs.Tab>)}
-      </Tabs.List>
-      {TABS.map((t) => (
-        <Tabs.Panel key={t.value} value={t.value}>
-          <Stack gap="lg">{t.content}</Stack>
-        </Tabs.Panel>
-      ))}
-    </Tabs>
-  </Page>
-);
+/** The admin console. Only the open tab is mounted, so only it asks the server; the address says which it is (`?tab=agent`). */
+export function Admin() {
+  const [params, set] = useQueryParams();
+  const open = TABS.find((t) => t.value === params.get("tab")) ?? TABS[0]!;
+  return (
+    <Page title="Admin">
+      <Tabs value={open.value} onChange={(tab) => set({ tab: tab === TABS[0]!.value ? null : tab })} keepMounted={false}>
+        <Tabs.List mb="md">
+          {TABS.map((t) => <Tabs.Tab key={t.value} value={t.value}>{t.label}</Tabs.Tab>)}
+        </Tabs.List>
+        {TABS.map((t) => (
+          <Tabs.Panel key={t.value} value={t.value}>
+            <Stack gap="lg">{t.content}</Stack>
+          </Tabs.Panel>
+        ))}
+      </Tabs>
+    </Page>
+  );
+}

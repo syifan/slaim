@@ -240,7 +240,7 @@ describe("the agent's models", () => {
     name: string;
     /** Its attempts fail. */
     down?: boolean;
-    /** Its attempts find out that it is of no use for a while, as with the limit of a ChatGPT plan: it is `unusable` from then on. */
+    /** Its attempts find out that it is of no use for a while, as with the limit of a ChatGPT subscription: it is `unusable` from then on. */
     spent?: boolean;
     unusable?: boolean;
   }

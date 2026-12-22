@@ -147,19 +147,19 @@ describe("the database's schema version", () => {
     const run = { maxSteps: 7, wakeMinutes: 15 };
     const main = { provider: "anthropic", model: "m", baseURL: "https://proxy.test/v1", apiKey: "sk-main-0123456789" };
     const backup = { provider: "openai", apiKey: "sk-backup-0123456789" };
-    const plan = { provider: "chatgpt", model: "gpt-6.1-sol" };
+    const subscription = { provider: "chatgpt", model: "gpt-6.1-sol" };
     const signedIn = { hostId: "urn:uuid:1", since: 5 };
     const signedOut = { hostId: "urn:uuid:1" };
     it.each<[what: string, params: Record<string, unknown>, models: unknown[]]>([
       ["only a main one", { agent: { ...main, ...run } }, [{ id: 1, ...main }]],
       ["a main one and an empty backup", { agent: { ...main, ...run }, agentBackup: { provider: "openai" } }, [{ id: 1, ...main }]],
       ["both", { agentBackup: backup, agent: { ...main, ...run } }, [{ id: 1, ...main }, { id: 2, ...backup }]],
-      ["the ChatGPT plan as the main one", { chatgpt: signedIn, agent: { ...plan, ...run }, agentBackup: backup }, [{ id: 1, ...plan }, { id: 2, ...backup }]],
-      ["the ChatGPT plan as the backup, also if nobody is signed in", { chatgpt: signedOut, agent: { ...main, ...run }, agentBackup: plan }, [{ id: 1, ...main }, { id: 2, ...plan }]],
+      ["the ChatGPT subscription as the main one", { chatgpt: signedIn, agent: { ...subscription, ...run }, agentBackup: backup }, [{ id: 1, ...subscription }, { id: 2, ...backup }]],
+      ["the ChatGPT subscription as the backup, also if nobody is signed in", { chatgpt: signedOut, agent: { ...main, ...run }, agentBackup: subscription }, [{ id: 1, ...main }, { id: 2, ...subscription }]],
       // The agent was off, and stays off.
       ["a backup alone", { agent: { provider: "openai", ...run }, agentBackup: backup }, []],
-      ["a backup alone that is the ChatGPT plan", { chatgpt: signedIn, agent: { provider: "openai", ...run }, agentBackup: plan }, []],
-      ["a backup and the ChatGPT plan as the main one, with nobody signed in", { chatgpt: signedOut, agent: { ...plan, ...run }, agentBackup: backup }, [{ id: 1, ...plan }]],
+      ["a backup alone that is the ChatGPT subscription", { chatgpt: signedIn, agent: { provider: "openai", ...run }, agentBackup: subscription }, []],
+      ["a backup and the ChatGPT subscription as the main one, with nobody signed in", { chatgpt: signedOut, agent: { ...subscription, ...run }, agentBackup: backup }, [{ id: 1, ...subscription }]],
       ["neither", { agent: { provider: "openai", ...run } }, []],
     ])("makes a list of the agent's models: %s", (_, params, models) => {
       const { chatgpt } = params;

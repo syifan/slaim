@@ -361,28 +361,29 @@ only to hardware safety.
   While no model is set up the agent is off. A change applies from the
   agent's next run; a run in progress finishes with the model it started with,
   but removing the last model that is set up stops it. Tests use a fake model.
-- **ChatGPT plan**: a third provider, in place of an API key. One ChatGPT
-  account per slaim, for all models on the plan. Such a model may be saved
-  before anybody signs in, and is passed over until then.
+- **ChatGPT subscription**: a third provider, in place of an API key. One
+  ChatGPT account per slaim, for all models on the subscription. To sign in
+  adds one to the list if there is none, and removing the last one signs out;
+  no model changes to the subscription or from it. A model that the API adds
+  before anybody has signed in is passed over until then.
   - An admin signs in on the website. As OpenAI sends the browser back only to
     its own computer, the admin copies the address of that page, which does
     not load, into the website.
-  - The provider takes a model, but no API key and no base URL. A change to it
-    forgets the stored key, which the website says before.
+  - The provider takes a model, but no API key and no base URL.
   - The head renews the session. The tokens are stored like a key, never
     returned, and sent to OpenAI only. A session that OpenAI has ended leaves
     the agent on: it goes on with its other models, or if it has none, its
     attempts fail and say that somebody must sign in again. Signing out ends
-    the session at OpenAI; it turns the agent off if no other model is set up.
+    the session at OpenAI, and the website says so if OpenAI cannot be told.
     No answer asked for with that session is used any more, also when the
     agent stays on.
-  - Once the plan's limit is reached, or OpenAI says that the account may not
-    use its plan here or that it does not support the request, the plan is
-    left alone for 30 minutes, and the website says why. Its models are passed
+  - Once the subscription's limit is reached, or OpenAI says that the account
+    may not use it here or that it does not support the request, it is left
+    alone for 30 minutes, and the website says why. Its models are passed
     over meanwhile, unless there is no other. A successful
     connection test or a new sign-in ends the pause.
-  - The website says that the runs use up the plan of whoever signed in, and
-    that a team should use an API key.
+  - The website says that the runs use up the subscription of whoever
+    signed in, and that a team should use an API key.
 - The agent cannot change the admin console's settings.
 
 ## Machines

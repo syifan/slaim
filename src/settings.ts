@@ -38,7 +38,7 @@ const modelSchema = z.discriminatedUnion("provider", [
   /** `model` defaults to gpt-6.2-sol. */
   z.strictObject({ provider: z.literal("openai"), model: modelName.optional(), ...keyed }),
   z.strictObject({ provider: z.literal("anthropic"), model: modelName, ...keyed }),
-  /** OpenAI's API, paid from the ChatGPT plan of whoever signed in (see policy/chatgpt.ts), whose tokens go to OpenAI only. */
+  /** OpenAI's API, paid from the ChatGPT subscription of whoever signed in (see policy/chatgpt.ts), whose tokens go to OpenAI only. */
   z.strictObject({ provider: z.literal("chatgpt"), model: modelName.optional() }),
 ]);
 export type ModelSettings = z.infer<typeof modelSchema>;
@@ -90,7 +90,7 @@ export interface AgentModelView {
   provider: AgentModel["provider"];
   model?: string | undefined;
   baseURL?: string | undefined;
-  /** Null for the ChatGPT plan, which has no key; the others always have one. */
+  /** Null for the ChatGPT subscription, which has no key; the others always have one. */
   apiKeyHint: string | null;
 }
 

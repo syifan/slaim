@@ -27,7 +27,7 @@ export interface Dependencies {
   agentPausesMs?: number[];
   /** How long after the last run's begin events that are not urgent start another; tests pass none. */
   agentGaps?: () => Gaps;
-  /** For talking to GitHub, and to OpenAI with a ChatGPT plan; tests pass a fake. */
+  /** For talking to GitHub, and to OpenAI with a ChatGPT subscription; tests pass a fake. */
   fetch?: typeof globalThis.fetch;
 }
 
