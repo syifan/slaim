@@ -166,8 +166,9 @@ that does not fit yet. The agent refuses to put there what can never run on
 the machine (another OS, architecture or labels than the job asks for, or
 more cores, memory or GPUs than the machine has; free disk changes, so a task
 that needs more than is free waits until it is). The queues have
-no size limit: the agent keeps each machine supplied, and every task that
-ends wakes it. A machine's page shows its queue: its tasks, the cores they
+no size limit: the agent gives each machine enough work to last until it runs
+again and some to spare, about 30 minutes by default. What is beyond that waits
+in the global queue, from where it can still go to any machine. A machine's page shows its queue: its tasks, the cores they
 declare, and how long the oldest has waited.
 
 The Machines page shows all machines side by side, each with its cores and
@@ -217,10 +218,31 @@ agent is on again.
 
 **Every task waits for the agent**: it starts only after the agent has put it
 in a machine's queue, however long that takes. Every submission thus costs a
-run of the model, or a share of one, as what arrives during a run is handled
-together in the next; so does every finished task, as the agent keeps the
-queues fed. Events about tasks of the same job on the same machine add up
-while they wait for a run. The agent's tools: put tasks of a job in a
+run of the model, or a share of one, as a run is given all that came since the
+last. When a run starts depends on what happened:
+
+| | What happened | The next run starts |
+| --- | --- | --- |
+| At once | A new job, the start of a held one, a new session, a message, the end of a session, a global note or a machine's note changed by an admin, a wake-up | at once, or right after the present run |
+| Soon | A machine's queue ran empty while tasks wait in the global queue; a machine's status changed; tasks were lost, or came back to their queue instead of starting; a job waited long in machines' queues; tasks were added to an open job while the queue of a machine is empty | one minute after the last run began, at the earliest |
+| Routine | Tasks ended; tasks were added to an open job | 10 minutes after the last run began, at the earliest ("Minutes between routine runs" on Admin > Policy agent) |
+
+After a longer quiet time every one of them starts a run at once. A longer
+interval costs fewer runs; the agent then gives the machines more work at a
+time (three times the interval), which it can no longer place as freely.
+Events about tasks of the same job on the same machine add up
+while they wait for a run.
+
+**How much work a machine has** the agent judges by how long the tasks take:
+by what the submission says (`estimateMinutes`, of a task or as the job's
+default), else by the last run of the same command with the same environment,
+else by the median of the same program's last 20 runs, of any job; only runs
+that succeeded count. slaim adds up the tasks that run on the machine and those in its
+queue, by their share of its cores, memory or GPUs, and shows the agent the
+minutes, and how many tasks nothing is known of. These are rough figures, for
+the agent only: no task is stopped or held back for taking longer.
+
+The agent's tools: put tasks of a job in a
 machine's queue (a count, in submission order, optionally a range of
 indices), take them back, move a job's tasks to the front or the back of a
 queue, query the state, a job, a machine or a session, write notes and
@@ -302,9 +324,9 @@ its attempts fail, placing tasks may be late, and machines go on starting
 what is in their queues; what an attempt put in or took out of the queues
 holds at once, also if the attempt failed afterwards.
 
-What wakes the agent (a new job, a new session, a message, the end of a session, a
-global note or a machine's note changed by an admin, a wake-up, tasks that ended, ...) waits in the database until a run that was given it succeeds, also across a
-restart of the head. A run has no time limit. One that fails is tried again:
+What wakes the agent waits in the database until a run that was given it
+succeeds, also across a restart of the head, after which a run starts at once.
+A run has no time limit. One that fails is tried again:
 three attempts, 10 s and 1 min apart, then three with the backup provider if
 Admin > Policy agent has one (with its own provider, model, base URL and
 key), then after 10 min from the start, for ever. A change of the settings
@@ -379,12 +401,13 @@ The data directory holds:
 | `users/<user>/jobs/<job>/inputs/` | The input files uploaded for a job. `<user>` is the GitHub login in lower case. |
 | `staging/` | Uploads in progress. |
 
-There are no database migrations yet. A version that changes the schema
-(the latest change, from version 5 to 6, adds the machines' queues and
-removes priorities, quotas, reservations, machine preferences, pauses and
-the agent's holds)
-refuses to start on a `slaim.db` of another version, and leaves the file as
-it is: start it with a new data directory.
+This version of slaim keeps its database in schema version 7. It converts a
+`slaim.db` of version 6, the one before, when it starts: in place, all of it or
+nothing, and with all that it holds (version 7 adds how long tasks are expected to
+take). The slaim that wrote it cannot open the file any more after that, so copy
+the data directory first, with the head stopped, if you may want to go back. A
+database of any other version is refused and left as it is: start with a new
+data directory.
 
 ### Admin console
 
@@ -394,7 +417,7 @@ The Admin page, for admins only:
 | --- | --- |
 | Users | Who may log in, who is an admin. |
 | Scheduler | The dispatcher's hardware safety: slow start, memory margin, load factor. Admins only. |
-| Policy agent | The global note in plain language; the agent's provider, model, base URL, API key and maximum steps per run; a backup provider. |
+| Policy agent | The global note in plain language; the agent's provider, model, base URL, API key, maximum steps per run (20) and minutes between routine runs (10); a backup provider. |
 | Monitor | Poll interval (default 10 s), failed polls before a worker is unreachable and its tasks are requeued (3), minutes between probes of a machine in the `error` state (5), minutes a job waits before the agent is told (60). |
 | SSH defaults | SSH user (`slaim`) and work directory (`slaim`, relative to that user's home) of newly added machines, and extra arguments for every `ssh` call. |
 | Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings, monitor settings, SSH defaults, the global note, and a machine's SSH settings and note; and which machines were let join. Changes of users are not recorded, nor the agent's: its changes of notes are in its runs. |
@@ -437,7 +460,7 @@ Source layout:
 | `src/monitor.ts` | Polls workers, each on its own: finished and lost tasks, memory peaks, load. |
 | `src/executor/` | What the head does on workers: `SshExecutor`, the sh scripts it runs, `FakeExecutor`. |
 | `src/join.ts` | The join command's script, and the machines that ask to join. |
-| `src/policy/` | Event filter, batches and retries, the agent and its tools. |
+| `src/policy/` | Events, when they start a run, batches and retries; the agent and its tools; how much work each machine has. |
 | `src/api.ts`, `src/auth.ts` | REST API, GitHub device flow and tokens. |
 | `src/config.ts`, `src/settings.ts` | The start-up config file; the settings admins edit on the website. |
 | `src/db.ts` | SQLite schema and data access. |
