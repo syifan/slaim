@@ -509,14 +509,14 @@ export interface JoinRequest {
   conflict: string | null;
 }
 
-/** A model provider of the policy agent. */
-export interface ProviderSettings {
+/** One of the policy agent's models. */
+export interface AgentModel {
+  id: number;
   /** `chatgpt`: OpenAI's API, paid from the ChatGPT plan of whoever signed in, without a key. */
   provider: "openai" | "anthropic" | "chatgpt";
   model?: string | undefined;
   baseURL?: string | undefined;
-  /** The API key is write-only: the server says only whether one is set, and how it ends. */
-  apiKeySet: boolean;
+  /** The API key is write-only: the server says only how it ends. Null for the ChatGPT plan, which has none; the others always have one. */
   apiKeyHint: string | null;
 }
 
@@ -549,9 +549,9 @@ export interface Settings {
     longWaitMinutes: number;
     reprobeMinutes: number;
   };
-  agent: ProviderSettings & { maxSteps: number; wakeMinutes: number };
-  /** Tried when the main provider keeps failing; until it is set up there is none. */
-  agentBackup: ProviderSettings;
+  agent: { maxSteps: number; wakeMinutes: number };
+  /** In the order the agent tries them in. */
+  agentModels: AgentModel[];
   chatgpt: ChatGPT;
 }
 

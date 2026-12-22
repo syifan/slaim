@@ -9,10 +9,10 @@ import type { Executor } from "./executor/types.ts";
 import { Monitor } from "./monitor.ts";
 import { runAgent } from "./policy/agent.ts";
 import { ChatGPT } from "./policy/chatgpt.ts";
-import { PolicyEngine, SOON_MS, type AgentRunner, type Gaps, type RETRY } from "./policy/engine.ts";
-import { agentModel, isSetUp, modelName } from "./policy/model.ts";
+import { PolicyEngine, SOON_MS, type AgentRunner, type Gaps } from "./policy/engine.ts";
+import { agentModel, modelName } from "./policy/model.ts";
 import { redactor, type Redact } from "./policy/redact.ts";
-import { Settings, type ProviderSettings } from "./settings.ts";
+import { Settings, type ModelSettings } from "./settings.ts";
 import { machineUse } from "./views.ts";
 
 export interface Dependencies {
@@ -21,10 +21,10 @@ export interface Dependencies {
   executor: Executor;
   headPublicKey: string;
   webDir?: string;
-  /** Makes a model for the policy agent from a provider's settings; tests pass a fake. */
-  agentModel?: (settings: ProviderSettings) => LanguageModel | null;
-  /** The pauses between the agent's attempts; tests pass short ones. */
-  agentRetry?: typeof RETRY;
+  /** Makes a model for the policy agent from its settings; tests pass a fake. */
+  agentModel?: (settings: ModelSettings) => LanguageModel | null;
+  /** In place of the engine's `PAUSES_MS`; tests pass short ones. */
+  agentPausesMs?: number[];
   /** How long after the last run's begin events that are not urgent start another; tests pass none. */
   agentGaps?: () => Gaps;
   /** For talking to GitHub, and to OpenAI with a ChatGPT plan; tests pass a fake. */
@@ -55,36 +55,36 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
 
   const dispatcher = new Dispatcher(store, executor, config.publicUrl, (e) => policy.emit(e));
   const chatgpt = new ChatGPT(store, deps.fetch ?? fetch);
-  const model: ApiContext["agentModel"] = deps.agentModel ?? ((provider, evenAtRest) => agentModel(provider, chatgpt, deps.fetch, evenAtRest));
-  const apiKeys = () => [settings.get("agent").apiKey, settings.get("agentBackup").apiKey, ...chatgpt.secrets()];
+  const model: ApiContext["agentModel"] = deps.agentModel ?? ((settings, evenAtRest) => agentModel(settings, chatgpt, deps.fetch, evenAtRest));
+  const apiKeys = () => [...settings.agentModels().map((m) => ("apiKey" in m ? m.apiKey : undefined)), ...chatgpt.secrets()];
   /** Takes out the API keys of this moment, also once they have been replaced, and those there are when it is used. */
   const currentRedactor = (): Redact => {
     const atStart = apiKeys();
     return (value) => redactor([...atStart, ...apiKeys()])(value);
   };
-  /** The agent with each provider that is set up, the main one first; none if that one is not. */
+  /** The agent with each of its models that is set up, in their order. */
   const runners = (): AgentRunner[] => {
-    const main = settings.get("agent");
-    const backup = settings.get("agentBackup");
-    if (!model(main)) return [];
+    const { maxSteps, wakeMinutes } = settings.get("agent");
     const redact = currentRedactor();
-    return [main, ...(isSetUp(backup, chatgpt) ? [backup] : [])].map((p) => {
+    return settings.agentModels().flatMap((m) => {
+      const languageModel = model(m);
+      if (!languageModel) return [];
       const run: AgentRunner = (events, signal) =>
         runAgent(store, events, {
-          model: model(p)!, provider: p.provider, modelName: modelName(p), maxSteps: main.maxSteps, wakeMinutes: main.wakeMinutes, redact, signal,
+          model: languageModel, provider: m.provider, modelName: modelName(m), maxSteps, wakeMinutes, redact, signal,
           hooks: {
             emit: (e) => policy.emit(e),
             queuesChanged: () => void monitor.requestSchedule(),
             killsWaiting: () => void monitor.requestTick().catch((e) => console.error("monitor tick failed:", e)),
           },
         });
-      run.unusable = p.provider === "chatgpt" && chatgpt.unavailable !== null;
-      return run;
+      run.unusable = m.provider === "chatgpt" && chatgpt.unavailable !== null;
+      return [run];
     });
   };
   const policy = new PolicyEngine(store, runners, {
     redact: (value) => currentRedactor()(value),
-    retry: deps.agentRetry,
+    pausesMs: deps.agentPausesMs,
     gaps: deps.agentGaps ?? (() => ({ soon: SOON_MS, routine: settings.get("agent").wakeMinutes * 60_000 })),
   });
   const monitor = new Monitor(store, executor, dispatcher, (e) => policy.emit(e), () => settings.get("monitor"));

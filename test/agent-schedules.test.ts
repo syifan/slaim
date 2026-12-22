@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MockLanguageModelV4 } from "ai/test";
-import { dir, job, putGlobalNote, testCluster, type TestCluster } from "./helpers.ts";
+import { addModel, dir, job, putGlobalNote, testCluster, turnAgent, type TestCluster } from "./helpers.ts";
 import { TURNED_OFF } from "../src/policy/agent.ts";
 import { call, enqueue, reacting, say, scripted, type Answer } from "./model.ts";
 
@@ -36,8 +36,8 @@ const places = (c: TestCluster, jobId = 1) =>
     .map((t) => (t.state === "running" ? t.machine : t.state === "pending" ? `pending on ${t.machine}` : t.state));
 const wide = (c: TestCluster) => c.slaim.store.setParams({ slowStartTasks: 1000 });
 /** No second attempt within a test. */
-const NEVER = { pausesMs: [1e9, 1e9], roundPauseMs: 1e9 };
-const AT_ONCE = { pausesMs: [1, 1], roundPauseMs: 1 };
+const NEVER = [1e9];
+const AT_ONCE = [1];
 const wakeups = async (c: TestCluster) => ((await c.api("bob", "GET", "/api/agent/wakeups")).body as any[]).map((w) => [w.id, new Date(w.at).toISOString(), w.repeat?.at ?? null]);
 
 describe("how often the agent runs", () => {
@@ -118,7 +118,7 @@ describe("a new job", () => {
     expect(places(c)).toEqual(["m1", "m1"]);
   });
 
-  it("waits while both providers fail, as the tasks in the queues go on starting, and is queued when one recovers", async () => {
+  it("waits while all models fail, as the tasks in the queues go on starting, and is queued when one recovers", async () => {
     let down = false;
     const model = reacting((events) => (events.includes('"type":"job_submitted"') ? call(["enqueue", { entries: [{ machine: "m1", jobId: Number(/"jobId":(\d+)/.exec(events)![1]), count: 10 }], reason: "nothing against it" }]) : null));
     const answer = model.doGenerate;
@@ -126,8 +126,9 @@ describe("a new job", () => {
       if (down) throw new Error("down");
       return answer(options);
     };
-    // The same model stands in for both providers.
-    const c = testCluster({ agentModel: () => model, agentRetry: AT_ONCE });
+    // The same model stands in for both.
+    const c = testCluster({ model, agentPausesMs: AT_ONCE });
+    await addModel(c);
     await c.addMachine("m1", { cores: 1 });
     wide(c);
     await submit(c, job(2));
@@ -294,9 +295,8 @@ describe("a rule that depends on time", () => {
       call(["cancel_wakeup", { wakeupId: 2, reason: "x" }], ["cancel_wakeup", { wakeupId: 2, reason: "x" }]), say("Cancelled."),
       say("Awake."),
     );
-    let on = true;
-    const c = testCluster({ agentModel: () => (on ? model : null) });
-    const turn = async (value: boolean) => ((on = value), c.slaim.policy.settingsChanged(), await settle(c));
+    const c = testCluster({ model });
+    const turn = async (on: boolean) => (await turnAgent(c, on), await settle(c));
     await note(c, "p");
     await settle(c);
     expect(outputs(c, 1)).toMatchObject([{ ok: false, error: expect.stringContaining("in the future") }, { ok: true, wakeupId: 1 }, { ok: true, wakeupId: 2, at: Date.parse("2027-03-01T08:00:00Z") }]);
@@ -550,21 +550,20 @@ describe("what the agent does with a job", () => {
       if (answers.length === 1) await thinking;
       return next;
     };
-    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
-    const key = (apiKey: string | null) => c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey });
+    const c = testCluster({ agentModel: () => model });
     await c.addMachine("m1");
     await submit(c, job(1, { intent: "cancel this if m1 is needed" })); // nobody is told: the agent is off
-    await key("sk-test-0123456789"); // which hands the job over
+    await turnAgent(c, true); // which hands the job over
     await vi.waitFor(() => expect(answers).toHaveLength(1));
-    await key(null);
-    if (restored) await key("sk-test-0123456789");
+    await turnAgent(c, false);
+    if (restored) await turnAgent(c, true);
     answer();
     await settle(c);
     expect(c.slaim.store.getAgentRun(1)).toMatchObject({ error: TURNED_OFF, steps: [], changes: [] });
     expect((await c.api("bob", "GET", "/api/agent/status")).body).toEqual({ enabled: restored, failing: null });
     if (!restored) {
       expect(await runs(c)).toHaveLength(1);
-      await key("sk-test-0123456789");
+      await turnAgent(c, true);
       await settle(c);
     }
     expect((await runs(c))[0]).toMatchObject({ summary: "Nothing to do.", events: [{ type: "job_submitted", jobId: 1 }] });
@@ -647,13 +646,8 @@ describe("what the agent does with a job", () => {
 
   it("while it is off, the queues go on, and nothing more is put in them; once it is on again, it is told what it missed", async () => {
     const model = scripted(enqueue("m1", 1), say("Queued."), enqueue("m1", 2), say("Queued."));
-    let on = true;
-    const c = testCluster({ agentModel: () => (on ? model : null), agentRetry: NEVER });
-    const turn = async (value: boolean) => {
-      on = value;
-      await c.api("admin", "PUT", "/api/admin/settings/agent", { maxSteps: 20 });
-      await settle(c);
-    };
+    const c = testCluster({ model, agentPausesMs: NEVER });
+    const turn = async (on: boolean) => (await turnAgent(c, on), await settle(c));
     await c.addMachine("m1", { cores: 1 });
     wide(c);
     await submit(c, job(2));
@@ -747,9 +741,8 @@ describe("a lasting session", () => {
 
   it("can be withdrawn while the agent is off, which learns of it later; an open one too", async () => {
     const model = scripted(lasting(1), say("Kept."), say("Undone."));
-    let on = true;
-    const c = testCluster({ agentModel: () => (on ? model : null) });
-    const turn = async (value: boolean) => ((on = value), c.slaim.policy.settingsChanged(), await settle(c));
+    const c = testCluster({ model });
+    const turn = async (on: boolean) => (await turnAgent(c, on), await settle(c));
     await ask(c, "spare m1");
     await turn(false);
     await ask(c, "and m2");
@@ -774,7 +767,7 @@ describe("a text the provider refuses", () => {
   const started = (c: TestCluster, jobId: number) => vi.waitFor(() => expect(places(c, jobId)).toEqual(["m1"]));
 
   it("no longer blocks new jobs once its session is withdrawn, of which no later prompt speaks", async () => {
-    const c = testCluster({ model: squeamish(enqueue("m1", 1), say("Queued.")), agentRetry: AT_ONCE });
+    const c = testCluster({ model: squeamish(enqueue("m1", 1), say("Queued.")), agentPausesMs: AT_ONCE });
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/sessions", { text: "forbidden" });
     await c.api("bob", "POST", "/api/jobs", job(1));
@@ -791,7 +784,7 @@ describe("a text the provider refuses", () => {
   });
 
   it("no longer blocks them once the job with it as its intent is cancelled", async () => {
-    const c = testCluster({ model: squeamish(enqueue("m1", 2), say("Queued.")), agentRetry: AT_ONCE });
+    const c = testCluster({ model: squeamish(enqueue("m1", 2), say("Queued.")), agentPausesMs: AT_ONCE });
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/jobs", job(1, { intent: "forbidden" }));
     await c.api("bob", "POST", "/api/jobs", job(1));
@@ -805,7 +798,7 @@ describe("a text the provider refuses", () => {
   });
 
   it("is not reported as a failure any more when nothing else waits", async () => {
-    const c = testCluster({ model: squeamish(say("Nothing to do.")), agentRetry: NEVER });
+    const c = testCluster({ model: squeamish(say("Nothing to do.")), agentPausesMs: NEVER });
     await c.api("alice", "POST", "/api/jobs", job(1, { intent: "forbidden" }));
     await c.slaim.policy.idle();
     expect(c.slaim.policy.status.failing).toMatchObject({ error: "content policy" });
@@ -829,7 +822,7 @@ describe("a text the provider refuses", () => {
       if (next instanceof Error) throw next;
       return next;
     };
-    const c = testCluster({ model, agentRetry: AT_ONCE });
+    const c = testCluster({ model, agentPausesMs: AT_ONCE });
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/sessions", { text: "forbidden" });
     await refused(c);
@@ -850,7 +843,7 @@ describe("a text the provider refuses", () => {
       if (next instanceof Error) throw next;
       return next;
     };
-    const c = testCluster({ model, agentRetry: NEVER });
+    const c = testCluster({ model, agentPausesMs: NEVER });
     await c.addMachine("m1");
     await ask(c, "forbidden");
     await c.api("bob", "POST", "/api/jobs", job(1));
@@ -875,7 +868,7 @@ describe("a text the provider refuses", () => {
       if (answers.length <= 2 && JSON.stringify(options.prompt).includes("forbidden")) throw new Error("content policy");
       return answers.shift()!;
     };
-    const c = testCluster({ model, agentRetry: AT_ONCE });
+    const c = testCluster({ model, agentPausesMs: AT_ONCE });
     await c.addMachine("m1");
     await ask(c, "forbidden");
     await c.api("bob", "POST", "/api/jobs", job(1));
@@ -899,7 +892,7 @@ describe("a text the provider refuses", () => {
       if (next instanceof Error) throw next;
       return next;
     };
-    const c = testCluster({ model, agentRetry: { pausesMs: [1e9, 1], roundPauseMs: 1 } });
+    const c = testCluster({ model, agentPausesMs: [1e9, 1] });
     await ask(c, "forbidden");
     strict = true;
     await c.api("alice", "POST", "/api/sessions/1/withdraw");

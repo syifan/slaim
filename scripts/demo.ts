@@ -83,13 +83,12 @@ writeFileSync(join(dataDir, "config.json"), JSON.stringify(raw, null, 2));
 
 const executor = new FakeExecutor();
 const webDir = fileURLToPath(new URL("../web/dist", import.meta.url));
-let model: MockLanguageModelV4 | undefined;
 const slaim = createSlaim(parseConfig(raw), {
   dataDir,
   executor,
   headPublicKey: "ssh-ed25519 AAAADEMO slaim-demo",
   webDir: existsSync(webDir) ? webDir : undefined,
-  agentModel: () => model ?? null,
+  agentModel: () => demoModel(slaim.store),
 });
 if (!existsSync(webDir)) console.warn("web/dist is missing: run `npm run build` first to see the website.");
 
@@ -97,8 +96,8 @@ console.log(`Seeding ${dataDir} …`);
 const started = performance.now();
 const seeded = seed(slaim.store);
 console.log(`Seeded ${seeded.machines.length} machines, ${seeded.jobs.toLocaleString()} jobs and ${seeded.tasks.toLocaleString()} tasks in ${((performance.now() - started) / 1000).toFixed(1)} s.`);
-// The stand-in reads the store, which createSlaim made. On start, the agent is told about the seeded unfinished jobs.
-model = demoModel(slaim.store);
+// This turns the agent on; its key is never sent anywhere, as the stand-in answers. On start, the agent is told about the seeded unfinished jobs.
+slaim.settings.addModel({ provider: "openai", model: "demo stand-in", apiKey: "not-a-key" }, "admin");
 
 // Fake workers that match the machines, with the tasks the seed left running on them.
 for (const m of seeded.machines) {

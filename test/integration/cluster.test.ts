@@ -90,6 +90,7 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     store = slaim.store;
     slaim.settings.update("monitor", { pollIntervalSeconds: 0.5, unreachableAfterPolls: 2 }, "admin");
     slaim.settings.update("ssh", { extraArgs: ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"] }, "admin");
+    if (!slaim.settings.agentModels().length) slaim.settings.addModel({ provider: "openai", apiKey: "not-a-key" }, "admin");
     slaim.start();
     return { slaim, server, url: `http://127.0.0.1:${port}` };
   }

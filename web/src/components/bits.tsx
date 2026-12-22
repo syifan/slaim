@@ -142,6 +142,7 @@ export function NumberField({ value, onCommit, onClear, label, placeholder, widt
       type="number"
       step="any"
       w={width}
+      style={{ flexShrink: 0 }}
       size={size}
       aria-label={label}
       placeholder={placeholder}

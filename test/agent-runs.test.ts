@@ -6,38 +6,41 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { INTERRUPTED } from "../src/policy/agent.ts";
 import { agentModel } from "../src/policy/model.ts";
 import { redactor } from "../src/policy/redact.ts";
-import type { ProviderSettings } from "../src/settings.ts";
+import type { ModelSettings } from "../src/settings.ts";
 import { limits } from "../src/db.ts";
-import { dir, job, newJob, putGlobalNote, testCluster, type TestCluster } from "./helpers.ts";
+import { addModel, dir, job, newJob, putGlobalNote, testCluster, turnAgent, type TestCluster } from "./helpers.ts";
 import { call, enqueue, say, scripted, type Answer } from "./model.ts";
 
 const shown = (model: MockLanguageModelV4, n = 0) => JSON.stringify(model.doGenerateCalls[n]!.prompt);
 const resolve = (sessionId: number) => call(["resolve_session", { sessionId, status: "done", reason: "ok" }]);
 
-const MAIN_KEY = "sk-main-0123456789abcd";
-const BACKUP_KEY = "sk-backup-0123456789wxyz";
+const KEY = "sk-first-0123456789abcd";
+const SECOND_KEY = "sk-second-0123456789wxyz";
+/** Of a model that is not tried. */
+const THIRD_KEY = "sk-third-0123456789efgh";
+const keys = [KEY, SECOND_KEY, THIRD_KEY];
 const SETTINGS = "/api/admin/settings";
 /** Attempts follow each other at once. */
-const AT_ONCE = { pausesMs: [1, 1], roundPauseMs: 1 };
-/** No second attempt within a test. */
-const NEVER = { pausesMs: [1e9, 1e9], roundPauseMs: 1e9 };
+const AT_ONCE = [1];
+/** No second round of attempts within a test. */
+const NEVER = [1e9];
 
 const ask = (c: TestCluster, text: string, user = "alice") => c.api(user, "POST", "/api/sessions", { text });
 /** Changes the global note, which wakes the agent. */
 const note = (c: TestCluster, text: string) => putGlobalNote(c, text);
 const runs = async (c: TestCluster, query = "") => (await c.api("bob", "GET", `/api/agent/runs${query}`)).body as any[];
 const status = async (c: TestCluster) => (await c.api("bob", "GET", "/api/agent/status")).body;
-/** Both providers set up, each with its model. */
-async function twoProviders(main: MockLanguageModelV4, backup: MockLanguageModelV4, agentRetry = AT_ONCE) {
-  const c = testCluster({ agentModel: (p) => (p.apiKey === undefined ? null : p.apiKey === BACKUP_KEY ? backup : main), agentRetry });
-  await c.api("admin", "PUT", `${SETTINGS}/agentBackup`, { provider: "anthropic", model: "backup-model", apiKey: BACKUP_KEY });
-  await c.api("admin", "PUT", `${SETTINGS}/agent`, { model: "main-model", apiKey: MAIN_KEY });
+/** An agent with two models of different providers. */
+async function twoModels(first: MockLanguageModelV4, second: MockLanguageModelV4, agentPausesMs = AT_ONCE) {
+  const c = testCluster({ agentModel: (m) => (m.provider === "openai" ? first : second), agentPausesMs });
+  await addModel(c, { provider: "openai", model: "first-model", apiKey: KEY });
+  await addModel(c, { provider: "anthropic", model: "second-model", apiKey: SECOND_KEY });
   return c;
 }
 
 describe("events that wait for the agent", () => {
   it("survive a crash between two attempts; the attempt it cut off is marked as failed", async () => {
-    const first = testCluster({ model: scripted(new Error("provider down")), agentRetry: NEVER });
+    const first = testCluster({ model: scripted(new Error("provider down")), agentPausesMs: NEVER });
     await ask(first, "please");
     await note(first, "be kind");
     await first.slaim.policy.idle();
@@ -99,9 +102,9 @@ describe("events that wait for the agent", () => {
 
   it("include every open session when the agent is turned on, the oldest first", async () => {
     const model = scripted(say("Looked."));
-    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
+    const c = testCluster({ agentModel: () => model, agentPausesMs: NEVER });
     for (let i = 0; i < 1005; i++) c.slaim.store.startSession("alice", { text: `wish ${i}`, token: null });
-    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: MAIN_KEY });
+    await turnAgent(c, true);
     await vi.waitFor(async () => expect((await runs(c)).at(-1)).toMatchObject({ summary: "Looked." }));
     expect((await runs(c)).at(-1).events.map((e: any) => e.sessionId)).toEqual(Array.from({ length: 100 }, (_, i) => i + 1));
     expect(c.slaim.store.takeAgentEvents(10_000).map((e) => (e.event as any).sessionId)).toEqual(Array.from({ length: 905 }, (_, i) => i + 101));
@@ -146,16 +149,15 @@ describe("events that wait for the agent", () => {
 
   it("are not recorded while the agent is off; those that waited when it was turned off wait on", async () => {
     const model = scripted(new Error("down"), call(["query_job", { jobId: 1 }]), say("Done."));
-    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
-    const key = (apiKey: string | null) => c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey });
-    await key(MAIN_KEY);
+    const c = testCluster({ agentModel: () => model, agentPausesMs: NEVER });
+    await turnAgent(c, true);
     await c.api("alice", "POST", "/api/jobs", job(1, { intent: "first" }));
     await c.slaim.policy.idle();
-    await key(null);
+    await turnAgent(c, false);
     await c.api("alice", "POST", "/api/jobs", job(1, { intent: "second" }));
     expect(await status(c)).toEqual({ enabled: false, failing: null });
     expect(c.slaim.store.takeAgentEvents(10).map((e) => e.event)).toMatchObject([{ type: "job_submitted", jobId: 1 }]);
-    await key(MAIN_KEY);
+    await turnAgent(c, true);
     await c.slaim.policy.idle();
     const [last] = await runs(c);
     // A job the agent was never told of is handed over when it is turned on.
@@ -170,7 +172,7 @@ describe("a failed attempt", () => {
       new Error("connection lost"),
       say("Nothing was missing."),
     );
-    const c = testCluster({ model, agentRetry: AT_ONCE });
+    const c = testCluster({ model, agentPausesMs: AT_ONCE });
     await c.addMachine("m1");
     c.slaim.store.createJob(newJob(2)); // its session is 1
     await ask(c, "start my job 1 on m1");
@@ -213,71 +215,70 @@ describe("a failed attempt", () => {
     expect((await runs(c, "?user=Alice")).map((r) => r.id)).toEqual([2, 1]); // of run 2, only the change names the session, and nothing its user
   });
 
-  it("goes three times to the main provider, then three to the backup, then around again, until one recovers", async () => {
+  it("is followed at once by one with the next model, and after the last by one with the first, until one recovers", async () => {
     const order: string[] = [];
-    let mainIsBack = false;
-    const main = new MockLanguageModelV4({
+    let firstIsBack = false;
+    const first = new MockLanguageModelV4({
       doGenerate: async () => {
-        order.push("main");
-        if (mainIsBack) return say("Back.");
-        throw new Error(`main is down for ${MAIN_KEY}`);
+        order.push("first");
+        if (firstIsBack) return say("Back.");
+        throw new Error(`first is down for ${KEY}`);
       },
     });
-    const backup = new MockLanguageModelV4({
+    const second = new MockLanguageModelV4({
       doGenerate: async () => {
-        order.push("backup");
-        if (order.length === 6) mainIsBack = true;
-        throw new Error(`backup is down for ${BACKUP_KEY}`);
+        order.push("second");
+        if (order.length === 4) firstIsBack = true;
+        throw new Error(`second is down for ${SECOND_KEY}`);
       },
     });
-    const c = await twoProviders(main, backup);
+    const c = await twoModels(first, second);
     await ask(c, "please");
     await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ summary: expect.any(String) }));
-    expect(order).toEqual(["main", "main", "main", "backup", "backup", "backup", "main"]);
+    expect(order).toEqual(["first", "second", "first", "second", "first"]);
     const all = (await runs(c)).reverse();
     expect(all.map((r) => [r.attempt, r.provider, r.model])).toEqual([
-      ...[1, 2, 3].map((n) => [n, "openai", "main-model"]),
-      ...[4, 5, 6].map((n) => [n, "anthropic", "backup-model"]),
-      [7, "openai", "main-model"],
+      [1, "openai", "first-model"], [2, "anthropic", "second-model"],
+      [3, "openai", "first-model"], [4, "anthropic", "second-model"],
+      [5, "openai", "first-model"],
     ]);
-    expect(all[3].error).toBe("backup is down for [API key]");
+    expect(all[1].error).toBe("second is down for [API key]");
     expect(await status(c)).toEqual({ enabled: true, failing: null });
   });
 
-  it("is waited after for longer and longer, and for longest after a round", async () => {
-    const pauses: number[] = [];
-    const c = await twoProviders(scripted(), scripted(), { pausesMs: [1000, 2000], roundPauseMs: 5000 });
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-    try {
+  it("is waited after only once all models have failed, and says until when", async () => {
+    const c = await twoModels(scripted(), scripted(), NEVER);
+    await ask(c, "please");
+    await c.slaim.policy.idle();
+    const { failing } = await status(c);
+    expect(failing.attempts).toBe(2);
+    expect(failing.nextAttemptAt).toBeGreaterThan(Date.now() + 1e8);
+  });
+
+  it("is made with the model as it was when it began, also if that is changed, moved or removed while others are left", async () => {
+    for (const [method, path, body] of [
+      ["PUT", "/1", { provider: "openai", model: "other", apiKey: "sk-new-0123456789" }],
+      ["PUT", "", { ids: [2, 1] }],
+      ["DELETE", "/1", undefined],
+    ] as const) {
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const first = new MockLanguageModelV4({ doGenerate: async () => (await held, say("Done.")) });
+      const c = await twoModels(first, scripted());
       await ask(c, "please");
-      let before = 0;
-      for (let pause = 0; pause < 6; pause++) {
-        await vi.waitFor(() => expect(c.slaim.policy.status.failing?.attempts ?? 0).toBeGreaterThan(before), { interval: 0 });
-        await c.slaim.policy.idle();
-        const { attempts, nextAttemptAt } = c.slaim.policy.status.failing!;
-        before = attempts;
-        pauses.push(attempts, nextAttemptAt! - Date.now());
-        vi.advanceTimersByTime(nextAttemptAt! - Date.now());
-        await Promise.resolve();
-      }
-    } finally {
-      vi.useRealTimers();
+      await vi.waitFor(() => expect(first.doGenerateCalls).toHaveLength(1));
+      expect((await c.api("admin", method, `${SETTINGS}/agentModels${path}`, body)).status).toBe(200);
+      release();
+      await c.slaim.policy.idle();
+      expect(await runs(c), method + path).toMatchObject([{ attempt: 1, model: "first-model", error: null, summary: "Done." }]);
     }
-    // After the third attempt the backup is tried at once, so its first failure is the fourth.
-    expect(pauses).toEqual([1, 1000, 2, 2000, 4, 1000, 5, 2000, 6, 5000, 7, 1000]);
   });
 
   it("shows as failing until one succeeds; new settings end the pause, and new events join the next attempt", async () => {
-    let key = "";
-    const model = new MockLanguageModelV4({
-      doGenerate: async () => {
-        if (key === MAIN_KEY) return say("Fine.");
-        throw new Error("401 wrong key");
-      },
-    });
-    const c = testCluster({ agentModel: (p) => ((key = p.apiKey ?? ""), p.apiKey ? model : null), agentRetry: NEVER });
+    const wrong = scripted(new Error("401 wrong key"));
+    const c = testCluster({ agentModel: (m) => (m.provider === "openai" && m.apiKey === KEY ? scripted(say("Fine.")) : wrong), agentPausesMs: NEVER });
     expect(await status(c)).toEqual({ enabled: false, failing: null });
-    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: "sk-wrong-0123456789" });
+    const id = await addModel(c, { provider: "openai", apiKey: "sk-wrong-0123456789" });
     expect(await status(c)).toEqual({ enabled: true, failing: null });
     await ask(c, "one");
     await c.slaim.policy.idle();
@@ -289,8 +290,8 @@ describe("a failed attempt", () => {
 
     await ask(c, "two");
     await c.slaim.policy.idle();
-    expect(model.doGenerateCalls).toHaveLength(1); // still pausing
-    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: MAIN_KEY });
+    expect(wrong.doGenerateCalls).toHaveLength(1); // still pausing
+    await c.api("admin", "PUT", `${SETTINGS}/agentModels/${id}`, { provider: "openai", apiKey: KEY });
     await c.slaim.policy.idle();
     expect((await runs(c))[0]).toMatchObject({ attempt: 2, error: null, events: [{ sessionId: 1 }, { sessionId: 2 }] });
     expect((await status(c)).failing).toBeNull();
@@ -299,7 +300,7 @@ describe("a failed attempt", () => {
   it("is also one that used up its steps, or whose answer was cut off", async () => {
     const c = testCluster({
       model: scripted(call(["query_state", {}]), { ...say("The pol"), finishReason: { unified: "length" as const, raw: undefined } as any }, { ...say("Hm"), finishReason: { unified: "other" as const, raw: "?" } as any }, say("Done.")),
-      agentRetry: AT_ONCE,
+      agentPausesMs: AT_ONCE,
     });
     await c.api("admin", "PUT", `${SETTINGS}/agent`, { maxSteps: 1 });
     await ask(c, "please");
@@ -310,7 +311,7 @@ describe("a failed attempt", () => {
 
   it("is one whose steps could not be recorded", async () => {
     const model = scripted(call(["query_state", {}]), say("Done."));
-    const c = testCluster({ model, agentRetry: NEVER });
+    const c = testCluster({ model, agentPausesMs: NEVER });
     c.slaim.store.addAgentStep = () => {
       throw new Error("disk full");
     };
@@ -329,7 +330,7 @@ describe("the record of a run", () => {
     );
     const c = testCluster({ model });
     await c.addMachine("m1");
-    await c.api("admin", "PUT", `${SETTINGS}/agent`, { model: "some-model" });
+    await c.api("admin", "PUT", `${SETTINGS}/agentModels/1`, { provider: "openai", model: "some-model" });
     await c.api("alice", "POST", "/api/jobs", job(1, { intent: "urgent" }));
     await c.slaim.policy.idle();
 
@@ -392,17 +393,17 @@ describe("the record of a run", () => {
     expect((await c.api("bob", "GET", "/api/agent/runs?job=x")).status).toBe(400);
   });
 
-  it("contains neither provider's key nor a job's token, whoever repeats them", async () => {
-    const leak = `${MAIN_KEY} and ${BACKUP_KEY}`;
-    const main = scripted(
+  it("contains no model's key nor a job's token, whoever repeats them", async () => {
+    const leak = keys.join(" and ");
+    const first = scripted(
       call(["query_job", { jobId: 1 }]),
       say("Looked."),
       { ...call(["schedule_wakeup", { at: new Date(Date.now() + 60_000).toISOString(), note: "look", reason: `because ${leak}` }], ["reorder", { [leak]: 1 }], ["query_job", { jobId: 1 }], ["query_state", {}], ["resolve_session", { sessionId: 2, status: "done", reason: leak }]) },
       new Error(`cut off: ${leak}`),
-      say(`Summary with ${leak}`),
     );
-    const c = await twoProviders(main, scripted());
-    await c.api("admin", "PUT", `${SETTINGS}/agent`, { model: `model-${MAIN_KEY}` }); // typed into the wrong field
+    const c = await twoModels(first, scripted(say(`Summary with ${leak}`)));
+    await addModel(c, { provider: "openai", apiKey: THIRD_KEY });
+    await c.api("admin", "PUT", `${SETTINGS}/agentModels/1`, { provider: "openai", model: `model-${KEY}` }); // typed into the wrong field
     await c.api("alice", "POST", "/api/jobs", job(1));
     await c.slaim.policy.idle();
     const { token } = c.slaim.store.getJob(1)!;
@@ -415,18 +416,19 @@ describe("the record of a run", () => {
       c.slaim.store.agentActions(0, 100),
       (await c.api("alice", "GET", "/api/sessions/2")).body.resolution,
     ]);
-    expect(seen).toContain("because [API key] and [API key]");
-    expect(seen).toContain("Summary with [API key] and [API key]");
+    expect(seen).toContain("because [API key] and [API key] and [API key]");
+    expect(seen).toContain("Summary with [API key] and [API key] and [API key]");
     expect(seen).toContain('"model":"model-[API key]"');
-    for (const secret of [MAIN_KEY, BACKUP_KEY, token]) expect(seen).not.toContain(secret);
+    for (const secret of [...keys, token]) expect(seen).not.toContain(secret);
     expect(redactor(["ab", "abc", undefined, ""])({ abc: ["xabcx", 1, null] })).toEqual({ "[API key]": ["x[API key]x", 1, null] });
   });
 
-  it("is what the model was given: neither key in a session, the global note or a job reaches a provider", async () => {
-    const leak = `${MAIN_KEY} and ${BACKUP_KEY}`;
-    const main = scripted(call(["query_job", { jobId: 1 }]), say("Looked."), call(["query_state", {}], ["query_job", { jobId: 1 }], ["schedule_wakeup", { at: new Date(Date.now() + 60_000).toISOString(), note: "look", reason: "x" }]), new Error("down"), new Error("down"), new Error("down"));
-    const backup = scripted(say("Done."));
-    const c = await twoProviders(main, backup);
+  it("is what the model was given: no model's key in a session, the global note or a job reaches a provider", async () => {
+    const leak = keys.join(" and ");
+    const first = scripted(call(["query_job", { jobId: 1 }]), say("Looked."), call(["query_state", {}], ["query_job", { jobId: 1 }], ["schedule_wakeup", { at: new Date(Date.now() + 60_000).toISOString(), note: "look", reason: "x" }]), new Error("down"));
+    const second = scripted(say("Done."));
+    const c = await twoModels(first, second);
+    await addModel(c, { provider: "openai", apiKey: THIRD_KEY });
     const { store } = c.slaim;
     store.setGlobalNote(`note ${leak}`);
     await c.api("alice", "POST", "/api/jobs", job(1, { name: leak, tasks: [{ command: `./sim ${leak}` }] }));
@@ -437,14 +439,14 @@ describe("the record of a run", () => {
     await ask(c, `session ${leak}`);
     await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ summary: "Done." }));
 
-    const received = JSON.stringify([...main.doGenerateCalls, ...backup.doGenerateCalls].map((x) => x.prompt));
-    for (const text of ["note", "session", "./sim", "cannot write"]) expect(received).toContain(`${text} [API key] and [API key]`);
-    for (const key of [MAIN_KEY, BACKUP_KEY]) expect(received).not.toContain(key);
-    const results = main.doGenerateCalls[3]!.prompt.flatMap((m) => (m.role === "tool" ? m.content : [])).map((part: any) => part.output.value);
+    const received = JSON.stringify([...first.doGenerateCalls, ...second.doGenerateCalls].map((x) => x.prompt));
+    for (const text of ["note", "session", "./sim", "cannot write"]) expect(received).toContain(`${text} [API key] and [API key] and [API key]`);
+    for (const key of keys) expect(received).not.toContain(key);
+    const results = first.doGenerateCalls[3]!.prompt.flatMap((m) => (m.role === "tool" ? m.content : [])).map((part: any) => part.output.value);
     const recorded = store.getAgentRun(2)!.steps[0]!.toolCalls;
     expect(recorded.map((x) => x.output ?? x.error)).toEqual(results);
-    const [system, user] = backup.doGenerateCalls[0]!.prompt;
-    expect((await c.api("bob", "GET", "/api/agent/runs/5")).body).toMatchObject({ instructions: system!.content, prompt: (user!.content as { text: string }[])[0]!.text });
+    const [system, user] = second.doGenerateCalls[0]!.prompt;
+    expect((await c.api("bob", "GET", "/api/agent/runs/3")).body).toMatchObject({ instructions: system!.content, prompt: (user!.content as { text: string }[])[0]!.text });
   });
 
   it("has neither the key a run started with nor the one that replaced it meanwhile", async () => {
@@ -452,28 +454,28 @@ describe("the record of a run", () => {
     let c: TestCluster;
     const answers = [
       async () => {
-        await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: NEW_KEY });
-        await c.api("alice", "POST", "/api/jobs", job(1, { name: `${MAIN_KEY} then ${NEW_KEY}` }));
+        await c.api("admin", "PUT", `${SETTINGS}/agentModels/1`, { provider: "openai", apiKey: NEW_KEY });
+        await c.api("alice", "POST", "/api/jobs", job(1, { name: `${KEY} then ${NEW_KEY}` }));
         return call(["query_state", {}]);
       },
-      async () => say(`Saw ${MAIN_KEY} then ${NEW_KEY}`),
+      async () => say(`Saw ${KEY} then ${NEW_KEY}`),
     ];
     const model = new MockLanguageModelV4({ doGenerate: () => answers.shift()!() });
-    c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
-    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: MAIN_KEY });
+    c = testCluster({ agentModel: () => model, agentPausesMs: NEVER });
+    await addModel(c, { provider: "openai", apiKey: KEY });
     await ask(c, "please");
     await c.slaim.policy.idle();
 
     const record = JSON.stringify((await c.api("bob", "GET", "/api/agent/runs/1")).body);
     expect(record).toContain("Saw [API key] then [API key]");
     expect(shown(model, 1)).toContain('"name":"[API key] then [API key]"');
-    for (const text of [record, shown(model, 1)]) for (const key of [MAIN_KEY, NEW_KEY]) expect(text).not.toContain(key);
+    for (const text of [record, shown(model, 1)]) for (const key of [KEY, NEW_KEY]) expect(text).not.toContain(key);
   });
 
   it("holds the model's reasoning where the provider returns it, without keys", async () => {
     const think = (text: string, answer: Answer) => ({ ...answer, content: [{ type: "reasoning" as const, text }, ...answer.content] }) as Answer;
-    const main = scripted(think(`The quota is low. ${MAIN_KEY}`, call(["query_state", {}])), say("Done."));
-    const c = await twoProviders(main, scripted());
+    const first = scripted(think(`The quota is low. ${KEY}`, call(["query_state", {}])), say("Done."));
+    const c = await twoModels(first, scripted());
     await ask(c, "please");
     await c.slaim.policy.idle();
     expect((await c.api("bob", "GET", "/api/agent/runs/1")).body.steps).toMatchObject([{ reasoning: "The quota is low. [API key]", text: "" }, { reasoning: null, text: "Done." }]);
@@ -481,9 +483,9 @@ describe("the record of a run", () => {
 
   it.each(["toolCalls", "sessionId", "session_started", "resolve_session", "messageId"])("keeps its shape when a key is the word %s", async (key) => {
     const model = scripted(call(["enqueue", { entries: [{ machine: "m1", jobId: 1, count: 1 }], reason: `for ${key}` }], ["resolve_session", { sessionId: 2, status: "done", reason: "ok" }]), say("Done."));
-    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
+    const c = testCluster({ agentModel: () => model });
     await c.addMachine("m1");
-    await c.api("admin", "PUT", `${SETTINGS}/agent`, { apiKey: key });
+    await addModel(c, { provider: "openai", apiKey: key });
     c.slaim.store.createJob(newJob(1)); // its session is 1; the agent is not told of it
     await ask(c, `about ${key}`);
     await c.slaim.policy.idle();
@@ -527,7 +529,7 @@ describe("a call to the model", () => {
   async function localModel(handle: Parameters<typeof createServer>[1]) {
     server = createServer(handle).listen(0, "127.0.0.1");
     await new Promise((r) => server!.once("listening", r));
-    const settings: ProviderSettings = { provider: "openai", apiKey: MAIN_KEY, baseURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1` };
+    const settings: ModelSettings = { provider: "openai", apiKey: KEY, baseURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1` };
     return agentModel(settings, testCluster().slaim.chatgpt)!;
   }
 

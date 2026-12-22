@@ -284,7 +284,7 @@ export interface AgentOptions {
 export async function runAgent(store: Store, events: AgentEvent[], options: AgentOptions): Promise<boolean> {
   const { model, provider, modelName, maxSteps, wakeMinutes, redact, signal, hooks } = options;
   const about = concerned(store, events);
-  // The model gets what is recorded: a key someone pasted into a session must not reach the other provider.
+  // The model gets what is recorded: a key someone pasted into a session must not reach another provider.
   const given = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events, about, wakeMinutes)) };
   const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: redact(provider), model: redact(modelName), ...given });
 

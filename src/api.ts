@@ -26,7 +26,7 @@ import { cancelJob, emitRequeued } from "./policy/events.ts";
 import { testModel } from "./policy/model.ts";
 import type { Redact } from "./policy/redact.ts";
 import { fingerprint, learntMemory } from "./scheduler.ts";
-import { auditChanges, isProviderSection, isSection, sshUserSchema, workDirSchema, type ProviderSettings, type Settings, type SettingsView } from "./settings.ts";
+import { auditChanges, isSection, sshUserSchema, workDirSchema, type ModelSettings, type Settings, type SettingsView } from "./settings.ts";
 import { clusterSummary, machineViews } from "./views.ts";
 
 export interface ApiContext {
@@ -40,8 +40,8 @@ export interface ApiContext {
   dispatcher: Dispatcher;
   monitor: Monitor;
   policy: PolicyEngine;
-  /** The model for these settings of a provider, or null if it is not set up. With `evenAtRest` a ChatGPT plan is used also while it is left alone. */
-  agentModel: (settings: ProviderSettings, evenAtRest?: boolean) => LanguageModel | null;
+  /** The model for these settings, or null if it is not set up. With `evenAtRest` a ChatGPT plan is used also while it is left alone. */
+  agentModel: (settings: ModelSettings, evenAtRest?: boolean) => LanguageModel | null;
   /** Takes out the API keys the policy agent has at the time of this call, and those it has when the result is used. */
   currentRedactor: () => Redact;
   headPublicKey: string;
@@ -788,41 +788,57 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     chatgpt: { ...chatgpt.view(), signInUrl: chatgpt.signInUrl(c.get("user").login) },
   });
   app.get("/api/admin/settings", (c) => c.json(adminSettings(c)));
-  /** Changes the given fields of one section (`ssh`, `monitor`, `agent` or `agentBackup`); null unsets a field. */
-  app.put("/api/admin/settings/:section", async (c) => {
-    const section = c.req.param("section");
-    if (!isSection(section)) throw new HTTPException(404, { message: "no such settings section" });
-    const changes = parse(z.record(z.string(), z.unknown()), await json(c));
-    const user = c.get("user").login;
-    if (isProviderSection(section)) {
-      const before = settings.get(section);
-      const elsewhere = ["provider", "baseURL"].some((k) => k in changes && changes[k] !== (before[k as "provider" | "baseURL"] ?? null));
-      if (before.apiKey !== undefined && elsewhere && !("apiKey" in changes)) {
-        // The stored key belongs to the old provider or server and must not be sent to another one.
-        throw new HTTPException(400, { message: "a change of the provider or base URL needs the API key to be entered again, or to be removed (null)" });
-      }
-      settings.update(section, changes, user);
-      policy.settingsChanged();
-    } else {
-      settings.update(section, changes, user);
-      if (section === "monitor") monitor.rearm();
-    }
-    return c.json(adminSettings(c));
+
+  /** The policy agent's models, which it tries in the order of the list. */
+  const modelId = (c: Context) => Number(c.req.param("id"));
+  const changed = (c: Context<Env>, status: 200 | 201 = 200) => {
+    policy.settingsChanged();
+    return c.json(adminSettings(c), status);
+  };
+  const noModel = () => new HTTPException(404, { message: "there is no such model any more: look at the list again" });
+  /** Adds one at the end. */
+  app.post("/api/admin/settings/agentModels", async (c) => {
+    settings.addModel(await json(c), c.get("user").login);
+    return changed(c, 201);
+  });
+  /** Puts them in the order of `ids`. */
+  app.put("/api/admin/settings/agentModels", async (c) => {
+    const { ids } = parse(z.strictObject({ ids: z.array(z.number()) }), await json(c));
+    if (!settings.orderModels(ids, c.get("user").login)) throw new HTTPException(409, { message: "models were added or removed meanwhile: look at the list again" });
+    return changed(c);
+  });
+  /** Replaces all fields of one. Without `apiKey` it keeps its key, as long as the provider and base URL stay. */
+  app.put("/api/admin/settings/agentModels/:id", async (c) => {
+    if (!settings.changeModel(modelId(c), parse(z.record(z.string(), z.unknown()), await json(c)), c.get("user").login)) throw noModel();
+    return changed(c);
+  });
+  app.delete("/api/admin/settings/agentModels/:id", (c) => {
+    if (!settings.removeModel(modelId(c), c.get("user").login)) throw noModel();
+    return changed(c);
   });
   /** One minimal call to the model with the saved settings. */
-  app.post("/api/admin/settings/:section/test", async (c) => {
-    const section = c.req.param("section");
-    if (!isSection(section) || !isProviderSection(section)) throw new HTTPException(404, { message: "nothing to test" });
-    const provider = settings.get(section);
-    const model = ctx.agentModel(provider, true);
-    if (!model) return c.json({ ok: false, error: provider.provider === "chatgpt" ? "nobody is signed in to ChatGPT" : "no API key is set" });
+  app.post("/api/admin/settings/agentModels/:id/test", async (c) => {
+    const saved = settings.agentModels().find((m) => m.id === modelId(c));
+    if (!saved) throw noModel();
+    const model = ctx.agentModel(saved, true);
+    if (!model) return c.json({ ok: false, error: "nobody is signed in to ChatGPT" });
     // Taken before the call: the keys may be replaced while it is under way.
     const redact = ctx.currentRedactor();
     const { rest } = chatgpt;
     const result = await testModel(model, redact);
     // What waits is then tried with the plan again at once.
-    if (provider.provider === "chatgpt" && result.ok && chatgpt.endRest(rest)) policy.settingsChanged();
+    if (saved.provider === "chatgpt" && result.ok && chatgpt.endRest(rest)) policy.settingsChanged();
     return c.json(result);
+  });
+
+  /** Changes the given fields of one section (`ssh`, `monitor` or `agent`); null unsets a field. */
+  app.put("/api/admin/settings/:section", async (c) => {
+    const section = c.req.param("section");
+    if (!isSection(section)) throw new HTTPException(404, { message: "no such settings section" });
+    settings.update(section, parse(z.record(z.string(), z.unknown()), await json(c)), c.get("user").login);
+    if (section === "agent") policy.settingsChanged();
+    if (section === "monitor") monitor.rearm();
+    return c.json(adminSettings(c));
   });
 
   // ---- admin: signing in to ChatGPT, whose plan can pay for the policy agent

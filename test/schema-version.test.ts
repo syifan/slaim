@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { contentHash, SCHEMA_VERSION, SchemaVersionError, Store } from "../src/db.ts";
+import { SCHEMA_VERSION, SchemaVersionError, Store } from "../src/db.ts";
 import { tempDir } from "./helpers.ts";
 
 const versionOf = (path: string) => {
@@ -81,64 +81,98 @@ describe("the database's schema version", () => {
     expect(versionOf(path)).toBe(version);
   });
 
-  describe("of version 6", () => {
-    /** A database as version 6 left it: an open job with a finished, a running and a queued task, and a batch. */
-    const version6 = () => {
+  describe("of version 7", () => {
+    /** A database as version 7 left it: an open job with a finished, a running and a queued task, and these rows of `params`. */
+    const version7 = (params: Record<string, unknown> = {}) => {
       const path = join(tempDir(), "slaim.db");
       const db = new DatabaseSync(path);
       db.exec("PRAGMA journal_mode = WAL");
-      db.exec(schemaOf("d747b0b"));
+      db.exec(schemaOf("9cd4c62"));
       db.exec(`
         INSERT INTO users (login, isAdmin, createdAt) VALUES ('alice', 1, 1);
         INSERT INTO machines (name, host, sshUser, workDir, status, cores, memoryMb, createdAt) VALUES ('m1', 'm1', 'slaim', 'slaim', 'ready', 8, 16000, 1);
         INSERT INTO sessions (user, openingId, createdAt) VALUES ('alice', 1, 1);
         INSERT INTO messages (sessionId, author, text, at) VALUES (1, 'alice', 'soon, please', 1);
-        INSERT INTO jobs (user, name, sessionId, token, acceptsTasks, defaultResources, waitingSince, createdAt)
-          VALUES ('alice', 'sweep', 1, 't', 1, '{"cores":1,"memoryMb":100}', 1, 1);
-        INSERT INTO tasks (jobId, idx, command, cores, memoryMb, gpus, diskMb, fingerprint, commandKey, state, machine, peakMemoryMb, placedAt, startedAt, finishedAt) VALUES
-          (1, 0, './sim 0', 2, 100, 0, 0, './sim _', 'a', 'succeeded', 'm1', 90, 1000, 1000, 61000),
-          (1, 1, './sim 1', 1, 100, 0, 0, './sim _', 'b', 'running', 'm1', NULL, 2000, 2000, NULL),
-          (1, 2, './sim 2', 1, 100, 0, 0, './sim _', 'c', 'queued', NULL, NULL, NULL, NULL, NULL);
-        -- The hash as version 6 made it.
-        INSERT INTO batches (jobId, batchId, firstIndex, count, contentHash, createdAt) VALUES (1, 'b1', 0, 1, 'lSIphtIGA0x3_oHSHLVuirxgYETCg28Y__4Vl62u9aQ', 1);
-        INSERT INTO params (key, value) VALUES ('agent', '{"provider":"openai","maxSteps":7}');
-        PRAGMA user_version = 6;
+        INSERT INTO jobs (user, name, sessionId, token, acceptsTasks, defaultResources, defaultEstimateMinutes, waitingSince, createdAt)
+          VALUES ('alice', 'sweep', 1, 't', 1, '{"cores":1,"memoryMb":100}', 5, 1, 1);
+        INSERT INTO tasks (jobId, idx, command, cores, memoryMb, gpus, diskMb, estimateMinutes, fingerprint, commandKey, state, machine, peakMemoryMb, placedAt, startedAt, finishedAt) VALUES
+          (1, 0, './sim 0', 2, 100, 0, 0, 2.5, './sim _', 'a', 'succeeded', 'm1', 90, 1000, 1000, 61000),
+          (1, 1, './sim 1', 1, 100, 0, 0, NULL, './sim _', 'b', 'running', 'm1', NULL, 2000, 2000, NULL),
+          (1, 2, './sim 2', 1, 100, 0, 0, NULL, './sim _', 'c', 'queued', NULL, NULL, NULL, NULL, NULL);
+        PRAGMA user_version = 7;
       `);
+      const insert = db.prepare("INSERT INTO params (key, value) VALUES (?, ?)");
+      for (const [key, value] of Object.entries(params)) insert.run(key, JSON.stringify(value));
       return { path, db };
+    };
+    /** The same rows after the conversion. */
+    const converted = (params: Record<string, unknown>) => {
+      const { path, db } = version7(params);
+      db.close();
+      new Store(path).close();
+      const after = new DatabaseSync(path, { readOnly: true });
+      const rows = after.prepare("SELECT key, value FROM params").all() as { key: string; value: string }[];
+      after.close();
+      return Object.fromEntries(rows.map(({ key, value }) => [key, JSON.parse(value)])) as Record<string, any>;
     };
 
     it("is converted where it is, and keeps all that it holds", () => {
-      const { path, db } = version6();
+      const others = {
+        ssh: { user: "runner", workDir: "w", extraArgs: ["-v"] },
+        monitor: { pollIntervalSeconds: 30, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 5 },
+        scheduler: { memoryMargin: 1.5 },
+        globalNote: "alice goes first",
+        chatgpt: { hostId: "urn:uuid:1", since: 5, tokens: { access: "a", refresh: "r", accessUntil: 1, renewedAt: 1 } },
+      };
+      const { path, db } = version7(others);
       db.close();
       const store = new Store(path);
+      for (const [key, value] of Object.entries(others)) expect(store.getParam(key), key).toEqual(value);
       expect(store.getUser("alice")).toMatchObject({ isAdmin: true });
       expect(store.getMachine("m1")).toMatchObject({ status: "ready", cores: 8 });
-      expect(store.getParam("agent")).toEqual({ provider: "openai", maxSteps: 7 });
       expect(store.getJobSummary(1)).toMatchObject({
-        name: "sweep", intent: "soon, please", defaultResources: { cores: 1, memoryMb: 100 }, defaultEstimateMinutes: null,
+        name: "sweep", intent: "soon, please", defaultResources: { cores: 1, memoryMb: 100 }, defaultEstimateMinutes: 5,
         taskCounts: { succeeded: 1, running: 1, queued: 1 },
       });
       expect(store.listTasks({ jobId: 1, limit: 10 })).toMatchObject([
-        { command: "./sim 0", state: "succeeded", peakMemoryMb: 90, finishedAt: 61000, estimateMinutes: null },
-        { command: "./sim 1", state: "running", startedAt: 2000, estimateMinutes: null },
-        { command: "./sim 2", state: "queued", estimateMinutes: null },
+        { command: "./sim 0", state: "succeeded", peakMemoryMb: 90, finishedAt: 61000, estimateMinutes: 2.5 },
+        { command: "./sim 1", state: "running", startedAt: 2000 },
+        { command: "./sim 2", state: "queued" },
       ]);
-      // A client that sends a batch from before again is still recognized.
-      const again = contentHash([{ command: "./sim 0", env: { A: "1" }, resources: { cores: 2 } }]);
-      expect(store.appendTasks(1, "b1", again, () => [])).toMatchObject({ outcome: "replayed" });
-      // New tasks have what is new.
-      const added = { command: "./sim 3", env: {}, fingerprint: "./sim _", cores: 1, memoryMb: 100, gpus: 0, diskMb: 0, estimateMinutes: 2.5 };
-      expect(store.appendTasks(1, "b2", "x", () => [added])).toMatchObject({ outcome: "added", batch: { firstIndex: 3 } });
       store.close();
       expect(versionOf(path)).toBe(SCHEMA_VERSION);
+      new Store(path).close(); // and is not converted again
+    });
 
-      const reopened = new Store(path);
-      expect(reopened.listTasks({ jobId: 1, limit: 10 }).map((t) => t.estimateMinutes)).toEqual([null, null, null, 2.5]);
-      reopened.close();
+    const run = { maxSteps: 7, wakeMinutes: 15 };
+    const main = { provider: "anthropic", model: "m", baseURL: "https://proxy.test/v1", apiKey: "sk-main-0123456789" };
+    const backup = { provider: "openai", apiKey: "sk-backup-0123456789" };
+    const plan = { provider: "chatgpt", model: "gpt-6.1-sol" };
+    const signedIn = { hostId: "urn:uuid:1", since: 5 };
+    const signedOut = { hostId: "urn:uuid:1" };
+    it.each<[what: string, params: Record<string, unknown>, models: unknown[]]>([
+      ["only a main one", { agent: { ...main, ...run } }, [{ id: 1, ...main }]],
+      ["a main one and an empty backup", { agent: { ...main, ...run }, agentBackup: { provider: "openai" } }, [{ id: 1, ...main }]],
+      ["both", { agentBackup: backup, agent: { ...main, ...run } }, [{ id: 1, ...main }, { id: 2, ...backup }]],
+      ["the ChatGPT plan as the main one", { chatgpt: signedIn, agent: { ...plan, ...run }, agentBackup: backup }, [{ id: 1, ...plan }, { id: 2, ...backup }]],
+      ["the ChatGPT plan as the backup, also if nobody is signed in", { chatgpt: signedOut, agent: { ...main, ...run }, agentBackup: plan }, [{ id: 1, ...main }, { id: 2, ...plan }]],
+      // The agent was off, and stays off.
+      ["a backup alone", { agent: { provider: "openai", ...run }, agentBackup: backup }, []],
+      ["a backup alone that is the ChatGPT plan", { chatgpt: signedIn, agent: { provider: "openai", ...run }, agentBackup: plan }, []],
+      ["a backup and the ChatGPT plan as the main one, with nobody signed in", { chatgpt: signedOut, agent: { ...plan, ...run }, agentBackup: backup }, [{ id: 1, ...plan }]],
+      ["neither", { agent: { provider: "openai", ...run } }, []],
+    ])("makes a list of the agent's models: %s", (_, params, models) => {
+      const { chatgpt } = params;
+      expect(converted(params)).toEqual({ agent: run, agentModels: { lastId: 2, models }, ...(chatgpt ? { chatgpt } : {}) });
+    });
+
+    it("has no model for the agent if none of its settings was ever stored, or only the backup's", () => {
+      expect(converted({})).toEqual({ agentModels: { lastId: 2, models: [] } });
+      expect(converted({ agentBackup: backup })).toEqual({ agentModels: { lastId: 2, models: [] } });
     });
 
     it("has the same tables, columns and indexes afterwards as a new one", () => {
-      const { path, db } = version6();
+      const { path, db } = version7();
       db.close();
       const fresh = join(tempDir(), "slaim.db");
       for (const p of [path, fresh]) new Store(p).close();
@@ -154,20 +188,22 @@ describe("the database's schema version", () => {
     });
 
     it("is converted whole or not at all", () => {
-      const { path, db } = version6();
-      // Something in the way of the second of the new columns.
-      db.exec("ALTER TABLE tasks ADD COLUMN estimateMinutes TEXT");
+      const { path, db } = version7({ agent: { ...main, ...run }, agentBackup: backup });
+      // In the way of the last step of the conversion.
+      db.exec("CREATE TRIGGER t BEFORE DELETE ON params BEGIN SELECT RAISE(ABORT, 'in the way'); END");
       db.close();
-      expect(() => new Store(path)).toThrow(/duplicate column/);
-      expect(versionOf(path)).toBe(6);
+      expect(() => new Store(path)).toThrow(/in the way/);
+      expect(versionOf(path)).toBe(7);
       const after = new DatabaseSync(path, { readOnly: true });
-      expect(after.prepare("SELECT count(*) AS n FROM pragma_table_info('jobs') WHERE name = 'defaultEstimateMinutes'").get()).toEqual({ n: 0 });
-      expect(after.prepare("SELECT count(*) AS n FROM tasks").get()).toEqual({ n: 3 });
+      expect(after.prepare("SELECT key, value FROM params ORDER BY key").all()).toEqual([
+        { key: "agent", value: JSON.stringify({ ...main, ...run }) },
+        { key: "agentBackup", value: JSON.stringify(backup) },
+      ]);
       after.close();
     });
 
     it("is converted with what is still in its write-ahead log, as after a crash", () => {
-      const { path, db } = version6();
+      const { path, db } = version7();
       const store = new Store(path);
       expect(store.countTasks({})).toBe(3);
       store.close();

@@ -14,12 +14,32 @@ import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, ty
  * in the file as SQLite's `user_version`, which is 0 in those from before
  * versions were counted.
  */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
-/** Makes a database of the version before this one what SCHEMA says of the tables it has; all rows stay. */
+/**
+ * Makes a database of the version before this one what this one says of it; all rows of the tables stay.
+ *
+ * The policy agent had a main model, in the row `agent`, and one to fall back
+ * to, in `agentBackup`; now it has a list. Without a main model it was off
+ * whatever the other was, and it must not begin to spend by itself: the other
+ * one is taken over only along with a main one that was set up.
+ */
 const FROM_BEFORE = `
-ALTER TABLE jobs ADD COLUMN defaultEstimateMinutes REAL;
-ALTER TABLE tasks ADD COLUMN estimateMinutes REAL;
+WITH
+  given AS (
+    SELECT iif(key = 'agent', 1, 2) AS id, value,
+      value ->> 'apiKey' IS NOT NULL AS hasKey, ifnull(value ->> 'provider', '') = 'chatgpt' AS onPlan
+    FROM params WHERE key IN ('agent', 'agentBackup')
+  ),
+  signedIn AS (SELECT 1 FROM params WHERE key = 'chatgpt' AND value ->> 'since' IS NOT NULL)
+INSERT INTO params (key, value)
+  SELECT 'agentModels', json_object('lastId', 2, 'models',
+    json_group_array(json_remove(json_set(value, '$.id', id), '$.maxSteps', '$.wakeMinutes') ORDER BY id))
+  FROM given
+  WHERE (hasKey OR onPlan)
+    AND (id = 1 OR EXISTS (SELECT 1 FROM given WHERE id = 1 AND (hasKey OR (onPlan AND EXISTS (SELECT 1 FROM signedIn)))));
+UPDATE params SET value = json_remove(value, '$.provider', '$.model', '$.baseURL', '$.apiKey') WHERE key = 'agent';
+DELETE FROM params WHERE key = 'agentBackup';
 `;
 
 /**

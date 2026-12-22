@@ -3,19 +3,19 @@ import { INTERRUPTED, TURNED_OFF } from "./agent.ts";
 import { outlastsOff, redactEvent, urgency, type PolicyEvent } from "./events.ts";
 import type { Redact } from "./redact.ts";
 
-/** One attempt at a batch of events with one provider; resolves to whether it succeeded. */
+/** One attempt at a batch of events with one of the agent's models; resolves to whether it succeeded. */
 export interface AgentRunner {
   (events: AgentEvent[], signal: AbortSignal): Promise<boolean>;
-  /** Set while an attempt can only fail: the provider is passed over then, unless no other one can be used either. */
+  /** Set while an attempt can only fail: the model is passed over then, unless no other one can be used either. */
   unusable?: boolean;
 }
 
 /**
- * When a failed attempt is followed by another: each provider in turn gets
- * one attempt more than there are `pausesMs` between them; after the last
- * provider's, `roundPauseMs` passes and it starts over, for ever.
+ * A failed attempt is followed at once by one with the next model. After the
+ * last model's there is a pause before it starts over with the first, for
+ * ever: these after the first rounds, then always the last of them.
  */
-export const RETRY = { pausesMs: [10_000, 60_000], roundPauseMs: 10 * 60_000 };
+export const PAUSES_MS = [10_000, 60_000, 10 * 60_000];
 
 /** How long after the last run began an event that is not urgent may start another, in ms, by its `urgency`. */
 export interface Gaps {
@@ -62,8 +62,9 @@ export class PolicyEngine {
   private due = Infinity;
   /** Set while nothing runs and `due` is still to come. */
   private timer: NodeJS.Timeout | undefined;
-  /** Failed attempts in the current round; see `RETRY`. */
-  private failed = 0;
+  /** The place in the list of models from which on the next attempt is made, and how often all of them have failed: see `PAUSES_MS`. */
+  private place = 0;
+  private failedRounds = 0;
   /** Counts the changes of the agent's settings. */
   private generation = 0;
   /** Whether the agent was on at the last change of its settings. */
@@ -74,22 +75,22 @@ export class PolicyEngine {
   private store: Store;
   private agent: () => AgentRunner[];
   private redact: Redact;
-  private retry: typeof RETRY;
+  private pausesMs: number[];
   private gaps: () => Gaps;
 
   /**
-   * @param agent the agent as configured at this moment: a runner per provider, the main one
-   *   first, or none if it is off. It is asked for every event and at the start of every run, so
-   *   a change of its settings applies from the next run, and a run in progress finishes as it
-   *   started; but turning the agent off stops it.
+   * @param agent the agent as configured at this moment: a runner per model, in the order they
+   *   are tried in, or none if it is off. It is asked for every event and at the start of every
+   *   run, so a change of its settings applies from the next run, and a run in progress finishes
+   *   as it started; but turning the agent off stops it.
    * @param options.redact takes the agent's API keys out of the events that are recorded.
    * @param options.gaps as set at this moment.
    */
-  constructor(store: Store, agent: () => AgentRunner[], options: { redact: Redact; retry?: typeof RETRY | undefined; gaps: () => Gaps }) {
+  constructor(store: Store, agent: () => AgentRunner[], options: { redact: Redact; pausesMs?: number[] | undefined; gaps: () => Gaps }) {
     this.store = store;
     this.agent = agent;
     this.redact = options.redact;
-    this.retry = options.retry ?? RETRY;
+    this.pausesMs = options.pausesMs ?? PAUSES_MS;
     this.gaps = options.gaps;
     this.wasOn = this.enabled;
   }
@@ -126,12 +127,12 @@ export class PolicyEngine {
     this.wake();
   }
 
-  /** Call after a change of the agent's settings: what waits is tried with the new ones at once, from the main provider on. */
+  /** Call after a change of the agent's settings: what waits is tried with the new ones at once, from the first model on. */
   settingsChanged(): void {
     const wasOn = this.wasOn;
     this.wasOn = this.enabled;
     this.generation++;
-    this.failed = 0;
+    this.startOver();
     this.pause?.end();
     // Its events wait until the agent is on again, also if that is at once.
     if (!this.wasOn) this.attempt?.abort(TURNED_OFF);
@@ -179,7 +180,7 @@ export class PolicyEngine {
       const next = this.next();
       if (!next) break;
       if (await this.run(next)) {
-        this.failed = 0;
+        this.startOver();
         continue;
       }
       // Its events are due, however little urgent, as soon as another attempt may be made.
@@ -205,25 +206,22 @@ export class PolicyEngine {
       const events = waiting.slice(0, BATCH);
       // What is left over has waited for this run already.
       if (waiting.length > BATCH) this.due = this.began;
-      // None is left if the last one became unusable during a pause: from the start then.
-      if (!this.turn(runners)) this.failed = 0;
-      const runner = this.turn(runners)!;
+      this.place = Math.max(this.turn(runners), 0);
+      const runner = runners[this.place]!;
       return (signal) => runner(events, signal);
     } catch (e) {
       return () => Promise.reject(e);
     }
   }
 
-  /**
-   * The provider whose turn it is after the failed attempts of this round, or
-   * undefined after the last one's. One that is passed over counts as if all
-   * its attempts had failed, so that the next one gets all of its own.
-   */
-  private turn(runners: AgentRunner[]): AgentRunner | undefined {
-    const perProvider = this.retry.pausesMs.length + 1;
-    let place = Math.floor(this.failed / perProvider);
-    if (runners.some((r) => !r.unusable)) while (runners[place]?.unusable) this.failed = ++place * perProvider;
-    return runners[place];
+  /** The place of the model whose turn it is: from `place` on the first that can be used, or simply the first if none in the list can. -1 if none is left. */
+  private turn(runners: AgentRunner[]): number {
+    const noneUsable = runners.every((r) => r.unusable);
+    return runners.findIndex((r, place) => place >= this.place && (noneUsable || !r.unusable));
+  }
+
+  private startOver(): void {
+    this.place = this.failedRounds = 0;
   }
 
   /** Makes one attempt; returns whether it succeeded. */
@@ -240,13 +238,10 @@ export class PolicyEngine {
   }
 
   private pauseAfterFailure(): number {
-    this.failed++;
-    if (!this.turn(this.agent())) {
-      this.failed = 0;
-      return this.retry.roundPauseMs;
-    }
-    // The next provider is tried at once.
-    return this.retry.pausesMs[(this.failed % (this.retry.pausesMs.length + 1)) - 1] ?? 0;
+    this.place++;
+    if (this.turn(this.agent()) >= 0) return 0;
+    this.place = 0;
+    return this.pausesMs[this.failedRounds++] ?? this.pausesMs.at(-1)!;
   }
 
   private async sleep(ms: number): Promise<void> {

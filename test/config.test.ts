@@ -30,29 +30,30 @@ describe("config", () => {
 describe("policy agent model", () => {
   const model = (agent: Record<string, unknown>) => {
     const { settings, chatgpt } = testCluster().slaim;
-    return agentModel(settings.update("agent", agent, "admin"), chatgpt) as { provider: string; modelId: string } | null;
+    settings.addModel({ provider: "openai", ...agent }, "admin");
+    return agentModel(settings.agentModels()[0]!, chatgpt) as { provider: string; modelId: string };
   };
 
   it("defaults to OpenAI gpt-6.2-sol", () => {
     expect(model({ apiKey: "sk-test-key" })).toMatchObject({ modelId: "gpt-6.2-sol" });
-    expect(model({ apiKey: "sk-test-key" })!.provider).toContain("openai");
+    expect(model({ apiKey: "sk-test-key" }).provider).toContain("openai");
     expect(model({ apiKey: "sk-test-key", model: "other-model", baseURL: "http://localhost:1234/v1" })).toMatchObject({ modelId: "other-model" });
   });
 
   it("supports Anthropic as a provider", () => {
     const m = model({ provider: "anthropic", model: "some-claude-model", apiKey: "sk-ant-test" });
     expect(m).toMatchObject({ modelId: "some-claude-model" });
-    expect(m!.provider).toContain("anthropic");
+    expect(m.provider).toContain("anthropic");
     // There is no default model for it.
-    expect(() => model({ provider: "anthropic" })).toThrow(/a model is required/);
+    expect(() => model({ provider: "anthropic", apiKey: "sk-ant-test" })).toThrow(/a model is required/);
   });
 
-  it("is off without a key, whatever the environment holds, and rejects unknown providers", () => {
+  it("needs a key of its own, whatever the environment holds, and rejects unknown providers", () => {
     process.env.OPENAI_API_KEY = "sk-from-the-environment";
     process.env.ANTHROPIC_API_KEY = "sk-ant-from-the-environment";
     try {
-      expect(model({})).toBeNull();
-      expect(model({ provider: "anthropic", model: "some-claude-model" })).toBeNull();
+      expect(() => model({})).toThrow(/an API key is needed/);
+      expect(() => model({ provider: "anthropic", model: "some-claude-model" })).toThrow(/an API key is needed/);
     } finally {
       delete process.env.OPENAI_API_KEY;
       delete process.env.ANTHROPIC_API_KEY;

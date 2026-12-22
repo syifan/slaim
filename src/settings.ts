@@ -23,22 +23,32 @@ export const workDirSchema = z
  */
 const API_KEY = /^[!#-&(-[\]-~]{8,}$/;
 
-/** Where a model of the policy agent is and how to reach it: the same fields for the main and the backup provider. */
-const providerFields = {
-  /** `chatgpt`: OpenAI's API, paid from the ChatGPT plan of whoever signed in (see policy/chatgpt.ts) instead of with a key. */
-  provider: z.enum(["openai", "anthropic", "chatgpt"]).default("openai"),
-  /** Defaults to gpt-6.2-sol; required for anthropic. */
-  model: z.string().min(1).optional(),
+const modelName = z.string({ error: ({ input }) => (input === undefined ? "a model is required for this provider" : undefined) }).min(1);
+/** What only a provider that is paid with a key has. */
+const keyed = {
   /** Another server that speaks the provider's API, e.g. an OpenAI-compatible one. */
   baseURL: z.url().optional(),
-  /** Never sent back to a client: see `providerView`. */
-  apiKey: z.string().regex(API_KEY, "an API key has at least 8 characters, all of them ASCII and none a space, a quote or a backslash").optional(),
+  /** Never sent back to a client: see `modelView`. */
+  apiKey: z
+    .string({ error: ({ input }) => (input === undefined ? "an API key is needed, and again with every change of the provider or base URL" : undefined) })
+    .regex(API_KEY, "an API key has at least 8 characters, all of them ASCII and none a space, a quote or a backslash"),
 };
-const providerSection = <T extends z.ZodType<{ provider: string; model?: string | undefined; baseURL?: string | undefined; apiKey?: string | undefined }>>(schema: T) =>
-  schema
-    .refine((a) => a.provider !== "anthropic" || a.model !== undefined, { message: "a model is required for this provider", path: ["model"] })
-    // Refused rather than ignored: a key that is of no use is not kept, and the plan's tokens go to OpenAI only.
-    .refine((a) => a.provider !== "chatgpt" || (a.apiKey === undefined && a.baseURL === undefined), { message: "the ChatGPT plan takes no API key and no base URL", path: ["provider"] });
+/** Where a model for the policy agent is and how to reach it. */
+const modelSchema = z.discriminatedUnion("provider", [
+  /** `model` defaults to gpt-6.2-sol. */
+  z.strictObject({ provider: z.literal("openai"), model: modelName.optional(), ...keyed }),
+  z.strictObject({ provider: z.literal("anthropic"), model: modelName, ...keyed }),
+  /** OpenAI's API, paid from the ChatGPT plan of whoever signed in (see policy/chatgpt.ts), whose tokens go to OpenAI only. */
+  z.strictObject({ provider: z.literal("chatgpt"), model: modelName.optional() }),
+]);
+export type ModelSettings = z.infer<typeof modelSchema>;
+/** One of the policy agent's models. The `id` is not used again, so that a page from before a change never means another model. */
+export type AgentModel = ModelSettings & { id: number };
+/** The models as stored, in a row of `params` of their own, in the order they are tried in. */
+interface ModelList {
+  lastId: number;
+  models: AgentModel[];
+}
 
 const schemas = {
   ssh: z.strictObject({
@@ -58,49 +68,41 @@ const schemas = {
     /** How often a machine on which a task start failed is probed again. */
     reprobeMinutes: z.number().positive().default(5),
   }),
-  /** The main provider: until it is set up the agent is off (see `isSetUp` in policy/model.ts). */
-  agent: providerSection(z.strictObject({
-    ...providerFields,
+  /** The policy agent's runs; its models are a list of their own. */
+  agent: z.strictObject({
     maxSteps: z.number().int().positive().default(20),
     /** For what happens all the time, tasks that finish above all, a run begins no sooner than this after the last one began. */
     wakeMinutes: z.number().min(1).max(24 * 60).default(10),
-  })),
-  /** Tried when the main provider keeps failing. Until it is set up there is no backup. */
-  agentBackup: providerSection(z.strictObject(providerFields)),
+  }),
 };
 
 export type Section = keyof typeof schemas;
 export type SettingsMap = { [K in Section]: z.infer<(typeof schemas)[K]> };
-/** What both providers have. */
-export type ProviderSettings = SettingsMap["agentBackup"];
-
-/** The sections that hold a provider and its key. */
-export const isProviderSection = (section: Section): section is "agent" | "agentBackup" => section === "agent" || section === "agentBackup";
 
 export const isSection = (name: string): name is Section => Object.hasOwn(schemas, name);
 
 /** An API key as it may be shown: its last four characters, if it is long enough for that to give nothing away. */
 export const maskKey = (key: string) => `****${key.length >= 12 ? key.slice(-4) : ""}`;
 
-/** A provider's settings as the API returns them: the key is write-only. */
-export interface ProviderView {
-  provider: ProviderSettings["provider"];
+/** One of the agent's models as the API returns it: the key is write-only. */
+export interface AgentModelView {
+  id: number;
+  provider: AgentModel["provider"];
   model?: string | undefined;
   baseURL?: string | undefined;
-  apiKeySet: boolean;
+  /** Null for the ChatGPT plan, which has no key; the others always have one. */
   apiKeyHint: string | null;
 }
 
-function providerView<T extends ProviderSettings>({ apiKey, ...rest }: T) {
-  return { ...rest, apiKeySet: apiKey !== undefined, apiKeyHint: apiKey === undefined ? null : maskKey(apiKey) };
+function modelView(model: AgentModel): AgentModelView {
+  const { apiKey, ...rest } = { apiKey: undefined, ...model };
+  return { ...rest, apiKeyHint: apiKey === undefined ? null : maskKey(apiKey) };
 }
 
 /** All settings, as `GET /api/admin/settings` returns them. */
-export interface SettingsView {
-  ssh: SettingsMap["ssh"];
-  monitor: SettingsMap["monitor"];
-  agent: ProviderView & { maxSteps: number; wakeMinutes: number };
-  agentBackup: ProviderView;
+export interface SettingsView extends SettingsMap {
+  /** In the order the agent tries them in. */
+  agentModels: AgentModelView[];
 }
 
 const shown = (key: string, value: unknown): string =>
@@ -117,6 +119,10 @@ export function auditChanges(store: Store, user: string, prefix: string, before:
   }
 }
 
+/** One of the agent's models in the audit log: which one it is, and all of it. */
+const modelLabel = ({ id, provider, model }: AgentModel) => `${id} (${provider}${model ? ` ${model}` : ""})`;
+const modelSummary = ({ id: _, ...model }: AgentModel) => JSON.stringify("apiKey" in model ? { ...model, apiKey: maskKey(model.apiKey) } : model);
+
 export class Settings {
   private store: Store;
 
@@ -130,7 +136,7 @@ export class Settings {
   }
 
   view(): SettingsView {
-    return { ssh: this.get("ssh"), monitor: this.get("monitor"), agent: providerView(this.get("agent")), agentBackup: providerView(this.get("agentBackup")) };
+    return { ssh: this.get("ssh"), monitor: this.get("monitor"), agent: this.get("agent"), agentModels: this.agentModels().map(modelView) };
   }
 
   /**
@@ -147,5 +153,73 @@ export class Settings {
       auditChanges(this.store, user, section, before, after);
     });
     return after;
+  }
+
+  // ---- the policy agent's models; every change is one step on the list as it is then, and in the audit log
+
+  /** In the order they are tried in. */
+  agentModels(): AgentModel[] {
+    return this.modelList().models;
+  }
+
+  private modelList(): ModelList {
+    return (this.store.getParam("agentModels") as ModelList | undefined) ?? { lastId: 0, models: [] };
+  }
+
+  /** Adds a model at the end; a ZodError says what is wrong with it. */
+  addModel(fields: unknown, user: string): void {
+    const settings = modelSchema.parse(fields);
+    this.store.transaction(() => {
+      const { lastId, models } = this.modelList();
+      const model = { id: lastId + 1, ...settings };
+      this.store.setParam("agentModels", { lastId: model.id, models: [...models, model] });
+      this.store.addAudit(user, `agentModels.${model.id}`, "(not set)", modelSummary(model));
+    });
+  }
+
+  /**
+   * Replaces all fields of a model. Without an API key it keeps its own, but
+   * only for the same provider and base URL: a key must not be sent to
+   * another server than it was entered for. Returns whether there is this model.
+   */
+  changeModel(id: number, fields: Record<string, unknown>, user: string): boolean {
+    return this.replaceModel(id, (before) => {
+      const sameServer = "apiKey" in before && fields.provider === before.provider && fields.baseURL === before.baseURL;
+      const after = { id, ...modelSchema.parse(sameServer ? { apiKey: before.apiKey, ...fields } : fields) };
+      auditChanges(this.store, user, `agentModels.${modelLabel(before)}`, before, after);
+      return [after];
+    });
+  }
+
+  /** Returns whether there was this model. */
+  removeModel(id: number, user: string): boolean {
+    return this.replaceModel(id, (before) => {
+      this.store.addAudit(user, `agentModels.${id}`, modelSummary(before), "(not set)");
+      return [];
+    });
+  }
+
+  private replaceModel(id: number, by: (before: AgentModel) => AgentModel[]): boolean {
+    return this.store.transaction(() => {
+      const { lastId, models } = this.modelList();
+      if (!models.some((m) => m.id === id)) return false;
+      this.store.setParam("agentModels", { lastId, models: models.flatMap((m) => (m.id === id ? by(m) : [m])) });
+      return true;
+    });
+  }
+
+  /** Puts the models in this order. Returns false, and changes nothing, unless `ids` are those of all models there are now. */
+  orderModels(ids: number[], user: string): boolean {
+    return this.store.transaction(() => {
+      const { lastId, models } = this.modelList();
+      const ordered = ids.flatMap((id) => models.find((m) => m.id === id) ?? []);
+      if (ids.length !== models.length || new Set(ordered).size !== models.length) return false;
+      const [before, after] = [models, ordered].map((list) => list.map(modelLabel).join(", "));
+      if (before !== after) {
+        this.store.setParam("agentModels", { lastId, models: ordered });
+        this.store.addAudit(user, "agentModels", before!, after!);
+      }
+      return true;
+    });
   }
 }
