@@ -217,10 +217,10 @@ below). After a success the next run begins at the top.
 
 An API key is write-only: the site shows only its last four characters, and
 none of a key shorter than 12 characters. With a change of the provider or
-base URL it must be entered again; to remove it, remove the model. It is
-stored in the database in plain text, so keep the data directory readable by
-the head's account only. slaim does not read `OPENAI_API_KEY` or
-`ANTHROPIC_API_KEY` from the environment.
+base URL it must be entered again; to remove it, remove the model or change it
+to the ChatGPT plan. It is stored in the database in plain text, so keep the
+data directory readable by the head's account only. slaim does not read
+`OPENAI_API_KEY` or `ANTHROPIC_API_KEY` from the environment.
 
 A change of these settings applies from the agent's next run; a run in
 progress finishes with the model it started with, also if that is removed

@@ -220,7 +220,8 @@ function ModelForm({ label, saved, signIn, changes, offUntilSignIn, onClose }: M
             label="Provider"
             data={Object.entries(PROVIDERS).map(([value, label]) => ({ value, label }))}
             value={form.provider}
-            onChange={(e) => set({ provider: e.currentTarget.value as AgentModel["provider"] })}
+            // A key that was typed for one provider must not go to another.
+            onChange={(e) => set({ provider: e.currentTarget.value as AgentModel["provider"], apiKey: "" })}
           />
           <TextInput
             label="Model"

@@ -150,6 +150,29 @@ test("an edit keeps the key, unless the provider or base URL changes", async () 
   expect(screen.getByText(/API key \*\*\*\*wxyz/)).toBeTruthy();
 });
 
+test("a typed key is dropped when the provider changes, also by way of the ChatGPT plan, but not when the base URL does", async () => {
+  const writes = await agentPage([]);
+  await click("Add model");
+  const page = await form();
+  const key = () => (page.getByLabelText("API key") as HTMLInputElement).value;
+  const choose = (provider: string) => userEvent.selectOptions(page.getByLabelText("Provider"), provider);
+  await userEvent.type(page.getByLabelText("API key"), "sk-for-openai");
+  await choose("Anthropic");
+  expect(key()).toBe("");
+  await userEvent.type(page.getByLabelText("API key"), "sk-for-anthropic");
+  await choose("ChatGPT plan");
+  await choose("OpenAI");
+  expect(key()).toBe("");
+  await userEvent.click(page.getByRole("button", { name: "Add" }));
+  await waitFor(() => expect(writes).toEqual([{ path: `POST ${MODELS}`, body: { provider: "openai" } }]));
+
+  await click("Add model");
+  await userEvent.type((await form()).getByLabelText("API key"), "sk-for-the-proxy");
+  await userEvent.type((await form()).getByLabelText("Base URL"), "https://proxy.test/v1");
+  await userEvent.click((await form()).getByRole("button", { name: "Add" }));
+  await waitFor(() => expect(writes[1]).toEqual({ path: `POST ${MODELS}`, body: { provider: "openai", baseURL: "https://proxy.test/v1", apiKey: "sk-for-the-proxy" } }));
+});
+
 test("removing a model says what follows, above all if it is the last that can be used", async () => {
   const writes = await agentPage([OPENAI, CLAUDE, PLAN]); // nobody is signed in to ChatGPT
   await click("Remove model 1");
