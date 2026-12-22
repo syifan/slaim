@@ -335,9 +335,11 @@ only to hardware safety.
   follows at once. Events arriving during a run are batched into the next run.
   Events that count tasks add up per kind, job and machine while they wait.
   They wait in the database until a run that was given them succeeds.
-- A run has no time limit. A failed one is tried again for ever: three times
-  with the main provider, then three times with the backup provider if one is
-  set, then after a longer pause from the start. Each attempt learns what
+- A run has no time limit. A failed one is tried again for ever, with the
+  agent's models from the top of their list down: one attempt with each, the
+  next at once after the one before. When all have failed there is a pause,
+  10 s at first, then 1 min, then always 10 min, and it starts again at the
+  top. Every run after a success starts at the top. Each attempt learns what
   failed ones before it had changed.
 - **Audit**: of every attempt, what the agent was given (events, exact
   instructions and prompt), each step (text, tool calls, results, tokens) and
@@ -350,15 +352,18 @@ only to hardware safety.
   machine's note) is stored and shown as written, and the audit log keeps an
   admin's edits of the notes so. Secrets that somebody writes into free text
   (an intent, a message, a note, a command) can be read by every user.
-- Model: OpenAI `gpt-6.2-sol` by default; provider, model, base URL and API
-  key are set in the admin console. The key is write-only there (only its
-  last four characters are shown, if it has at least 12) and is never read from the environment.
-  Without a key the agent is off. A change of these settings, also setting
-  or removing the key, applies from the agent's next run; a run in progress
-  finishes with the settings it started with, but removing the key stops it. Tests use a fake model.
-  The backup provider has the same settings under the same rules.
+- **Models**: a list that admins keep in the admin console: they add models,
+  change them, put them in order and remove them. A model has a provider, a
+  name (OpenAI's `gpt-6.2-sol` by default), optionally a base URL, and an API
+  key. The key is write-only (only its last four characters are shown, if it
+  has at least 12) and is never read from the environment; a change of the
+  provider or base URL needs it again, and it goes only with its model.
+  While no model is set up the agent is off. A change applies from the
+  agent's next run; a run in progress finishes with the model it started with,
+  but removing the last model that is set up stops it. Tests use a fake model.
 - **ChatGPT plan**: a third provider, in place of an API key. One ChatGPT
-  account per slaim, for the main and the backup provider alike.
+  account per slaim, for all models on the plan. Such a model may be saved
+  before anybody signs in, and is passed over until then.
   - An admin signs in on the website. As OpenAI sends the browser back only to
     its own computer, the admin copies the address of that page, which does
     not load, into the website.
@@ -366,15 +371,15 @@ only to hardware safety.
     forgets the stored key, which the website says before.
   - The head renews the session. The tokens are stored like a key, never
     returned, and sent to OpenAI only. A session that OpenAI has ended leaves
-    the agent on: its attempts fail and say that somebody must sign in again,
-    or go to the other provider if that is set up. Signing out ends the
-    session at OpenAI and turns the agent off, like removing a key. No answer
-    asked for with that session is used any more, also when the plan is the
-    backup's and the agent stays on.
+    the agent on: it goes on with its other models, or if it has none, its
+    attempts fail and say that somebody must sign in again. Signing out ends
+    the session at OpenAI; it turns the agent off if no other model is set up.
+    No answer asked for with that session is used any more, also when the
+    agent stays on.
   - Once the plan's limit is reached, or OpenAI says that the account may not
     use its plan here or that it does not support the request, the plan is
-    left alone for 30 minutes, and the website says why. The other provider,
-    if set up, is used from the next attempt on. A successful
+    left alone for 30 minutes, and the website says why. Its models are passed
+    over meanwhile, unless there is no other. A successful
     connection test or a new sign-in ends the pause.
   - The website says that the runs use up the plan of whoever signed in, and
     that a team should use an API key.
@@ -453,12 +458,13 @@ only to hardware safety.
   waits for the reader's own reply. Each session has a page with its messages. A job's page shows where its tasks
   wait, its session, and links to the runs about it.
 - An **admin console**, for admins only, with a tab per area: users;
-  scheduler parameters; the policy agent (the global note, and its
-  model and API key or ChatGPT sign-in, with a connection test); the monitor (poll interval,
+  scheduler parameters; the policy agent (the global note; the list of
+  its models, each with a connection test, and the ChatGPT sign-in; its maximum
+  steps and the minutes between routine runs); the monitor (poll interval,
   failed polls before a worker is unreachable, long-wait and re-probe times);
   SSH defaults (user and work directory of new machines, extra ssh
   arguments); and an **audit log** of the changes to the scheduler parameters, the
-  agent's model settings and ChatGPT sign-in, the monitor, the SSH defaults, the global note and a
+  agent's models, other settings and ChatGPT sign-in, the monitor, the SSH defaults, the global note and a
   machine's SSH settings and note, and of the machines let join (not of
   users): who, when, which setting, old and new value (secrets masked).
 

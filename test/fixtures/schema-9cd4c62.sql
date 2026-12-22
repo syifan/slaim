@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   cancelled INTEGER NOT NULL DEFAULT 0,
   acceptsTasks INTEGER NOT NULL DEFAULT 0, -- submitted as open, and neither closed nor cancelled since
   defaultResources TEXT NOT NULL,  -- JSON; what its tasks declare unless they say otherwise
+  defaultEstimateMinutes REAL,     -- the same for estimateMinutes; null: none
   waitingSince INTEGER NOT NULL,   -- when it last began to have pending tasks, or last had one started if that is later
   longWaitNotifiedAt INTEGER,
   createdAt INTEGER NOT NULL
@@ -62,6 +63,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   command TEXT NOT NULL,
   env TEXT NOT NULL DEFAULT '{}',
   cores REAL NOT NULL, memoryMb REAL NOT NULL, gpus INTEGER NOT NULL, diskMb REAL NOT NULL,
+  estimateMinutes REAL,            -- how long it takes, as its owner expects; null: not said
   fingerprint TEXT NOT NULL,       -- names the program, whatever its argument values
   commandKey TEXT NOT NULL,        -- names the exact command and environment
   state TEXT NOT NULL DEFAULT 'queued', -- see TaskState
@@ -91,6 +93,8 @@ CREATE INDEX IF NOT EXISTS tasks_fingerprint ON tasks(fingerprint, finishedAt);
 -- The peaks of exact commands that ran to the end (Store.commandPeaks).
 CREATE INDEX IF NOT EXISTS tasks_completed_command ON tasks(commandKey, finishedAt, jobId, state, peakMemoryMb)
   WHERE state = 'succeeded' AND peakMemoryMb > 0;
+-- How long they took, also those too short for a peak (Store.expected); apart from the above, so that looking for a peak need not pass over many without one.
+CREATE INDEX IF NOT EXISTS tasks_succeeded_command ON tasks(commandKey, finishedAt, startedAt) WHERE state = 'succeeded';
 CREATE TABLE IF NOT EXISTS queue_ends (  -- the lowest and highest positions handed out so far in each machine's queue: new ones go beyond, so none is handed out twice
   machine TEXT PRIMARY KEY,
   first INTEGER NOT NULL DEFAULT 1,

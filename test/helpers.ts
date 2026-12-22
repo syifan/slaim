@@ -4,8 +4,9 @@ import { join } from "node:path";
 import type { LanguageModel } from "ai";
 import { createSlaim, type Dependencies, type Slaim } from "../src/app.ts";
 import { parseConfig, type Config } from "../src/config.ts";
-import { admits, type NewJob, type Store, type Task } from "../src/db.ts";
+import { admits, Store, type NewJob, type Task } from "../src/db.ts";
 import { FakeExecutor } from "../src/executor/fake.ts";
+import type { ModelSettings } from "../src/settings.ts";
 
 export interface TestCluster {
   slaim: Slaim;
@@ -66,12 +67,12 @@ export function startOn(store: Store, task: Pick<Task, "id" | "jobId" | "idx">, 
 export function testCluster(
   options: {
     dataDir?: string;
-    /** A fake model: the agent is on, without an API key. */
+    /** A fake model: the agent is on, with this one model in its list. */
     model?: LanguageModel | null;
-    /** In place of `model`: makes the agent's model from its settings, as the real head does. */
+    /** In place of `model`: makes a model from its settings, as the real head does. The list is empty until one is added. */
     agentModel?: Dependencies["agentModel"];
-    /** The pauses between the agent's attempts, in place of the real ones. */
-    agentRetry?: Dependencies["agentRetry"];
+    /** The pauses after a round of failed attempts, in place of the real ones. */
+    agentPausesMs?: Dependencies["agentPausesMs"];
     /** How long events that are not urgent wait after a run; none by default, so that each starts one. `real`: as the real head does. */
     agentGaps?: Dependencies["agentGaps"] | "real";
     executor?: FakeExecutor;
@@ -85,12 +86,17 @@ export function testCluster(
   const dataDir = options.dataDir ?? tempDir();
   const executor = options.executor ?? new FakeExecutor();
   const { model } = options;
+  if (model) {
+    const store = new Store(join(dataDir, "slaim.db"));
+    if (!store.getParam("agentModels")) store.setParam("agentModels", { lastId: 1, models: [{ id: 1, ...FAKE_MODEL }] });
+    store.close();
+  }
   const slaim = createSlaim(config, {
     dataDir,
     executor,
-    // By default the real rule applies: the agent is on only with an API key.
+    // By default the real rule applies: the agent is on once it has a model.
     agentModel: options.agentModel ?? (model ? () => model : undefined),
-    agentRetry: options.agentRetry,
+    agentPausesMs: options.agentPausesMs,
     agentGaps: options.agentGaps === "real" ? undefined : (options.agentGaps ?? (() => NO_GAPS)),
     headPublicKey: "ssh-ed25519 AAAATEST slaim-head",
     fetch: options.fetch,
@@ -151,6 +157,22 @@ export function testCluster(
       return tasks;
     },
   };
+}
+
+const MODELS = "/api/admin/settings/agentModels";
+const FAKE_MODEL: ModelSettings = { provider: "openai", apiKey: "sk-test-0123456789" };
+
+/** Adds a model at the end of the policy agent's list, as an admin does on the website; returns its ID. */
+export async function addModel(c: TestCluster, settings: ModelSettings = FAKE_MODEL): Promise<number> {
+  const { status, body } = await c.api("admin", "POST", MODELS, settings);
+  if (status !== 201) throw new Error(`the model was refused: ${JSON.stringify(body)}`);
+  return body.agentModels.at(-1).id;
+}
+
+/** Turns the policy agent on by adding a model, or off by removing all it has. */
+export async function turnAgent(c: TestCluster, on: boolean): Promise<void> {
+  if (on) await addModel(c);
+  else for (const { id } of c.slaim.settings.agentModels()) await c.api("admin", "DELETE", `${MODELS}/${id}`);
 }
 
 /** The run directory of a task attempt such as "1-0", by default of alice's job 1. */

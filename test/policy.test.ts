@@ -6,7 +6,7 @@ import { isCount, type PolicyEvent } from "../src/policy/events.ts";
 import { INTERRUPTED } from "../src/policy/agent.ts";
 import { PolicyEngine } from "../src/policy/engine.ts";
 import { agentTools, concernedWith, snapshot } from "../src/policy/tools.ts";
-import { anySize, dir, job, newJob, NO_GAPS, putGlobalNote, tempDir, testCluster } from "./helpers.ts";
+import { anySize, dir, job, newJob, NO_GAPS, putGlobalNote, tempDir, testCluster, turnAgent } from "./helpers.ts";
 import { call, enqueue, say, scripted } from "./model.ts";
 
 /** What the model was shown in its n-th call, as text. */
@@ -562,8 +562,7 @@ describe("agent", () => {
 
   it("on shutdown, starts and sends no more tasks, stops a running agent, and waits for the starts already sent", async () => {
     const model = new MockLanguageModelV4({ doGenerate: () => new Promise(() => {}) }); // thinks for ever, and heeds no signal
-    let on = false; // at first, so that the test puts the tasks in the queue itself
-    const c = testCluster({ agentModel: () => (on ? model : null) });
+    const c = testCluster({ agentModel: () => model }); // off at first, so that the test puts the tasks in the queue itself
     await c.addMachine("m1");
     await c.api("alice", "POST", "/api/jobs", job(1)); // in no queue: it waits for the agent
     const realStart = c.executor.startTask.bind(c.executor);
@@ -585,8 +584,7 @@ describe("agent", () => {
     c.enqueue(2, "m1"); // task 2: its start command is sent
     await c.api("bob", "POST", "/api/jobs", job(1, { tasks: [{ command: "./other" }] }));
     c.enqueue(3, "m1"); // task 3: its start is queued
-    on = true;
-    c.slaim.policy.settingsChanged();
+    await turnAgent(c, true);
     await c.api("alice", "POST", "/api/sessions", { text: "please start my job" });
 
     await vi.waitFor(() => expect(model.doGenerateCalls).toHaveLength(1));

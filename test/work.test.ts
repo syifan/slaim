@@ -165,7 +165,7 @@ describe("the policy agent", () => {
       call(["enqueue", { entries: [{ machine: "m1", jobId: 7, count: 1 }], reason: "a mistake" }], ["query_job", { jobId: 1 }]),
       say("Supplied."),
     );
-    const c = testCluster({ model, agentRetry: { pausesMs: [1e9, 1e9], roundPauseMs: 1e9 } });
+    const c = testCluster({ model, agentPausesMs: [1e9] });
     await c.addMachine("m1", { cores: 2 });
     await c.addMachine("m2", { cores: 4 });
     c.slaim.store.createJob(newJob(0, { tasks: Array.from({ length: 10 }, (_, i) => task(`./a ${i}`, { estimateMinutes: 12 })) }));

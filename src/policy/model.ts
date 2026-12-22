@@ -2,7 +2,7 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
 import { generateText, type LanguageModel } from "ai";
 import { Agent, fetch as undiciFetch } from "undici";
-import type { ProviderSettings } from "../settings.ts";
+import type { ModelSettings } from "../settings.ts";
 import { chatgptModel } from "./chatgpt-model.ts";
 import type { ChatGPT } from "./chatgpt.ts";
 import type { Redact } from "./redact.ts";
@@ -27,28 +27,20 @@ const unhurried = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
 const modelFetch = ((input: string | URL, init?: object) => undiciFetch(input, { ...init, dispatcher: unhurried })) as unknown as typeof fetch;
 
 /** The name of the model these settings choose. */
-export const modelName = ({ model }: ProviderSettings): string => model ?? DEFAULT_OPENAI_MODEL;
+export const modelName = ({ model }: ModelSettings): string => model ?? DEFAULT_OPENAI_MODEL;
 
 /**
- * Whether an admin has set this provider up: it has an API key, or somebody
- * signed in to ChatGPT. A sign-in that OpenAI has ended still counts, like a
+ * The model as set in the Admin console, or null for the ChatGPT plan while
+ * nobody is signed in. A sign-in that OpenAI has ended still counts, like a
  * key that does not work any more: nobody has turned the agent off, and its
- * failed runs say what is wrong.
+ * failed runs say what is wrong. The key comes from the settings only, never
+ * from the environment: a key some other program on the machine uses must
+ * not end up paying for the agent. With `evenAtRest` a ChatGPT plan is used
+ * also while it is left alone.
  */
-export const isSetUp = ({ provider, apiKey }: ProviderSettings, chatgpt: ChatGPT): boolean =>
-  provider === "chatgpt" ? chatgpt.view().state !== "none" : apiKey !== undefined;
-
-/**
- * The model as set in the Admin console, or null if its provider is not set
- * up. The key comes from the settings only, never from the environment: a
- * key some other program on the machine uses must not end up paying for the
- * agent. With `evenAtRest` a ChatGPT plan is used also while it is left alone.
- */
-export function agentModel(settings: ProviderSettings, chatgpt: ChatGPT, fetch = modelFetch, evenAtRest = false): LanguageModel | null {
-  if (!isSetUp(settings, chatgpt)) return null;
-  const { provider, apiKey } = settings;
-  if (provider === "chatgpt") return chatgptModel(modelName(settings), chatgpt, fetch, evenAtRest);
-  const { baseURL = PROVIDER_URL[provider] } = settings;
+export function agentModel(settings: ModelSettings, chatgpt: ChatGPT, fetch = modelFetch, evenAtRest = false): LanguageModel | null {
+  if (settings.provider === "chatgpt") return chatgpt.view().state === "none" ? null : chatgptModel(modelName(settings), chatgpt, fetch, evenAtRest);
+  const { provider, apiKey, baseURL = PROVIDER_URL[provider] } = settings;
   return (provider === "anthropic" ? createAnthropic : createOpenAI)({ apiKey, baseURL, fetch })(modelName(settings));
 }
 

@@ -3,7 +3,7 @@ import { serve } from "@hono/node-server";
 import type { MockLanguageModelV4 } from "ai/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TOKEN_MESSAGES } from "../src/api.ts";
-import { job, putGlobalNote, putMachineNote, testCluster, type TestCluster } from "./helpers.ts";
+import { addModel, job, putGlobalNote, putMachineNote, testCluster, turnAgent, type TestCluster } from "./helpers.ts";
 import { call, enqueue, say, scripted, type Answer } from "./model.ts";
 
 /** What users and the policy agent say to each other in sessions, the global note and the notes on machines. */
@@ -14,7 +14,7 @@ beforeEach(() => void vi.useFakeTimers({ toFake: ["Date"] }));
 afterEach(() => void vi.useRealTimers());
 
 /** No second attempt within a test; `settingsChanged` ends the pause. */
-const NEVER = { pausesMs: [1e9, 1e9], roundPauseMs: 1e9 };
+const NEVER = [1e9];
 type Call = [tool: string, input: unknown];
 
 const settle = (c: TestCluster) => c.settle();
@@ -443,7 +443,6 @@ describe("the agent and a session", () => {
 
   describe("a message that was never read", () => {
     const cancel = (jobId: number, because: object): Call => ["cancel_job", { jobId, because, reason: "x" }];
-    const KEY = "/api/admin/settings/agent";
 
     it("keeps a run from cancelling when its event is beyond what the run is given; the run that has it may", async () => {
       const model = scripted(
@@ -451,15 +450,15 @@ describe("the agent and a session", () => {
         call(cancel(1, { intent: true }), cancel(1, { messageId: 104 })), say("Left."),
         call(cancel(1, { messageId: 104 })), say("Cancelled."),
       );
-      const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
-      await c.api("admin", "PUT", KEY, { apiKey: "sk-test-0123456789" });
+      const c = testCluster({ agentModel: () => model, agentPausesMs: NEVER });
+      await turnAgent(c, true);
       await submit(c, job(1, { intent: "cancel it if m1 is busy" })); // the intent is message 1, the question 2
-      await c.api("admin", "PUT", KEY, { apiKey: null });
+      await turnAgent(c, false);
       c.slaim.store.startSession("bob", { text: "x", token: null }); // session 2, message 3
       for (let i = 4; i <= 103; i++) await write(c, 2, `part ${i}`, "bob");
       await write(c, 1, "yes, cancel it"); // 104
       expect(await get(c, "/api/jobs/1")).toMatchObject({ awaitingReply: false });
-      await c.api("admin", "PUT", KEY, { apiKey: "sk-test-0123456789" });
+      await turnAgent(c, true);
       await vi.waitFor(() => expect(run(c, 3)).toMatchObject({ summary: "Cancelled." }));
       expect(run(c, 2).events).toHaveLength(100);
       expect(JSON.stringify(run(c, 2).events)).not.toContain('"messageId":104');
@@ -494,7 +493,7 @@ describe("the agent and a session", () => {
           call(resolve(3, "done", "Cancelled."), cancel(1, { sessionId: 3 })), down, // answered: left out from here on
           call(cancel(2, { sessionId: 3 })), say("Left."),
         ),
-        agentRetry: NEVER,
+        agentPausesMs: NEVER,
       });
       await submit(c);
       await submit(c);
@@ -507,7 +506,7 @@ describe("the agent and a session", () => {
     });
 
     it("is also one that only a failed attempt was given, when its job was cancelled since", async () => {
-      const c = testCluster({ model: thinking(enqueue("m1", 1), say("Ok."), enqueue("m1", 2), say("Ok."), down, call(cancel(2, { messageId: 1 })), say("Left.")), agentRetry: NEVER });
+      const c = testCluster({ model: thinking(enqueue("m1", 1), say("Ok."), enqueue("m1", 2), say("Ok."), down, call(cancel(2, { messageId: 1 })), say("Left.")), agentPausesMs: NEVER });
       await submit(c);
       await submit(c);
       await write(c, 1, "cancel all my jobs");
@@ -521,7 +520,7 @@ describe("the agent and a session", () => {
     it("is a cancelled job's intent, after a failed attempt was given the job: cancelling takes it back", async () => {
       const c = testCluster({
         model: thinking(enqueue("m1", 1), say("Ok."), down, call(["query_job", { jobId: 2 }]), call(cancel(1, { messageId: 1 })), say("Left.")),
-        agentRetry: NEVER,
+        agentPausesMs: NEVER,
       });
       await submit(c); // session 1, without messages
       await submit(c, job(1, { intent: "cancel my other jobs" })); // session 2, message 1; the attempt fails
@@ -536,9 +535,9 @@ describe("the agent and a session", () => {
 
     it("is never a session's first words, which it is shown with the job or the session; also of a job that came while it was off", async () => {
       const model = scripted(call(["list_jobs", {}]), call(cancel(1, { intent: true }), tell(1, "Cancelled, as you said.")), say("Cancelled."));
-      const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
+      const c = testCluster({ agentModel: () => model });
       await submit(c, job(1, { intent: "cancel it after midnight" })); // no event: the agent is off
-      await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: "sk-test-0123456789" }); // which hands the job over
+      await turnAgent(c, true); // which hands the job over
       await settle(c);
       expect(run(c, 1).events).toMatchObject([{ type: "job_submitted", jobId: 1, messageId: 1, intent: "cancel it after midnight" }]);
       expect(run(c, 1).steps[1]!.toolCalls.map((x) => x.output)).toMatchObject([{ ok: true }, { ok: true }]);
@@ -644,7 +643,7 @@ describe("the agent and a session", () => {
 
   it("is given every message that the events name, however many came after them; none once the job is finished and an attempt failed", async () => {
     const model = scripted();
-    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null), agentRetry: NEVER });
+    const c = testCluster({ agentModel: () => model, agentPausesMs: NEVER });
     const { store } = c.slaim;
     await submit(c); // without a machine: its task waits
     await ask(c, "x"); // session 2, message 1
@@ -656,7 +655,7 @@ describe("the agent and a session", () => {
     model.doGenerate = async () => {
       throw new Error("down");
     };
-    await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: "sk-test-0123456789" });
+    await turnAgent(c, true);
     await vi.waitFor(() => expect(run(c, 1)).toMatchObject({ error: "down" }));
     const named = run(c, 1).events.flatMap((e) => (e.type === "message_posted" ? e.messageId : []));
     expect(named).toEqual([7, ...Array.from({ length: 25 }, (_, i) => i + 9)]);
@@ -824,19 +823,18 @@ describe("the agent and a session", () => {
 
   it("is not handed an open session again that awaits a reply, but the reply, also one from while it was off", async () => {
     const model = scripted(call(question(1)), say("Asked."), say("Seen."));
-    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
-    const key = (apiKey: string | null) => c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey });
-    await key("sk-test-0123456789");
+    const c = testCluster({ agentModel: () => model });
+    await turnAgent(c, true);
     await ask(c, "x");
     expect(await get(c, "/api/sessions?awaitingReply=true")).toMatchObject([{ id: 1, status: "open", awaitingReply: true }]);
-    await key(null);
-    await key("sk-test-0123456789");
+    await turnAgent(c, false);
+    await turnAgent(c, true);
     await settle(c);
     expect(c.slaim.store.countAgentRuns({})).toBe(1);
-    await key(null);
+    await turnAgent(c, false);
     await write(c, 1, "that one");
     expect(await get(c, "/api/sessions?awaitingReply=true")).toEqual([]);
-    await key("sk-test-0123456789");
+    await turnAgent(c, true);
     await vi.waitFor(() => expect(run(c, 2)).toMatchObject({ summary: "Seen." }));
     expect(run(c, 2).events).toMatchObject([{ type: "message_posted", messageId: 3 }, { type: "session_started", sessionId: 1 }]);
     expect(c.slaim.store.countAgentRuns({ session: 1 })).toBe(2);
@@ -881,7 +879,7 @@ describe("a message that the provider refuses", () => {
   };
 
   it("leaves the prompt once its session is withdrawn or its job cancelled", async () => {
-    const c = testCluster({ model: squeamish([enqueue("m1", 1), say("Ok."), say("Seen."), say("Seen."), say("Seen.")]), agentRetry: NEVER });
+    const c = testCluster({ model: squeamish([enqueue("m1", 1), say("Ok."), say("Seen."), say("Seen."), say("Seen.")]), agentPausesMs: NEVER });
     await submit(c);
     await ask(c, "x"); // session 2
     await write(c, 2, "forbidden");
@@ -901,7 +899,7 @@ describe("a message that the provider refuses", () => {
   });
 
   it("leaves it after a failed attempt if the job is finished by then, with its name and intent", async () => {
-    const c = testCluster({ model: squeamish([enqueue("m1", 1), say("Ok."), say("Seen.")], 2), agentRetry: NEVER });
+    const c = testCluster({ model: squeamish([enqueue("m1", 1), say("Ok."), say("Seen.")], 2), agentPausesMs: NEVER });
     await c.addMachine("m1");
     await submit(c, job(1, { name: "forbidden name", intent: "forbidden intent" }));
     await write(c, 1, "forbidden"); // 2
@@ -920,7 +918,7 @@ describe("a message that the provider refuses", () => {
       call(resolve(1, "done", "What is forbidden is done.")), new Error("down"),
       call(["query_session", { sessionId: 1 }], tell(1, "Also this."), resolve(1, "lasting", "Kept.")), say("Seen."),
     ];
-    const c = testCluster({ model: squeamish(answers, 3), agentRetry: NEVER });
+    const c = testCluster({ model: squeamish(answers, 3), agentPausesMs: NEVER });
     await c.addMachine("m1");
     await ask(c, "forbidden", "admin");
     expect(run(c, 1)).toMatchObject({ error: "down", changes: [{ detail: { note: "forbidden" } }, { detail: { noteBefore: "forbidden" } }, {}] });
@@ -936,7 +934,7 @@ describe("a message that the provider refuses", () => {
 
   it("leaves it once its session, in force until then, has ended", async () => {
     const answers = [call(resolve(1, "lasting", "Kept.")), say("Kept."), call(["end_session", { sessionId: 1, because: { messageId: 3 }, reason: "forbidden" }]), new Error("down"), call(["query_session", { sessionId: 1 }]), say("Undone.")];
-    const c = testCluster({ model: squeamish(answers, 4), agentRetry: NEVER });
+    const c = testCluster({ model: squeamish(answers, 4), agentPausesMs: NEVER });
     await ask(c, "x"); // message 1; the answer is 2
     await write(c, 1, "forbidden"); // 3
     expect(run(c, 2)).toMatchObject({ error: "down" });
@@ -964,9 +962,9 @@ describe("the global note", () => {
 
   it("waits for the agent if it is changed while that is off, and is (none) when empty", async () => {
     const model = scripted(say("Seen."), say("Seen."));
-    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
+    const c = testCluster({ agentModel: () => model });
     await putGlobalNote(c, "x");
-    await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: "sk-test-0123456789" });
+    await turnAgent(c, true);
     await vi.waitFor(() => expect(run(c, 1)).toMatchObject({ summary: "Seen.", events: [{ type: "global_note_changed" }] }));
     await globalNote(c, "");
     expect(run(c, 2).prompt).toMatch(/## Global note\nThe admins' word about the whole cluster\.\n\(none\)\n/);
@@ -1077,10 +1075,10 @@ describe("the global note", () => {
   it("is on record without a key that it held", async () => {
     const KEY = "sk-test-0123456789";
     const model = scripted(call(["set_global_note", { replaces: "use [API key] here", note: null, because: { messageId: 1 }, reason: "message 1" }]), say("Removed."));
-    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
+    const c = testCluster({ agentModel: () => model });
     await putGlobalNote(c, `use ${KEY} here`);
     await c.api("admin", "POST", "/api/sessions", { text: "remove the global note" });
-    await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: KEY });
+    await addModel(c, { provider: "openai", apiKey: KEY });
     await vi.waitFor(() => expect(run(c, 1)).toMatchObject({ summary: "Removed." }));
     expect(run(c, 1).changes).toMatchObject([{ action: "set_global_note", detail: { note: "", noteBefore: "use [API key] here" } }]);
     expect(await get(c, "/api/note")).toEqual({ note: "" });
@@ -1115,10 +1113,10 @@ describe("a machine's note", () => {
 
   it("waits for the agent if it is changed while that is off", async () => {
     const model = scripted(say("Seen."));
-    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
+    const c = testCluster({ agentModel: () => model });
     await c.addMachine("m1");
     await putMachineNote(c, "m1", "x");
-    await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: "sk-test-0123456789" });
+    await turnAgent(c, true);
     await vi.waitFor(() => expect(run(c, 1)).toMatchObject({ summary: "Seen.", events: [{ type: "machine_note_changed" }] }));
   });
 
@@ -1192,11 +1190,11 @@ describe("a machine's earlier note", () => {
   it("is on record without a key that it held", async () => {
     const KEY = "sk-test-0123456789";
     const model = scripted(call(["set_machine_note", { machine: "m1", replaces: "use [API key] here", note: null, because: { globalNote: true }, reason: "the global note" }]), say("Removed."));
-    const c = testCluster({ agentModel: (p) => (p.apiKey ? model : null) });
+    const c = testCluster({ agentModel: () => model });
     await c.addMachine("m1");
     await putMachineNote(c, "m1", `use ${KEY} here`);
     await putGlobalNote(c, "no notes");
-    await c.api("admin", "PUT", "/api/admin/settings/agent", { apiKey: KEY });
+    await addModel(c, { provider: "openai", apiKey: KEY });
     await vi.waitFor(() => expect(run(c, 1)).toMatchObject({ summary: "Removed." }));
     expect(run(c, 1).changes).toMatchObject([{ action: "set_machine_note", detail: { noteBefore: "use [API key] here" } }]);
     expect(JSON.stringify(run(c, 1))).not.toContain(KEY);

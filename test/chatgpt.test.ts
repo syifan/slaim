@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { REST_MS } from "../src/policy/chatgpt.ts";
-import { job, testCluster, type TestCluster } from "./helpers.ts";
+import { addModel, job, testCluster, type TestCluster } from "./helpers.ts";
 import { FakeOpenAI, RESPONSES, REVOKE, TOKEN, completed, failed, incomplete, json, limitReached, otherKey, says, stream, text, thought, toolCall } from "./openai.ts";
 
 const SETTINGS = "/api/admin/settings";
@@ -8,10 +8,11 @@ const SIGN_IN = "/api/admin/chatgpt/sign-in";
 const CALLBACK = "/api/admin/chatgpt/callback";
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
-const KEY = "sk-backup-0123456789wxyz";
-/** No second attempt within a test. */
-const NEVER = { pausesMs: [1e9, 1e9], roundPauseMs: 1e9 };
-const AT_ONCE = { pausesMs: [1, 1], roundPauseMs: 1e9 };
+const KEY = "sk-other-0123456789wxyz";
+/** No second round of attempts within a test. */
+const NEVER = [1e9];
+/** Three rounds at once, and no more. */
+const THREE_ROUNDS = [1, 1, 1e9];
 
 let openai: FakeOpenAI;
 beforeEach(() => {
@@ -22,13 +23,15 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 const pass = (ms: number) => vi.setSystemTime(Date.now() + ms);
 
-const cluster = (options: Parameters<typeof testCluster>[0] = {}) => testCluster({ fetch: openai.fetch, agentRetry: NEVER, ...options });
+const cluster = (options: Parameters<typeof testCluster>[0] = {}) => testCluster({ fetch: openai.fetch, agentPausesMs: NEVER, ...options });
 const begin = async (c: TestCluster, newAccount = false, admin = "admin") => (await c.api(admin, "POST", SIGN_IN, { newAccount })).body.url as string;
 const finish = (c: TestCluster, address: string, admin = "admin") => c.api(admin, "POST", CALLBACK, { address });
 const signIn = async (c: TestCluster) => expect((await finish(c, openai.consent(await begin(c)))).status).toBe(200);
 const view = async (c: TestCluster) => (await c.api("admin", "GET", SETTINGS)).body.chatgpt;
-const put = (c: TestCluster, section: "agent" | "agentBackup", body: unknown) => c.api("admin", "PUT", `${SETTINGS}/${section}`, body);
-const test = async (c: TestCluster, section = "agent") => (await c.api("admin", "POST", `${SETTINGS}/${section}/test`)).body;
+const MODEL = `${SETTINGS}/agentModels/1`;
+/** Changes the first model that was added. */
+const change = (c: TestCluster, body: unknown) => c.api("admin", "PUT", MODEL, body);
+const test = async (c: TestCluster) => (await c.api("admin", "POST", `${MODEL}/test`)).body;
 const audit = async (c: TestCluster) => (await c.api("admin", "GET", "/api/admin/audit")).body as { user: string; key: string; oldValue: string; newValue: string }[];
 const runs = async (c: TestCluster) => (await c.api("bob", "GET", "/api/agent/runs")).body as any[];
 /** The access token for whoever began with the present session. */
@@ -41,18 +44,18 @@ function hold(url: string): () => void {
   openai.next.push({ url, answer: async () => (await released, openai.fetch(url, { body: new URLSearchParams(openai.to(url)[before]!.form).toString() })) });
   return release;
 }
-/** A head whose agent runs on the plan. */
+/** A head whose agent has the plan as its first model. */
 async function onPlan(options: Parameters<typeof testCluster>[0] = {}) {
   const c = cluster(options);
-  await put(c, "agent", { provider: "chatgpt" });
+  await addModel(c, { provider: "chatgpt" });
   await signIn(c);
   return c;
 }
 
-/** A provider with a key, which OpenAI's API answers for as well. */
-const backup = { provider: "openai", model: "the-backup", baseURL: "https://proxy.test/v1", apiKey: KEY };
+/** A model with a key; its provider is reached through the same `fetch`. */
+const other = { provider: "openai" as const, model: "the-other", baseURL: "https://proxy.test/v1", apiKey: KEY };
 const answersFor = (...answers: Response[]) => openai.next.push(...answers.map((answer) => ({ url: "https://proxy.test/v1/responses", answer })));
-const plain = () => json(200, { id: "r", created_at: 1, model: "the-backup", output: [{ type: "message", role: "assistant", id: "m", content: [{ type: "output_text", text: "Done.", annotations: [] }] }], usage: { input_tokens: 1, output_tokens: 1 } });
+const plain = () => json(200, { id: "r", created_at: 1, model: "the-other", output: [{ type: "message", role: "assistant", id: "m", content: [{ type: "output_text", text: "Done.", annotations: [] }] }], usage: { input_tokens: 1, output_tokens: 1 } });
 const down = () => json(500, { error: { message: "down" } });
 
 describe("signing in with ChatGPT", () => {
@@ -332,13 +335,13 @@ describe("signing out of ChatGPT", () => {
     ]);
   });
 
-  it.each([["", false], [", also if somebody else signs in", true]])("ends a run of the backup too: its answer is not used any more%s", async (_, another) => {
-    const c = cluster({ agentRetry: AT_ONCE });
+  it.each([["", false], [", also if somebody else signs in", true]])("ends a run on the plan also while the agent has another model: its answer is not used any more%s", async (_, another) => {
+    const c = cluster({ agentPausesMs: THREE_ROUNDS });
     await c.addMachine("m1");
-    await put(c, "agent", backup);
-    await put(c, "agentBackup", { provider: "chatgpt" });
+    await addModel(c, other);
+    await addModel(c, { provider: "chatgpt" });
     await signIn(c);
-    answersFor(down(), down(), down(), plain());
+    answersFor(down(), plain());
     let answer!: (r: Response) => void;
     openai.next.push({ url: RESPONSES, answer: () => new Promise((r) => (answer = r)) });
     await c.api("alice", "POST", "/api/jobs", job(1));
@@ -351,7 +354,7 @@ describe("signing out of ChatGPT", () => {
       expect((await finish(c, openai.consent(await begin(c, true)))).status).toBe(200);
     }
     answer(stream(...toolCall("a", "enqueue", { entries: [{ machine: "m1", jobId: 1, count: 1 }], reason: "it is free" }), completed));
-    // The next attempt is the main provider's again.
+    // The next attempt is the first model's again.
     await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ provider: "openai", summary: "Done." }));
     const [, stopped] = await runs(c);
     expect(stopped).toMatchObject({ provider: "chatgpt", error: "Somebody signed out of ChatGPT, or in again, meanwhile." });
@@ -404,14 +407,14 @@ describe("signing out of ChatGPT", () => {
     await signIn(c);
   });
 
-  it("ends a run of the backup that waits for a renewal: nothing is asked with the new token, nor with another account's", async () => {
-    const c = cluster({ agentRetry: AT_ONCE });
-    await put(c, "agent", backup);
-    await put(c, "agentBackup", { provider: "chatgpt" });
+  it("ends a run that waits for a renewal: nothing is asked with the new token, nor with another account's", async () => {
+    const c = cluster({ agentPausesMs: THREE_ROUNDS });
+    await addModel(c, other);
+    await addModel(c, { provider: "chatgpt" });
     await signIn(c);
     const { since } = c.slaim.chatgpt.view();
     pass(HOUR);
-    answersFor(down(), down(), down(), plain());
+    answersFor(down(), plain());
     const renewed = hold(TOKEN);
     await c.api("alice", "POST", "/api/sessions", { text: "please" });
     await vi.waitFor(() => expect(openai.to(TOKEN)).toHaveLength(2));
@@ -563,36 +566,37 @@ describe("the access to the ChatGPT plan", () => {
   });
 });
 
-describe("the settings of a provider that is paid from the plan", () => {
-  it("take a model, but no API key and no base URL", async () => {
+describe("the settings of a model that is paid from the plan", () => {
+  it("have no API key and no base URL; a key from before is forgotten, and does not come back", async () => {
     const c = cluster();
-    for (const section of ["agent", "agentBackup"] as const) {
-      for (const extra of [{ apiKey: KEY }, { baseURL: "https://proxy.test/v1" }]) {
-        const refused = await put(c, section, { provider: "chatgpt", ...extra });
-        expect(refused).toMatchObject({ status: 400, body: { error: expect.stringMatching(/takes no API key and no base URL/) } });
-      }
-      expect((await put(c, section, { provider: "chatgpt", model: "gpt-6.1-sol" })).body[section]).toMatchObject({ provider: "chatgpt", model: "gpt-6.1-sol", apiKeySet: false });
-      expect((await put(c, section, { apiKey: KEY })).status).toBe(400);
-    }
-  });
-
-  it("do not keep the key of the provider before, which must be given up knowingly, nor bring it back", async () => {
-    const c = cluster();
-    await put(c, "agent", { apiKey: KEY });
-    expect((await put(c, "agent", { provider: "chatgpt" })).status).toBe(400);
-    expect(c.slaim.settings.get("agent")).toMatchObject({ provider: "openai", apiKey: KEY });
-    expect((await put(c, "agent", { provider: "chatgpt", apiKey: null })).status).toBe(200);
-    expect(JSON.stringify(c.slaim.store.getParam("agent"))).not.toContain(KEY);
-    expect(c.slaim.policy.enabled).toBe(false); // nobody has signed in
+    await addModel(c, { provider: "openai", apiKey: KEY });
+    expect((await change(c, { provider: "chatgpt", model: "gpt-6.1-sol" })).body.agentModels).toEqual([{ id: 1, provider: "chatgpt", model: "gpt-6.1-sol", apiKeyHint: null }]);
+    expect(JSON.stringify(c.slaim.store.getParam("agentModels"))).not.toContain(KEY);
+    expect(c.slaim.policy.enabled).toBe(false);
+    expect(await test(c)).toEqual({ ok: false, error: "nobody is signed in to ChatGPT" });
 
     await signIn(c);
     expect(c.slaim.policy.enabled).toBe(true);
+    expect(await test(c)).toEqual({ ok: true });
     // The sign-in is of no use to another provider, which needs a key.
-    expect((await put(c, "agent", { provider: "openai" })).status).toBe(200);
-    expect(c.slaim.policy.enabled).toBe(false);
-    expect(await test(c)).toEqual({ ok: false, error: "no API key is set" });
-    expect((await put(c, "agent", { apiKey: KEY })).status).toBe(200);
+    expect((await change(c, { provider: "openai" })).status).toBe(400);
+    expect((await change(c, { provider: "openai", apiKey: KEY })).status).toBe(200);
+    await c.api("admin", "DELETE", "/api/admin/chatgpt");
     expect(c.slaim.policy.enabled).toBe(true);
+  });
+
+  it("may be saved before anybody signs in: until then the model is passed over", async () => {
+    const c = cluster();
+    await addModel(c, { provider: "chatgpt" });
+    await addModel(c, other);
+    answersFor(plain());
+    await c.api("alice", "POST", "/api/sessions", { text: "please" });
+    await c.slaim.policy.idle();
+    expect(await runs(c)).toMatchObject([{ provider: "openai", attempt: 1, summary: "Done." }]);
+    await signIn(c);
+    await c.api("alice", "POST", "/api/sessions", { text: "once more" });
+    await c.slaim.policy.idle();
+    expect((await runs(c))[0]).toMatchObject({ provider: "chatgpt", summary: "OK" });
   });
 });
 
@@ -604,7 +608,8 @@ describe("with an interval between routine runs", () => {
   it.each<[what: string, act: (c: TestCluster) => Promise<unknown>, provider: string]>([
     ["a test that ends the pause", async (c) => expect(await test(c)).toEqual({ ok: true }), "chatgpt"],
     ["a new sign-in", async (c) => (await c.api("admin", "DELETE", "/api/admin/chatgpt"), await signIn(c)), "chatgpt"],
-    ["another provider", (c) => (answersFor(plain()), put(c, "agent", backup)), "openai"],
+    ["another provider", (c) => (answersFor(plain()), change(c, other)), "openai"],
+    ["another model", (c) => (answersFor(plain()), addModel(c, other)), "openai"],
   ])("what waits is tried at once after %s", async (_, act, provider) => {
     const c = await onPlan({ agentGaps });
     changed(c, "m1");
@@ -635,15 +640,6 @@ describe("with an interval between routine runs", () => {
     expect(c.slaim.store.takeAgentEvents(10)).toEqual([]);
     await c.api("alice", "POST", "/api/sessions", { text: "please" });
     await vi.waitFor(async () => expect(await runs(c)).toMatchObject([{ summary: "OK" }, { summary: "OK" }, { error: expect.any(String) }]));
-  });
-
-  it("the interval is kept when the provider changes, and the backup has none", async () => {
-    const c = cluster();
-    expect((await put(c, "agent", { apiKey: KEY, wakeMinutes: 15 })).status).toBe(200);
-    for (const change of [{ provider: "chatgpt", apiKey: null }, { provider: "anthropic", model: "m" }, { provider: "openai" }]) {
-      expect((await put(c, "agent", change)).body.agent).toMatchObject({ provider: change.provider, wakeMinutes: 15 });
-    }
-    expect((await put(c, "agent", { provider: "chatgpt", wakeMinutes: 5 })).body.agent.wakeMinutes).toBe(5);
   });
 });
 
@@ -752,8 +748,8 @@ describe("the limit of the plan", () => {
     ["a stream that fails later", () => stream(...text("msg_1", "I will"), failed("subscription_sharing_usage_limit_exceeded", "Usage limit exceeded."))],
   ];
 
-  it.each(limits)("shows as %s; without a backup nothing is asked of OpenAI until the rest is over", async (_, answer) => {
-    const c = await onPlan({ agentRetry: AT_ONCE });
+  it.each(limits)("shows as %s; without another model nothing is asked of OpenAI until the rest is over", async (_, answer) => {
+    const c = await onPlan({ agentPausesMs: THREE_ROUNDS });
     openai.answers.push(answer());
     await c.api("alice", "POST", "/api/sessions", { text: "please" });
     await vi.waitFor(async () => expect(await runs(c)).toHaveLength(3));
@@ -770,9 +766,9 @@ describe("the limit of the plan", () => {
     expect(await access(c)).toBe("access-token-2");
   });
 
-  it("sends the next attempt to the backup, and the runs after it, until the rest is over", async () => {
-    const c = await onPlan({ agentRetry: AT_ONCE });
-    await put(c, "agentBackup", backup);
+  it("sends the next attempt to the next model, and the runs after it, until the rest is over", async () => {
+    const c = await onPlan({ agentPausesMs: THREE_ROUNDS });
+    await addModel(c, other);
     openai.answers.push(limitReached(), says("Done."));
     answersFor(plain(), plain());
     const ask = async () => {
@@ -787,9 +783,9 @@ describe("the limit of the plan", () => {
     expect(await ask()).toEqual(["chatgpt", "openai", "openai", "chatgpt"]);
   });
 
-  it("leaves the backup all of its attempts, the first of them at once", async () => {
-    const c = await onPlan({ agentRetry: { pausesMs: [1, 1], roundPauseMs: 1e9 } });
-    await put(c, "agentBackup", backup);
+  it("leaves the next model all of its attempts, the first of them at once", async () => {
+    const c = await onPlan({ agentPausesMs: THREE_ROUNDS });
+    await addModel(c, other);
     openai.answers.push(limitReached());
     answersFor(down(), down(), down());
     await c.api("alice", "POST", "/api/sessions", { text: "please" });
@@ -799,9 +795,9 @@ describe("the limit of the plan", () => {
     expect((await c.api("bob", "GET", "/api/agent/status")).body.failing.nextAttemptAt).toBeGreaterThan(Date.now() + 1e8);
   });
 
-  it("makes no pause before the backup, nor while the plan is left alone", async () => {
-    const c = await onPlan({ agentRetry: NEVER });
-    await put(c, "agentBackup", backup);
+  it("makes no pause before the next model, nor while the plan is left alone", async () => {
+    const c = await onPlan({ agentPausesMs: NEVER });
+    await addModel(c, other);
     openai.answers.push(limitReached());
     answersFor(plain(), down());
     await c.api("alice", "POST", "/api/sessions", { text: "please" });
@@ -810,35 +806,33 @@ describe("the limit of the plan", () => {
     await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ provider: "openai", error: "down" }));
   });
 
-  it("reached during a pause of a plan that is the backup: it goes on with the main provider", async () => {
-    const c = cluster({ agentRetry: { pausesMs: [100, 1], roundPauseMs: 1e9 } });
-    await put(c, "agent", backup);
-    await put(c, "agentBackup", { provider: "chatgpt" });
-    await signIn(c);
-    answersFor(down(), down(), down(), plain());
+  it("reached during a pause: it goes on with the next model", async () => {
+    const c = await onPlan({ agentPausesMs: [100, 1e9] });
+    await addModel(c, other);
     openai.next.push({ url: RESPONSES, answer: async () => (setTimeout(() => c.slaim.chatgpt.leaveAlone(c.slaim.chatgpt.view().since, "The limit was reached."), 20), down()) });
+    answersFor(down(), plain());
     await c.api("alice", "POST", "/api/sessions", { text: "please" });
     await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ summary: "Done." }));
-    expect((await runs(c)).map((r) => r.provider)).toEqual(["openai", "chatgpt", "openai", "openai", "openai"]);
+    expect((await runs(c)).map((r) => r.provider)).toEqual(["openai", "openai", "chatgpt"]);
   });
 
-  it("of a plan that is the backup starts the round over with the main provider", async () => {
-    const c = cluster({ agentRetry: AT_ONCE });
-    await put(c, "agent", backup);
-    await put(c, "agentBackup", { provider: "chatgpt" });
+  it("of a plan that is the last model ends the round, and those after it end with the model before", async () => {
+    const c = cluster({ agentPausesMs: THREE_ROUNDS });
+    await addModel(c, other);
+    await addModel(c, { provider: "chatgpt" });
     await signIn(c);
     answersFor(down(), down(), down());
     openai.answers.push(limitReached());
     await c.api("alice", "POST", "/api/sessions", { text: "please" });
-    await vi.waitFor(async () => expect(await runs(c)).toHaveLength(4));
+    await vi.waitFor(async () => expect((await runs(c)).filter((r) => r.finishedAt)).toHaveLength(4));
     await c.slaim.policy.idle();
-    expect((await runs(c)).map((r) => r.provider)).toEqual(["chatgpt", "openai", "openai", "openai"]);
+    expect((await runs(c)).map((r) => r.provider)).toEqual(["openai", "openai", "chatgpt", "openai"]);
     expect((await c.api("bob", "GET", "/api/agent/status")).body.failing.nextAttemptAt).toBeGreaterThan(Date.now() + 1e8);
   });
 
-  it("is not the only reason to turn to the backup: a session that OpenAI has ended is another", async () => {
-    const c = await onPlan({ agentRetry: AT_ONCE });
-    await put(c, "agentBackup", backup);
+  it("is not the only reason to turn to the next model: a session that OpenAI has ended is another", async () => {
+    const c = await onPlan({ agentPausesMs: THREE_ROUNDS });
+    await addModel(c, other);
     openai.disconnect();
     pass(HOUR);
     answersFor(plain());
@@ -879,7 +873,7 @@ describe("the limit of the plan", () => {
 
   it("holds for runs also while a test is under way", async () => {
     const c = await onPlan();
-    await put(c, "agentBackup", backup);
+    await addModel(c, other);
     openai.answers.push(limitReached());
     await test(c);
     let answer!: (r: Response) => void;
@@ -946,12 +940,12 @@ describe("the limit of the plan", () => {
   ];
 
   it.each(refusals)("is not the only reason to leave it alone: %s is another, asked about once per rest", async (_, answer, reason) => {
-    const c = await onPlan({ agentRetry: { pausesMs: [1, 1], roundPauseMs: 20 } });
+    const c = await onPlan({ agentPausesMs: [5] });
     openai.answers.push(answer(), answer());
     await c.api("alice", "POST", "/api/sessions", { text: "please" });
     for (const asked of [1, 2]) {
       const before = (await runs(c)).length;
-      await vi.waitFor(async () => expect((await runs(c)).length).toBeGreaterThan(before + 9)); // three rounds
+      await vi.waitFor(async () => expect((await runs(c)).length).toBeGreaterThan(before + 9));
       expect(openai.to(RESPONSES)).toHaveLength(asked);
       expect((await view(c)).restReason).toMatch(reason);
       expect((await runs(c))[0].error).toContain((await view(c)).restReason);
@@ -962,9 +956,9 @@ describe("the limit of the plan", () => {
     expect((await view(c)).restsUntil).toBeNull();
   });
 
-  it.each(refusals)("leaves the work to the backup after %s", async (_, answer, reason) => {
-    const c = await onPlan({ agentRetry: AT_ONCE });
-    await put(c, "agentBackup", backup);
+  it.each(refusals)("leaves the work to the next model after %s", async (_, answer, reason) => {
+    const c = await onPlan({ agentPausesMs: THREE_ROUNDS });
+    await addModel(c, other);
     openai.answers.push(answer());
     answersFor(plain(), plain());
     for (const text of ["please", "once more"]) {
