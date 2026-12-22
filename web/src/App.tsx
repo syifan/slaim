@@ -16,6 +16,7 @@ import { Cluster } from "./pages/Cluster.tsx";
 import { Docs } from "./pages/Docs.tsx";
 import { JobDetail } from "./pages/JobDetail.tsx";
 import { Jobs } from "./pages/Jobs.tsx";
+import { Join } from "./pages/Join.tsx";
 import { Login } from "./pages/Login.tsx";
 import { MachineDetail } from "./pages/MachineDetail.tsx";
 import { Machines } from "./pages/Machines.tsx";
@@ -38,6 +39,7 @@ function Pages({ me, info }: { me: User; info: Info }) {
         <Route path="/jobs/:id">{({ id }) => <JobDetail key={id} id={id} me={me} />}</Route>
         <Route path="/machines"><Machines me={me} /></Route>
         <Route path="/machines/:name">{({ name }) => <MachineDetail key={name} name={name} me={me} />}</Route>
+        <Route path="/join/:code">{({ code }) => <Join key={code} code={code} me={me} />}</Route>
         <Route path="/agent"><Agent me={me} agentEnabled={info.agentEnabled} /></Route>
         <Route path="/agent/runs/:id">{({ id }) => <AgentRunPage key={id} id={id} />}</Route>
         <Route path="/agent/sessions/:id">{({ id }) => <SessionDetail key={id} id={id} me={me} agentEnabled={info.agentEnabled} />}</Route>

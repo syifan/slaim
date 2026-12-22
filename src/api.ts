@@ -5,8 +5,10 @@ import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import type { LanguageModel } from "ai";
 import { z } from "zod";
@@ -16,7 +18,7 @@ import { JOB_FILTER_STATES, SESSION_STATES, TASK_STATES, UNFINISHED_STATES, cont
 import { targetOf, usageInput, type Dispatcher } from "./dispatcher.ts";
 import type { Executor } from "./executor/types.ts";
 import { instructions } from "./instructions.ts";
-import { joinScript } from "./join.ts";
+import { HOST_KEY, JoinRequests, fingerprint as hostKeyFingerprint, joinScript, type JoinRequest, type JoinRequestView } from "./join.ts";
 import type { Monitor } from "./monitor.ts";
 import type { PolicyEngine } from "./policy/engine.ts";
 import { cancelJob, emitRequeued } from "./policy/events.ts";
@@ -111,9 +113,10 @@ function newTasks(tasks: z.infer<typeof taskSchema>[], defaults: z.infer<typeof 
 }
 
 const machineSchema = z.strictObject({
-  // Names stand in addresses, where "." and ".." mean something else.
-  name: z.string().regex(/^[\w.-]+$/).refine((n) => n !== "." && n !== "..", { message: 'must not be "." or ".."' }),
-  host: z.string().regex(/^[\w.:-]+$/).optional(),
+  // Names stand in addresses, where "." and ".." mean something else. Neither a name, which is the default
+  // host, nor a host starts with "-": ssh would take it for an option.
+  name: z.string().regex(/^[\w.][\w.-]*$/).refine((n) => n !== "." && n !== "..", { message: 'must not be "." or ".."' }),
+  host: z.string().regex(/^[\w.:][\w.:-]*$/).optional(),
   port: z.number().int().positive().optional(),
   sshUser: sshUserSchema.optional(),
   workDir: workDirSchema.optional(),
@@ -241,7 +244,28 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   const app = new Hono<Env>();
   const inputDir = (job: Job) => join(ctx.dataDir, jobDir(job), "inputs");
   const stagingDir = join(ctx.dataDir, "staging");
-  const joinCommand = `curl -fsSL ${config.publicUrl}/join.sh | sudo sh`;
+  const joinRequests = new JoinRequests();
+
+  /** A machine to register, with the SSH defaults of the moment for what is not given. */
+  const newMachine = (m: z.infer<typeof machineSchema>): Parameters<Store["addMachine"]>[0] => {
+    const defaults = settings.get("ssh");
+    return {
+      name: m.name,
+      host: m.host ?? m.name,
+      port: m.port ?? null,
+      sshUser: m.sshUser ?? defaults.user,
+      workDir: m.workDir ?? defaults.workDir,
+      labels: m.labels,
+      capCores: m.capCores ?? null,
+      capMemoryMb: m.capMemoryMb ?? null,
+      capGpus: m.capGpus ?? null,
+    };
+  };
+  /** To be called when a machine was added or probed: it may be ready now. */
+  const machinesChanged = () => {
+    monitor.announceMachines();
+    dispatcher.schedule();
+  };
 
   app.onError((e, c) => {
     if (e instanceof HTTPException) return c.json({ error: e.message }, e.status);
@@ -253,7 +277,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   // ---- public
 
   app.get("/llms.txt", (c) => c.text(instructions(config.publicUrl)));
-  app.get("/join.sh", (c) => c.text(joinScript(settings.get("ssh").user, ctx.headPublicKey)));
+  app.get("/join.sh", (c) => c.text(joinScript(config.publicUrl, settings.get("ssh").user, ctx.headPublicKey)));
   app.get("/api/info", (c) => c.json({ devMode: config.auth.devMode, agentEnabled: policy.enabled }));
 
   app.post("/api/auth/dev-login", async (c) => {
@@ -278,6 +302,36 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const file = join(inputDir(job), relativePath(c, "/inputs/"));
     if (!(await stat(file).catch(() => null))?.isFile()) throw new HTTPException(404, { message: "no such input file" });
     return download(createReadStream(file));
+  });
+
+  /**
+   * Machine side of the join command (join.ts), without a login: a machine
+   * asks to join, and later how that went. The answers are plain text, for
+   * the person at the machine. Until an admin approves, the head does not
+   * connect to the machine. It never says what it knew of its name or address.
+   */
+  app.post("/api/join", bodyLimit({ maxSize: 4096 }), async (c) => {
+    const body = await c.req.parseBody();
+    const field = (name: string) => (typeof body[name] === "string" ? body[name] : "");
+    const [, host = "", port] = field("address").match(/^([^:]+)(?::(\d{1,5}))?$/) ?? [];
+    const asked = machineSchema.safeParse({ name: field("name"), host, port: port && Number(port) });
+    if (!asked.success) {
+      return c.text(
+        `slaim takes no machine named "${field("name")}" at "${field("address")}": both have letters, digits, ".", "_" and "-" only, with no "-" in front, and the address may end in ":PORT". ` +
+          "To choose others, end the command with: sudo sh -s -- --name NAME --address HOST[:PORT]",
+        400,
+      );
+    }
+    const hostKey = field("hostKey");
+    if (!HOST_KEY.test(hostKey)) return c.text("The machine did not send a valid ed25519 host key.", 400);
+    // Without a port, ssh could take one from the head's configuration, which the admin would not see.
+    return c.text(joinRequests.add({ name: asked.data.name, host, port: asked.data.port ?? 22, hostKey }).code, 201);
+  });
+  app.get("/api/join/:code", (c) => {
+    const r = joinRequests.get(c.req.param("code"));
+    if (!r) return c.text("The link has expired, or the head was restarted meanwhile. Run the join command again for a new link.", 404);
+    // A machine that cannot be used is not a 502 or 504, whose text Cloudflare, for one, replaces by a page of its own.
+    return c.text(r.outcome ?? "Waiting for an admin.", ({ waiting: 202, checking: 202, joined: 200, failed: 422, refused: 403 } as const)[r.state]);
   });
 
   // ---- everything else under /api needs a user token
@@ -764,10 +818,99 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     return c.json({ ok: true });
   });
 
-  /** What an admin needs to add a machine; `sshUser` and `workDir` are the defaults a new machine gets. */
+  /**
+   * What an admin needs to add a machine. With `command` it asks to join;
+   * `accountCommand` leaves its registration to the admin. `sshUser` and
+   * `workDir` are the defaults a new machine gets.
+   */
   app.get("/api/admin/join", (c) => {
     const { user, workDir } = settings.get("ssh");
-    return c.json({ publicKey: ctx.headPublicKey, sshUser: user, workDir, command: joinCommand });
+    const command = `curl -fsSL ${config.publicUrl}/join.sh | sudo sh`;
+    return c.json({ publicKey: ctx.headPublicKey, sshUser: user, workDir, command, accountCommand: `${command} -s -- --account-only` });
+  });
+
+  const joinRequest = (c: Context) => {
+    const r = joinRequests.get(c.req.param("code") ?? "");
+    if (!r) throw new HTTPException(404, { message: "this link is unknown or has expired" });
+    return r;
+  };
+  const addressOf = ({ host, port }: Pick<Machine, "host" | "port">) => `${host.toLowerCase()}:${port ?? 22}`;
+  /** Where approving a request leads as things are now: to a new machine, to the one of this name and address, or nowhere because of a conflict. */
+  const placeOf = (r: JoinRequest) => {
+    const named = store.getMachine(r.name);
+    // By hand, several machines can be registered at one address.
+    const other = store.listMachines().find((m) => m.name !== r.name && addressOf(m) === addressOf(r));
+    let conflict: string | null = null;
+    if (named && addressOf(named) !== addressOf(r)) {
+      conflict = `Another machine named ${r.name} is registered, at ${addressOf(named)}. Remove that one first, or run the join command with another name: sudo sh -s -- --name NAME`;
+    } else if (other) {
+      conflict = `The machine at ${addressOf(r)} is registered already, as ${other.name}. To let it join as ${r.name}, remove ${other.name} first.`;
+    }
+    const machine = named ?? newMachine({ name: r.name, host: r.host, port: r.port, labels: [] });
+    return { registered: named?.id, target: targetOf(machine), conflict, machine };
+  };
+  const joinView = (r: JoinRequest): JoinRequestView => {
+    const { registered, conflict } = placeOf(r);
+    return { name: r.name, address: addressOf(r), fingerprint: hostKeyFingerprint(r.hostKey), state: r.state, outcome: r.outcome, reason: r.reason, registered: registered !== undefined, conflict };
+  };
+  /** Only a request that nobody has answered yet can be answered. */
+  const unanswered = (c: Context) => {
+    const r = joinRequest(c);
+    if (r.state !== "waiting") throw new HTTPException(409, { message: "this request has been answered already" });
+    return r;
+  };
+
+  app.get("/api/admin/join-requests/:code", (c) => c.json(joinView(joinRequest(c))));
+  app.post("/api/admin/join-requests/:code/refuse", (c) => {
+    const r = unanswered(c);
+    r.state = "refused";
+    r.outcome = "An admin refused to add this machine.";
+    return c.json(joinView(r));
+  });
+  /**
+   * Probes the machine, accepting only the host key it reported. If slaim can
+   * use it, that key is trusted from then on and the machine is registered
+   * and ready; one that is registered already keeps its labels, limits and
+   * note. If not, nothing changes and the request has failed.
+   */
+  app.post("/api/admin/join-requests/:code/approve", async (c) => {
+    const r = unanswered(c);
+    const { machine: m, ...place } = placeOf(r);
+    if (place.conflict) throw new HTTPException(409, { message: place.conflict });
+    r.state = "checking";
+    try {
+      const seen = await monitor.look(place.target, r.hostKey);
+      if (seen.failure !== null) {
+        r.state = "failed";
+        r.outcome = "slaim cannot use this machine, so nothing was changed.";
+        r.reason = seen.failure;
+        return c.json(joinView(r));
+      }
+      const { machine: _, ...now } = placeOf(r);
+      if (!isDeepStrictEqual(now, place)) {
+        throw new HTTPException(409, { message: `what is registered as ${r.name} or at ${addressOf(r)} was changed meanwhile: look at the request again` });
+      }
+      store.transaction(() => {
+        const key = hostKeyFingerprint(r.hostKey);
+        const user = c.get("user").login;
+        if (place.registered === undefined) {
+          store.addMachine(m);
+          store.addAudit(user, `machines.${r.name}`, "(not registered)", `${addressOf(r)}, host key ${key}`);
+        } else {
+          store.addAudit(user, `machines.${r.name}.hostKey`, "(replaced)", key);
+        }
+        store.updateMachine(r.name, seen.found);
+        executor.trustHostKey(r, r.hostKey); // last: if it fails, nothing is registered, and the other way round
+      });
+      // What was sent to it before, and failed, no longer counts.
+      if (place.registered !== undefined) monitor.forget({ id: place.registered });
+      r.state = "joined";
+      r.outcome = `This machine is registered as ${r.name}, and slaim can use it.`;
+    } finally {
+      if (r.state === "checking") r.state = "waiting";
+    }
+    machinesChanged();
+    return c.json(joinView(r));
   });
 
   const machine = (c: Context) => {
@@ -784,27 +927,14 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.post("/api/admin/machines", async (c) => {
     const m = parse(machineSchema, await json(c));
     if (store.getMachine(m.name)) throw new HTTPException(409, { message: `machine ${m.name} exists` });
-    const defaults = settings.get("ssh");
-    store.addMachine({
-      name: m.name,
-      host: m.host ?? m.name,
-      port: m.port ?? null,
-      sshUser: m.sshUser ?? defaults.user,
-      workDir: m.workDir ?? defaults.workDir,
-      labels: m.labels,
-      capCores: m.capCores ?? null,
-      capMemoryMb: m.capMemoryMb ?? null,
-      capGpus: m.capGpus ?? null,
-    });
+    store.addMachine(newMachine(m));
     const probed = await probe(store.getMachine(m.name)!);
-    monitor.announceMachines();
-    dispatcher.schedule();
+    machinesChanged();
     return c.json(machineView(probed), 201);
   });
   app.post("/api/admin/machines/:name/probe", async (c) => {
     const probed = await probe(machine(c));
-    monitor.announceMachines();
-    dispatcher.schedule();
+    machinesChanged();
     return c.json(machineView(probed));
   });
   /**
@@ -815,8 +945,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.post("/api/admin/machines/:name/drain", async (c) => {
     const { draining } = parse(z.object({ draining: z.boolean().default(true) }), await json(c).catch(() => ({})));
     store.updateMachine(machine(c).name, { draining });
-    monitor.announceMachines();
-    dispatcher.schedule();
+    machinesChanged();
     return c.json(machineView(machine(c)));
   });
   /** What the policy agent and everybody should know about the machine, in plain words; may be empty. */

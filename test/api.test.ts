@@ -218,6 +218,7 @@ describe("admin and public pages", () => {
       sshUser: "slaim",
       workDir: "slaim",
       command: "curl -fsSL http://head.test/join.sh | sudo sh",
+      accountCommand: "curl -fsSL http://head.test/join.sh | sudo sh -s -- --account-only",
     });
     const script = (await c.api(null, "GET", "/join.sh")).body;
     expect(script).toContain("account='slaim'");
@@ -282,6 +283,9 @@ describe("admin and public pages", () => {
     expect((await c.api("alice", "GET", "/api/params")).body.slowStartTasks).toBe(5);
     expect((await c.api("admin", "PUT", "/api/admin/params", { memoryMargin: 0.5 })).status).toBe(400);
     expect((await c.api("admin", "POST", "/api/admin/machines", { name: "bad name!" })).status).toBe(400);
+    // ssh would take it for an option.
+    expect((await c.api("admin", "POST", "/api/admin/machines", { name: "m1", host: "-Econfig.json" })).status).toBe(400);
+    expect((await c.api("admin", "POST", "/api/admin/machines", { name: "-Econfig.json" })).status).toBe(400); // its host too
   });
 
   it("refuses the machine names . and .., which an address would swallow, and takes others with dots", async () => {

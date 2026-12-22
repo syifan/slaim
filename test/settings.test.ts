@@ -1,12 +1,20 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it, vi } from "vitest";
 import { SshExecutor } from "../src/executor/ssh.ts";
 import { agentModel, testModel } from "../src/policy/model.ts";
 import { redactor } from "../src/policy/redact.ts";
-import { dir, job, testCluster } from "./helpers.ts";
+import { dir, job, tempDir, testCluster } from "./helpers.ts";
 
 const SETTINGS = "/api/admin/settings";
 const KEY = "sk-test-0123456789abcd";
+
+/** Shows the command lines it would run. */
+class ShownExecutor extends SshExecutor {
+  line = (host: string, port: number | null = null, newHostKey?: string) => this.argv({ host, port, user: "slaim", workDir: "slaim", newHostKey });
+}
 
 const answer = {
   content: [{ type: "text" as const, text: "OK" }],
@@ -398,13 +406,100 @@ describe("settings that apply while the head runs", () => {
 
   it("adds the extra ssh arguments of the moment to every ssh command", () => {
     let extraArgs = ["-v"];
-    class Shown extends SshExecutor {
-      line = () => this.argv({ host: "m1", port: null, user: "slaim", workDir: "slaim" }).join(" ");
-    }
-    const executor = new Shown({ keyPath: "/dev/null", extraArgs: () => extraArgs });
-    expect(executor.line()).toContain(" -v -l slaim m1 sh");
+    const executor = new ShownExecutor({ keyPath: "/dev/null", hostKeysDir: tempDir(), extraArgs: () => extraArgs });
+    expect(executor.line("m1").join(" ")).toContain(" -v -l slaim m1 sh");
     extraArgs = ["-o", "ProxyJump=gate"];
-    expect(executor.line()).toContain(" -o ProxyJump=gate -l slaim m1 sh");
+    expect(executor.line("m1").join(" ")).toContain(" -o ProxyJump=gate -l slaim m1 sh");
+  });
+
+  it("accepts only the trusted host key of an address that has one, whatever the extra arguments say", () => {
+    const hostKeysDir = join(tempDir(), "a dir with 100%");
+    let extraArgs: string[] = [];
+    const executor = new ShownExecutor({ keyPath: "/dev/null", hostKeysDir, extraArgs: () => extraArgs });
+    /** What the real ssh makes of such an option. */
+    const option = (name: string, ...target: Parameters<ShownExecutor["line"]>) => {
+      const [command, ...args] = executor.line(...target);
+      const lines = execFileSync(command!, ["-G", "-F", "/dev/null", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\n");
+      return lines.find((l) => l.startsWith(`${name} `))?.slice(name.length + 1);
+    };
+    const usual = option("userknownhostsfile", "m1");
+    expect(usual).toContain(".ssh/known_hosts");
+
+    executor.trustHostKey({ host: "m1", port: null }, "ssh-ed25519 OLD");
+    executor.trustHostKey({ host: "m1", port: 2222 }, "ssh-ed25519 OTHER");
+    executor.trustHostKey({ host: "M1", port: 22 }, "ssh-ed25519 NEW");
+    expect(readFileSync(join(hostKeysDir, "m1:22"), "utf8")).toBe("* ssh-ed25519 NEW\n");
+    expect(statSync(hostKeysDir).mode & 0o777).toBe(0o700);
+    expect(option("userknownhostsfile", "m1")).toBe(join(hostKeysDir, "m1:22"));
+    expect(option("userknownhostsfile", "m1", 2222)).toBe(join(hostKeysDir, "m1:2222"));
+    expect(option("hostkeyalgorithms", "m1")).toBe("ssh-ed25519");
+    expect(option("controlmaster", "m1")).toBe("auto");
+    expect(option("userknownhostsfile", "m2")).toBe(usual);
+    expect(option("hostkeyalgorithms", "m2")).toContain(",");
+
+    expect(option("stricthostkeychecking", "m1")).toBe("true");
+    expect(option("updatehostkeys", "m1")).toBe("false");
+    expect(option("verifyhostkeydns", "m1")).toBe("false");
+    expect(option("stricthostkeychecking", "m2")).toBe("accept-new");
+    expect(option("globalknownhostsfile", "m1")).toBe("/dev/null");
+
+    // While a new key is checked, over a connection of its own.
+    expect(option("userknownhostsfile", "m1", null, join(hostKeysDir, "m1:2222"))).toBe(join(hostKeysDir, "m1:2222"));
+    expect(option("controlpath", "m1", null, join(hostKeysDir, "m1:2222")) ?? "none").toBe("none");
+
+    const names = ["userknownhostsfile", "stricthostkeychecking", "hostkeyalgorithms", "globalknownhostsfile", "updatehostkeys", "verifyhostkeydns", "controlpath"];
+    const options = (...target: Parameters<ShownExecutor["line"]>) => names.map((name) => option(name, ...target));
+    const pinned = options("m1");
+    const checked = options("m1", null, join(hostKeysDir, "m1:22"));
+    extraArgs = [
+      "UserKnownHostsFile=/dev/null", "StrictHostKeyChecking=no", "HostKeyAlgorithms=ecdsa-sha2-nistp256", "GlobalKnownHostsFile=/x",
+      "UpdateHostKeys=yes", "VerifyHostKeyDNS=yes", "ControlPath=/x",
+    ].flatMap((o) => ["-o", o]);
+    extraArgs.push("-S", "/x"); // wins over any ControlPath
+    expect(options("m1")).toEqual(pinned);
+    expect(options("m1", null, join(hostKeysDir, "m1:22"))).toEqual(checked);
+    expect(option("userknownhostsfile", "m2")).toBe("/dev/null");
+    expect(option("controlpath", "m2")).toBe("/x");
+  });
+
+  it("fails rather than trust any host key when the one on record cannot be read", () => {
+    const hostKeysDir = tempDir();
+    mkdirSync(join(hostKeysDir, "m1:22"));
+    const executor = new ShownExecutor({ keyPath: "/dev/null", hostKeysDir });
+    expect(() => executor.line("m1")).toThrow(/EISDIR/);
+  });
+
+  it("shares a connection only among commands with the same host key on record, and closes them all at the end", async () => {
+    const log = join(tempDir(), "log");
+    /** Notes the control path and the command of each ssh, and runs none. */
+    class LoggedExecutor extends SshExecutor {
+      protected override argv(...args: Parameters<SshExecutor["argv"]>): string[] {
+        const line = super.argv(...args);
+        const path = line.includes("-S") ? line[line.lastIndexOf("-S") + 1] : line.find((a) => a.startsWith("ControlPath="))!.slice("ControlPath=".length);
+        return ["sh", "-c", 'echo "$0" >> "$1"', `${line.includes("-O") ? "close" : "run"} ${path}`, log];
+      }
+    }
+    const executor = new LoggedExecutor({ keyPath: "/dev/null", hostKeysDir: tempDir() });
+    const target = { host: "m1", port: null, user: "slaim", workDir: "slaim" };
+    const probe = (hostKey?: string) => executor.probe(target, hostKey).catch(() => {}); // there is no answer
+    await probe();
+    for (const key of ["ssh-ed25519 A", "ssh-ed25519 B", "ssh-ed25519 A"]) {
+      executor.trustHostKey(target, key);
+      await probe();
+    }
+    await probe("ssh-ed25519 C");
+    const ran = readFileSync(log, "utf8").trim().split("\n").map((l) => l.replace("run ", ""));
+    expect(ran).toHaveLength(5);
+    expect(ran[3]).toBe(ran[1]);
+    expect(ran[4]).toBe("none");
+    const shared = [...new Set(ran.slice(0, 4))];
+    expect(shared).toHaveLength(3);
+    // %C becomes 40 characters, and ssh adds 17 while it opens a connection; macOS allows 103.
+    for (const path of shared) expect(path.replace("%C", "C".repeat(40)).length + 17).toBeLessThan(104);
+
+    writeFileSync(log, "");
+    await executor.close();
+    expect(readFileSync(log, "utf8").trim().split("\n").sort()).toEqual(shared.map((p) => `close ${p}`).sort());
   });
 });
 

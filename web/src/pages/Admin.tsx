@@ -338,7 +338,7 @@ function SshDefaults() {
 function AuditLog() {
   const entries = useApiQuery<AuditEntry[]>(AUDIT, { poll: POLL.slow });
   return (
-    <Section title="Audit log" hint="Changes admins made to the scheduler parameters, to the policy agent's model settings, to the monitor and SSH defaults, to the global note, and to a machine's SSH settings and note, newest first, with notes as they were written. Changes of users are not recorded here, nor the policy agent's: those are in its runs.">
+    <Section title="Audit log" hint="Changes admins made to the scheduler parameters, to the policy agent's model settings, to the monitor and SSH defaults, to the global note, and to a machine's SSH settings and note, and the machines they let join, newest first, with notes as they were written. Changes of users are not recorded here, nor the policy agent's: those are in its runs.">
       <DataTable
         rows={entries.data}
         error={entries.error} updatedAt={entries.dataUpdatedAt}

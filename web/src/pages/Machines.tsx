@@ -49,32 +49,42 @@ function AddMachine() {
   return (
     <Section title="Add a machine">
       <Text size="sm">
-        1. On the new machine, run this with sudo. It creates the <b>{join.data?.sshUser ?? "service"}</b> account and installs the head's SSH key (on macOS, also turn on Remote
-        Login).
+        Run this on the new machine. It creates the <b>{join.data?.sshUser ?? "service"}</b> account, installs the head's SSH key and shows a link: open it on any device and
+        approve, and the machine appears here. On macOS, turn on Remote Login first.
       </Text>
       {join.data && <CopyBlock value={join.data.command} label="Copy command" />}
-      {join.data && (
-        <details>
-          <Text component="summary" size="sm" c="dimmed" style={{ cursor: "pointer" }}>Head's public key</Text>
-          <Stack mt="xs"><CopyBlock value={join.data.publicKey} label="Copy key" /></Stack>
-        </details>
-      )}
-      <Text size="sm">2. Register it. The head probes it over SSH; leave the limits empty to use the whole machine.</Text>
-      <form onSubmit={(e) => (e.preventDefault(), add.mutate(undefined, { onSuccess: () => setForm(BLANK) }))}>
-        <Stack gap="sm" align="flex-start">
-          <SimpleGrid cols={{ base: 1, xs: 2, md: 4 }} spacing="sm" w="100%">
-            {field("name", "Name")}
-            {field("host", "Address", "defaults to the name")}
-            {field("sshUser", "SSH user", join.data?.sshUser)}
-            {field("workDir", "Work directory", join.data?.workDir)}
-            {field("labels", "Labels", "comma separated")}
-            {field("capCores", "Max cores", "all", true)}
-            {field("capMemoryGb", "Max memory (GB)", "all", true)}
-            {field("capGpus", "Max GPUs", "all", true)}
-          </SimpleGrid>
-          <Button type="submit" disabled={!form.name.trim()} loading={add.isPending}>Add and probe</Button>
+      <details>
+        <Text component="summary" size="sm" c="dimmed" style={{ cursor: "pointer" }}>Add it by hand, e.g. with labels or limits</Text>
+        <Stack gap="sm" mt="xs">
+          <Text size="sm">
+            1. On the new machine, run this with sudo. It creates the <b>{join.data?.sshUser ?? "service"}</b> account and installs the head's SSH key (on macOS, also turn on Remote
+            Login).
+          </Text>
+          {join.data && <CopyBlock value={join.data.accountCommand} label="Copy command for the account only" />}
+          {join.data && (
+            <details>
+              <Text component="summary" size="sm" c="dimmed" style={{ cursor: "pointer" }}>Head's public key</Text>
+              <Stack mt="xs"><CopyBlock value={join.data.publicKey} label="Copy key" /></Stack>
+            </details>
+          )}
+          <Text size="sm">2. Register it. The head probes it over SSH; leave the limits empty to use the whole machine.</Text>
+          <form onSubmit={(e) => (e.preventDefault(), add.mutate(undefined, { onSuccess: () => setForm(BLANK) }))}>
+            <Stack gap="sm" align="flex-start">
+              <SimpleGrid cols={{ base: 1, xs: 2, md: 4 }} spacing="sm" w="100%">
+                {field("name", "Name")}
+                {field("host", "Address", "defaults to the name")}
+                {field("sshUser", "SSH user", join.data?.sshUser)}
+                {field("workDir", "Work directory", join.data?.workDir)}
+                {field("labels", "Labels", "comma separated")}
+                {field("capCores", "Max cores", "all", true)}
+                {field("capMemoryGb", "Max memory (GB)", "all", true)}
+                {field("capGpus", "Max GPUs", "all", true)}
+              </SimpleGrid>
+              <Button type="submit" disabled={!form.name.trim()} loading={add.isPending}>Add and probe</Button>
+            </Stack>
+          </form>
         </Stack>
-      </form>
+      </details>
     </Section>
   );
 }

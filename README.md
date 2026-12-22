@@ -106,15 +106,43 @@ users that an admin has added can log in; the first admins are named in
 
 ### 4. Workers
 
-On the Machines page, copy the join command and run it on each new machine:
+Run the join command, which the Machines page shows too, on each new machine.
+Its SSH server must be on; on macOS that is Remote Login (System Settings >
+General > Sharing).
 
     curl -fsSL https://<head>/join.sh | sudo sh
 
-It creates the service account (default `slaim`) and installs the head's
-public key. On macOS, also turn on Remote Login (System Settings > General >
-Sharing). Then register the machine on the Machines page: name, address (if it
-differs from the name), labels, and optionally how much of it slaim may use.
-The head probes it and marks it ready.
+It creates the service account (default `slaim`), installs the head's public
+key, shows a link and waits. Open the link on any device, log in as an admin,
+compare the SSH host key with the one in the terminal, and approve. The head
+then connects to the machine and probes it. If slaim can use it, it is
+registered and ready at once; if not, nothing is changed, and the page says
+why. The command says only that it failed, as the reason can tell how a machine
+is registered. Run it again for a new link then. A link works for an hour, and
+not beyond a restart of the head. Stopping the command does not matter: the
+link still works.
+
+The machine joins under its host name up to the first dot, and at its Tailscale
+IPv4 address if it has one, else at its host name. The port is 22, whatever the
+head's `~/.ssh/config` says. To choose others:
+
+    curl -fsSL https://<head>/join.sh | sudo sh -s -- --name m1 --address m1.lab:2222
+
+From then on the head accepts only the SSH host key that the machine reported,
+also if the extra `ssh` arguments switch that check off or name other files. It
+keeps the key in `host_keys/` in its data directory, even when the machine is
+removed. After a machine was installed anew, run the join command there again:
+once approved, the new host key takes the place of the old one, and the machine
+keeps its labels, limits and note. The command sets up the default account only:
+if the machine is registered with an SSH user of its own, create that account
+and authorise the head's public key for it first.
+
+To give a machine labels, or to limit how much of it slaim may use, add it by
+hand. Run the command with `--account-only`, which creates the account and does
+not ask to join, then fill in the form under "Add it by hand" on the Machines
+page. The head trusts the host key that such a machine shows at the first
+connection, unless it has a key on record for the address from an earlier join:
+then only that one is accepted, and only the join command replaces it.
 
 A machine gets the SSH user and work directory that are the defaults at that
 moment (Admin > SSH defaults), unless you give it its own. To change them
@@ -347,6 +375,7 @@ The data directory holds:
 | `config.json` | The file above. |
 | `slaim.db` | The SQLite database: jobs, machines, users, settings. |
 | `id_ed25519`, `id_ed25519.pub` | The head's SSH key pair. |
+| `host_keys/` | The SSH host keys of machines that joined with the join command, one file per address. |
 | `users/<user>/jobs/<job>/inputs/` | The input files uploaded for a job. `<user>` is the GitHub login in lower case. |
 | `staging/` | Uploads in progress. |
 
@@ -368,7 +397,7 @@ The Admin page, for admins only:
 | Policy agent | The global note in plain language; the agent's provider, model, base URL, API key and maximum steps per run; a backup provider. |
 | Monitor | Poll interval (default 10 s), failed polls before a worker is unreachable and its tasks are requeued (3), minutes between probes of a machine in the `error` state (5), minutes a job waits before the agent is told (60). |
 | SSH defaults | SSH user (`slaim`) and work directory (`slaim`, relative to that user's home) of newly added machines, and extra arguments for every `ssh` call. |
-| Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings, monitor settings, SSH defaults, the global note, and a machine's SSH settings and note. Changes of users are not recorded, nor the agent's: its changes of notes are in its runs. |
+| Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings, monitor settings, SSH defaults, the global note, and a machine's SSH settings and note; and which machines were let join. Changes of users are not recorded, nor the agent's: its changes of notes are in its runs. |
 
 The policy agent cannot change these settings, apart from the global note on
 an admin's word.
@@ -407,6 +436,7 @@ Source layout:
 | `src/recurrence.ts` | When a repeating wake-up is due next, in local time. |
 | `src/monitor.ts` | Polls workers, each on its own: finished and lost tasks, memory peaks, load. |
 | `src/executor/` | What the head does on workers: `SshExecutor`, the sh scripts it runs, `FakeExecutor`. |
+| `src/join.ts` | The join command's script, and the machines that ask to join. |
 | `src/policy/` | Event filter, batches and retries, the agent and its tools. |
 | `src/api.ts`, `src/auth.ts` | REST API, GitHub device flow and tokens. |
 | `src/config.ts`, `src/settings.ts` | The start-up config file; the settings admins edit on the website. |

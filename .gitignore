@@ -7,6 +7,7 @@ slaim.config.json
 /config.json
 /slaim.db*
 /id_ed25519*
+/host_keys/
 /users/
 /staging/
 *.log

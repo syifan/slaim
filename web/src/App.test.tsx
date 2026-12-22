@@ -72,6 +72,32 @@ test("without a token the login screen is shown, and a 401 leads back to it", as
   expect(screen.getByRole("button", { name: "Dev login" })).toBeTruthy();
 });
 
+test("who opens the link of a machine that asks to join comes back to it after the GitHub login", async () => {
+  const asked: string[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    asked.push(`${init?.method} ${String(input)}`);
+    switch (asked.at(-1)) {
+      case "GET /api/info":
+        return json({ devMode: false, agentEnabled: true });
+      case "POST /api/auth/device/start":
+        return json({ deviceCode: "d", userCode: "WXYZ-1234", verificationUri: "https://github.com/login/device", interval: 0.01, expiresIn: 900 });
+      case "POST /api/auth/device/poll":
+        return json({ status: "ok", login: "alice", token: "token-alice" });
+      case "GET /api/me":
+        return json({ ...user("alice"), isAdmin: true });
+      case "GET /api/admin/join-requests/ABCD-2345":
+        return json({ name: "m7", address: "m7:22", fingerprint: "SHA256:abc", state: "waiting", outcome: null, reason: null, registered: false, conflict: null });
+      default:
+        return json({ error: "not found" }, 404);
+    }
+  });
+  renderWholeApp(<App />, "/join/ABCD-2345");
+  await userEvent.click(await screen.findByRole("button", { name: "Log in with GitHub" }));
+  expect(await screen.findByRole("button", { name: "Add m7" })).toBeTruthy();
+  // The login alone approves nothing.
+  expect(asked.filter((a) => a.startsWith("POST") && !a.includes("/auth/"))).toEqual([]);
+});
+
 test("whether the policy agent is on is read again now and then: another admin may change it", async () => {
   let agentEnabled = false;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -153,7 +179,7 @@ test("a refusal that arrives after its login is gone opens no dialog for the nex
       case "GET /api/machines":
         return json([machine]);
       case "GET /api/admin/join":
-        return json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", workDir: "slaim", command: "curl | sudo sh" });
+        return json({ publicKey: "ssh-ed25519 AAAA", sshUser: "slaim", workDir: "slaim", command: "curl | sudo sh", accountCommand: "curl | sudo sh -s -- --account-only" });
       case "DELETE /api/admin/machines/marin-1":
         return remove.pending;
       default:
