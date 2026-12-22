@@ -219,7 +219,8 @@ agent is on again.
 **Every task waits for the agent**: it starts only after the agent has put it
 in a machine's queue, however long that takes. Every submission thus costs a
 run of the model, or a share of one, as a run is given all that came since the
-last. When a run starts depends on what happened:
+last (at most 100 events; if more wait, the next run follows at once). When a
+run starts depends on what happened:
 
 | | What happened | The next run starts |
 | --- | --- | --- |

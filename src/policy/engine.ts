@@ -41,9 +41,9 @@ export interface AgentStatus {
  * Decides when the policy agent runs. Events are recorded in the database
  * and wait there until a run that was given them succeeds. How soon one
  * starts a run depends on its `urgency`; a run is given all that wait then,
- * urgent or not. At most one run is in progress; everything that arrives
- * meanwhile joins the next one, also if that is another attempt after a
- * failed one.
+ * urgent or not, up to `BATCH`: if more wait, the next follows at once. At
+ * most one run is in progress; everything that arrives meanwhile joins the
+ * next one, also if that is another attempt after a failed one.
  */
 export class PolicyEngine {
   private running: Promise<void> | null = null;

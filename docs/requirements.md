@@ -329,10 +329,10 @@ only to hardware safety.
   - Not before 10 minutes after the last run began (a setting): tasks that
     ended (succeeded, failed or cancelled), other tasks added to an open job.
 - Events are coalesced: at most one agent run at a time, which is given all
-  that wait, urgent or not; events arriving
-  during a run are batched into the next run. Events that count tasks add
-  up per kind, job and machine while they wait. They wait in the database
-  until a run that was given them succeeds.
+  that wait, urgent or not, up to 100 events; if more wait, the next run
+  follows at once. Events arriving during a run are batched into the next run.
+  Events that count tasks add up per kind, job and machine while they wait.
+  They wait in the database until a run that was given them succeeds.
 - A run has no time limit. A failed one is tried again for ever: three times
   with the main provider, then three times with the backup provider if one is
   set, then after a longer pause from the start. Each attempt learns what

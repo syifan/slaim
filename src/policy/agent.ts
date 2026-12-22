@@ -24,7 +24,8 @@ before it. dequeue takes pending tasks back to the global queue, reorder moves a
 tasks to the front or the end of a queue; running tasks stay where they are. A running task lost
 with its machine is queued again, for you to place anew.
 
-Events wake you, and a run is given all that came since the last one.
+Events wake you, and a run is given those that came since the last one: up to 100, and if more wait
+the next run follows at once.
 You are woken at once by: a new job; a job that its owner held and has started (job_started); a new
 standalone session, a message, the end of a lasting session, a change of the global note or of a
 machine's note, a wake-up you scheduled.
@@ -43,11 +44,12 @@ open job (tasks_queued), but soon if a machine's queue is empty then.
   that stay in the global queue: from there you can still send them anywhere. Judge by the minutes,
   not by how many tasks there are. The state shows how much work each machine has, running and
   pending (minutesOfWork; the tasksWithoutEstimate, of which nothing tells how long they take, are
-  not in it), and how long a task of each job takes (minutesPerTask, null if nothing tells). A task
-  adds to a machine its minutes times the share it needs of the machine's cores, memory or GPUs,
-  whichever is most; enqueue tells how much work the machine then has. The figures are rough, from
-  what the owner said or how long earlier runs took; query_job shows more of a job's tasks. Put
-  tasks of one job on many machines in one enqueue call.
+  not in it), and how long a task of each job takes (minutesPerTask, null if nothing tells). For
+  the machine's cores, its memory and its GPUs, each by itself, the minutes of all these tasks are
+  added up, each task's times the share of it that the task needs; the largest of the three sums is
+  minutesOfWork. Of a running task only what is left counts. enqueue tells how much work the machine
+  then has. The figures are rough, from what the owner said or how long earlier runs took; query_job
+  shows more of a job's tasks. Put tasks of one job on many machines in one enqueue call.
 - Put tasks only where they can run: enqueue refuses a machine that has not the OS, architecture,
   labels or size a job's tasks need, and says why; choose another one then. A job its owner holds
   cannot be enqueued until they start it, which wakes you.

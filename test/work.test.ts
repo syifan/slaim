@@ -76,11 +76,17 @@ describe("how long a task can be expected to take", () => {
     expect(expected(store, task("./sim 1"))).toBe(5);
   });
 
-  it("goes by the program for a command that was too short to be measured", async () => {
+  it("is learnt from a command's last run also if that was too short for its memory to be measured", async () => {
     const { store } = await cluster();
-    ran(store, "./sim 1", 0.01, { peakMemoryMb: 0 });
-    ran(store, "./sim 2", 0.03);
-    expect(expected(store, task("./sim 1"))).toBeCloseTo(0.02);
+    ran(store, "./sim 1", 0.05, { peakMemoryMb: 0 });
+    ran(store, "./sim 2", 300);
+    expect(expected(store, task("./sim 1"))).toBe(0.05);
+    // Of one command the newer run counts, not the measured one.
+    ran(store, "./sim 3", 60);
+    ran(store, "./sim 3", 0.1, { peakMemoryMb: 0 });
+    expect(expected(store, task("./sim 3"))).toBe(0.1);
+    ran(store, "./sim 3", 45);
+    expect(expected(store, task("./sim 3"))).toBe(45);
   });
 
   it("is told for a job by the tasks that would be enqueued next, else by those that wait on machines or run", async () => {

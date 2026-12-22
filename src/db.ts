@@ -122,6 +122,8 @@ CREATE INDEX IF NOT EXISTS tasks_fingerprint ON tasks(fingerprint, finishedAt);
 -- The peaks of exact commands that ran to the end (Store.commandPeaks).
 CREATE INDEX IF NOT EXISTS tasks_completed_command ON tasks(commandKey, finishedAt, jobId, state, peakMemoryMb)
   WHERE state = 'succeeded' AND peakMemoryMb > 0;
+-- How long they took, also those too short for a peak (Store.expected); apart from the above, so that looking for a peak need not pass over many without one.
+CREATE INDEX IF NOT EXISTS tasks_succeeded_command ON tasks(commandKey, finishedAt, startedAt) WHERE state = 'succeeded';
 CREATE TABLE IF NOT EXISTS queue_ends (  -- the lowest and highest positions handed out so far in each machine's queue: new ones go beyond, so none is handed out twice
   machine TEXT PRIMARY KEY,
   first INTEGER NOT NULL DEFAULT 1,
@@ -1585,9 +1587,9 @@ export class Store {
   /**
    * What tells how long a task takes, the first of these that there is: what
    * its owner said, who knows what its arguments mean; the last run of the
-   * exact command that succeeded (and was long enough to be measured, see
-   * COMPLETED); the median of the program's last runs that succeeded, with
-   * whatever arguments and in whichever job. `which` is a condition on tasks.
+   * exact command that succeeded; the median of the program's last runs that
+   * succeeded, with whatever arguments and in whichever job. `which` is a
+   * condition on tasks.
    */
   private expected(which: string, ...args: SQLInputValue[]): Map<number, number | null> {
     // Each program's and command's runs are looked up through an index, as for their memory (see programMemory and commandPeaks).
@@ -1608,8 +1610,8 @@ export class Store {
     return new Map(
       this.all<{ id: number; fingerprint: string; declaredMs: number | null; commandMs: number | null }>(
         `SELECT id, fingerprint, estimateMinutes * 60000 AS declaredMs, CASE WHEN estimateMinutes IS NULL THEN (
-           SELECT finishedAt - startedAt FROM tasks INDEXED BY tasks_completed_command
-           WHERE commandKey = l.commandKey AND ${COMPLETED} AND startedAt IS NOT NULL ORDER BY finishedAt DESC LIMIT 1
+           SELECT finishedAt - startedAt FROM tasks INDEXED BY tasks_succeeded_command
+           WHERE commandKey = l.commandKey AND state = 'succeeded' AND startedAt IS NOT NULL AND finishedAt IS NOT NULL ORDER BY finishedAt DESC LIMIT 1
          ) END AS commandMs
          FROM tasks l WHERE ${which}`,
         ...args,
