@@ -55,7 +55,17 @@ export interface OutputFile {
  * cannot be reached.
  */
 export interface Executor {
-  probe(target: Target): Promise<ProbeResult>;
+  /**
+   * With `hostKey` (`ssh-ed25519 AAAA…`), over a connection of its own and
+   * only if the machine shows this host key; it is not remembered.
+   */
+  probe(target: Target, hostKey?: string): Promise<ProbeResult>;
+  /**
+   * From now on this host key is the only one accepted at the address,
+   * whatever was known before. An address for which this was never called is
+   * trusted at the first connection.
+   */
+  trustHostKey(address: Pick<Target, "host" | "port">, hostKey: string): void;
   /**
    * Starts a task detached from the connection. The start may have to wait
    * for its turn; `stillWanted` is asked right before the command is sent,

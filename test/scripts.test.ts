@@ -17,7 +17,7 @@ import { tempDir } from "./helpers.ts";
 class LocalExecutor extends SshExecutor {
   home = tempDir();
   constructor() {
-    super({ keyPath: "/dev/null" });
+    super({ keyPath: "/dev/null", hostKeysDir: "/dev/null" });
   }
   protected override argv(): string[] {
     return ["perl", "-MPOSIX", "-e", "setsid(); exec @ARGV", "env", `HOME=${this.home}`, "sh"];

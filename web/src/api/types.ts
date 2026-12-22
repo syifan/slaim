@@ -480,7 +480,25 @@ export interface JoinInfo {
   publicKey: string;
   sshUser: string;
   workDir: string;
+  /** Prepares a machine and has it ask to join. */
   command: string;
+  /** Only prepares it, for an admin to register. */
+  accountCommand: string;
+}
+
+/** A machine that asks to join, as an admin sees it. */
+export interface JoinRequest {
+  name: string;
+  /** `host:port`. */
+  address: string;
+  fingerprint: string;
+  state: "waiting" | "checking" | "joined" | "failed" | "refused";
+  /** How it ended, in a sentence; null until then. */
+  outcome: string | null;
+  /** A machine of this name is registered at this address: to approve means to trust this host key in place of the known one. */
+  registered: boolean;
+  /** Why it cannot be approved as things are, or null. */
+  conflict: string | null;
 }
 
 /** A model provider of the policy agent. */

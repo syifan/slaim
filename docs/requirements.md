@@ -344,12 +344,27 @@ only to hardware safety.
 - The head generates an SSH key pair on first start; the admin page shows the
   public key and a one-line join command.
 - The join command, run with sudo on a new machine, creates the service
-  account and installs the head's key. On macOS it reminds the admin to turn
-  on Remote Login.
-- The admin registers the host on the Machines page: hostname or address, SSH
-  user, work directory, optional labels, and optionally how much of the
-  machine slaim may use (e.g. 6 of 8 cores). SSH user and work directory
-  default to the admin console's SSH defaults.
+  account and installs the head's key. It tells the head the machine's name,
+  address and SSH host key, shows a link and waits. There is no secret in the
+  command or the link.
+- An admin opens the link on any device, logs in, sees which machine asks, and
+  approves or refuses. Opening the link or logging in approves nothing. The
+  head connects to the machine only after an approval, and tells nobody but
+  admins whether a name or address is registered.
+- An approved machine is probed, accepting only the host key it reported. If
+  slaim can use it, it is registered with the SSH defaults and ready at once,
+  and that host key is the only one trusted at its address from then on. If
+  not, nothing is changed; the page and the command both say why.
+- A machine that is registered already under the same name and address may join
+  again, e.g. after it was installed anew: its host key is replaced, and its
+  labels, limits and note stay. The same name at another address, or the same
+  address under another name, cannot be approved.
+- Requests to join are kept in memory, for an hour and up to a fixed number.
+- An admin can also register a host by hand on the Machines page, after the
+  join command has only set up the account (`--account-only`): hostname or
+  address, SSH user, work directory, optional labels, and optionally how much
+  of the machine slaim may use (e.g. 6 of 8 cores). SSH user and work
+  directory default to the admin console's SSH defaults.
 - A machine's SSH user and work directory can be changed only while no task
   runs on it (drain it first); the machine is then probed again.
 - The head probes OS, arch, cores, memory, disk, GPUs and required tools, and
@@ -385,6 +400,8 @@ only to hardware safety.
     kept 7 days); its GPUs, disk, system, labels, address and note; its
     queue: pending tasks, the cores they declare, and how long the oldest
     has waited; and, for admins, what can be done with it.
+  - **Join**: where the join command's link leads: which machine asks to join,
+    and an admin's buttons to add or refuse it. Made for a phone.
   - A **Go to** box: a job, a task or a machine by its id or name.
 - A **policy agent log**: every run, with all that is on record about it, and
   whether the agent is failing; the global note; the sessions in force, with a
@@ -398,8 +415,8 @@ only to hardware safety.
   SSH defaults (user and work directory of new machines, extra ssh
   arguments); and an **audit log** of the changes to the scheduler parameters, the
   agent's model settings, the monitor, the SSH defaults, the global note and a
-  machine's SSH settings and note (not of users): who, when,
-  which setting, old and new value (secrets masked).
+  machine's SSH settings and note, and of the machines let join (not of
+  users): who, when, which setting, old and new value (secrets masked).
 
 ## Implementation
 

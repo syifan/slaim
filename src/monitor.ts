@@ -1,6 +1,6 @@
 import { runDir, type Job, type Machine, type Store, type Task } from "./db.ts";
 import { targetOf, type Dispatcher } from "./dispatcher.ts";
-import type { Executor } from "./executor/types.ts";
+import type { Executor, Target } from "./executor/types.ts";
 import type { PolicyEvent } from "./policy/events.ts";
 import { headTimeZone } from "./recurrence.ts";
 
@@ -251,41 +251,37 @@ export class Monitor {
   }
 
   /**
-   * Probes a machine: its hardware and tools, and its load and free memory
-   * at this moment. If the probe succeeds the machine is ready; if not, its
-   * state stays as it was and `error` says what went wrong. Returns null if
-   * the machine was removed, or how it is reached was changed, while the
-   * probe was under way; the result is then dropped, also if a machine of
-   * the same name was registered since.
+   * Looks at a machine, registered or not: its hardware and tools, and its
+   * load and free memory at this moment. Returns what to record of a machine
+   * that is ready, or why slaim cannot use it. For `hostKey` see
+   * `Executor.probe`.
+   */
+  async look(target: Target, hostKey?: string): Promise<{ failure: string } | { failure: null; found: Parameters<Store["updateMachine"]>[1] }> {
+    const measuredAt = Date.now();
+    try {
+      const { os, arch, cores, memoryMb, gpus, load1, freeMemoryMb, freeDiskMb, missingTools } = await this.executor.probe(target, hostKey);
+      if (missingTools.length > 0) return { failure: `missing tools on the machine: ${missingTools.join(", ")}` };
+      return { failure: null, found: { status: "ready", error: null, os, arch, cores, memoryMb, gpus, load1, freeMemoryMb, freeDiskMb, measuredAt } };
+    } catch (e) {
+      return { failure: (e as Error).message };
+    }
+  }
+
+  /**
+   * Probes a registered machine. If the probe succeeds the machine is ready;
+   * if not, its state stays as it was and `error` says what went wrong.
+   * Returns null if the machine was removed, or how it is reached was
+   * changed, while the probe was under way; the result is then dropped, also
+   * if a machine of the same name was registered since.
    */
   async probe(machine: Machine): Promise<Machine | null> {
-    let found;
-    let failure: string | null = null;
     const applies = this.issue(machine);
-    const issuedAt = Date.now();
-    try {
-      found = await this.executor.probe(targetOf(machine));
-      if (found.missingTools.length > 0) failure = `missing tools on the machine: ${found.missingTools.join(", ")}`;
-    } catch (e) {
-      failure = (e as Error).message;
-    }
+    const seen = await this.look(targetOf(machine));
     if (!applies()) return null;
-    if (failure !== null || !found) {
-      this.store.updateMachine(machine.name, { error: failure });
+    if (seen.failure !== null) {
+      this.store.updateMachine(machine.name, { error: seen.failure });
     } else {
-      this.store.updateMachine(machine.name, {
-        status: "ready",
-        error: null,
-        os: found.os,
-        arch: found.arch,
-        cores: found.cores,
-        memoryMb: found.memoryMb,
-        gpus: found.gpus,
-        load1: found.load1,
-        freeMemoryMb: found.freeMemoryMb,
-        freeDiskMb: found.freeDiskMb,
-        measuredAt: issuedAt,
-      });
+      this.store.updateMachine(machine.name, seen.found);
       this.failedPolls.delete(machine.id);
     }
     return this.store.getMachine(machine.name)!;

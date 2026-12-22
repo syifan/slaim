@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
+import { join } from "node:path";
 import { PassThrough, type Readable } from "node:stream";
 import * as scripts from "./scripts.ts";
 import type { Executor, OutputFile, PollResult, ProbeResult, Target, TaskSpec } from "./types.ts";
@@ -8,6 +10,8 @@ import type { Executor, OutputFile, PollResult, ProbeResult, Target, TaskSpec } 
 export interface SshOptions {
   /** Private key of the head. */
   keyPath: string;
+  /** Holds the host keys of machines that joined with the join command, one file per address; made when needed. */
+  hostKeysDir: string;
   /** Extra arguments for every ssh invocation; asked each time, so a change applies to the next command. */
   extraArgs?: () => string[];
   /** Kills a command (other than a file stream) that takes longer. */
@@ -21,6 +25,9 @@ export interface SshOptions {
  */
 const MAX_SESSIONS = { control: 4, stream: 3 };
 type SessionKind = keyof typeof MAX_SESSIONS;
+
+/** `newHostKey`: a file with the only host key to accept on a connection made for this command alone. */
+type Connection = Target & { newHostKey?: string };
 
 interface ScriptResult {
   code: number;
@@ -47,8 +54,21 @@ export class SshExecutor implements Executor {
     mkdirSync(this.controlDir, { recursive: true, mode: 0o700 });
   }
 
+  private hostKeyFile = ({ host, port }: Pick<Target, "host" | "port">): string => join(this.options.hostKeysDir, `${host.toLowerCase()}:${port ?? 22}`);
+
+  private writeHostKey(file: string, hostKey: string): void {
+    mkdirSync(this.options.hostKeysDir, { recursive: true, mode: 0o700 });
+    // For any host name: a file is used for one address only, which ~/.ssh/config may give another name.
+    writeFileSync(file, `* ${hostKey}\n`);
+  }
+
+  trustHostKey(address: Pick<Target, "host" | "port">, hostKey: string): void {
+    this.writeHostKey(this.hostKeyFile(address), hostKey);
+  }
+
   /** The command line that gives a POSIX shell on the target, reading its script from stdin. */
-  protected argv(target: Target, ...sshArgs: string[]): string[] {
+  protected argv(target: Connection, ...sshArgs: string[]): string[] {
+    const hostKeyFile = target.newHostKey ?? this.hostKeyFile(target);
     return [
       "ssh",
       "-o", "BatchMode=yes",
@@ -57,12 +77,15 @@ export class SshExecutor implements Executor {
       // unanswered messages by default), long before a slow command is.
       "-o", "ServerAliveInterval=5",
       "-o", "StrictHostKeyChecking=accept-new",
-      "-o", "ControlMaster=auto",
-      "-o", `ControlPath=${this.controlDir}/%C`,
-      "-o", "ControlPersist=120",
+      ...(target.newHostKey
+        ? ["-o", "ControlPath=none"]
+        : ["-o", "ControlMaster=auto", "-o", `ControlPath=${this.controlDir}/%C`, "-o", "ControlPersist=120"]),
       "-i", this.options.keyPath,
       ...(target.port ? ["-p", String(target.port)] : []),
       ...(this.options.extraArgs?.() ?? []),
+      // After the admins' arguments: ssh takes the first value it is given for an option. The file takes the place
+      // of the account's known_hosts: beside it, an old key of another type there could make ssh ask for that type.
+      ...(existsSync(hostKeyFile) ? ["-o", "HostKeyAlgorithms=ssh-ed25519", "-o", `UserKnownHostsFile="${hostKeyFile.replaceAll("%", "%%")}"`] : []),
       ...sshArgs,
       "-l", target.user,
       target.host,
@@ -71,9 +94,9 @@ export class SshExecutor implements Executor {
   }
 
   /** Waits for a free session of this kind on the host; the result gives it back. */
-  private async acquire(target: Target, kind: SessionKind): Promise<() => void> {
+  private async acquire(target: Connection, kind: SessionKind): Promise<() => void> {
     const host = `${target.user}@${target.host}:${target.port}`;
-    this.targets.set(host, target);
+    if (!target.newHostKey) this.targets.set(host, target); // else nothing is left open
     const key = `${kind} ${host}`;
     let s = this.sessions.get(key);
     if (!s) this.sessions.set(key, (s = { active: 0, waiting: [] }));
@@ -87,7 +110,7 @@ export class SshExecutor implements Executor {
     };
   }
 
-  private spawnShell(target: Target, script: string): ChildProcess {
+  private spawnShell(target: Connection, script: string): ChildProcess {
     const [command, ...args] = this.argv(target);
     const child = spawn(command!, args, { stdio: ["pipe", "pipe", "pipe"] });
     child.stdin!.on("error", () => {}); // the exit status reports a dead connection
@@ -100,9 +123,9 @@ export class SshExecutor implements Executor {
    * `stillWanted` is asked once a session is free: if it says no, nothing
    * runs and the result is null.
    */
-  private async run(target: Target, script: string): Promise<ScriptResult>;
-  private async run(target: Target, script: string, stillWanted: () => boolean): Promise<ScriptResult | null>;
-  private async run(target: Target, script: string, stillWanted = () => true): Promise<ScriptResult | null> {
+  private async run(target: Connection, script: string): Promise<ScriptResult>;
+  private async run(target: Connection, script: string, stillWanted: () => boolean): Promise<ScriptResult | null>;
+  private async run(target: Connection, script: string, stillWanted = () => true): Promise<ScriptResult | null> {
     const release = await this.acquire(target, "control");
     try {
       if (!stillWanted()) return null;
@@ -130,7 +153,7 @@ export class SshExecutor implements Executor {
     return r.stdout;
   }
 
-  private async runOk(target: Target, script: string): Promise<string> {
+  private async runOk(target: Connection, script: string): Promise<string> {
     return this.ok(target, await this.run(target, script));
   }
 
@@ -165,8 +188,14 @@ export class SshExecutor implements Executor {
     return r.code === 0;
   }
 
-  async probe(target: Target): Promise<ProbeResult> {
-    return scripts.parseProbe(await this.runOk(target, scripts.probeScript(target.workDir)));
+  async probe(target: Target, hostKey?: string): Promise<ProbeResult> {
+    const newHostKey = hostKey && join(this.options.hostKeysDir, `new-${randomUUID()}`);
+    if (newHostKey) this.writeHostKey(newHostKey, hostKey);
+    try {
+      return scripts.parseProbe(await this.runOk({ ...target, newHostKey }, scripts.probeScript(target.workDir)));
+    } finally {
+      if (newHostKey) rmSync(newHostKey);
+    }
   }
 
   async startTask(target: Target, spec: TaskSpec, stillWanted = () => true): Promise<boolean> {

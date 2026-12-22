@@ -112,3 +112,31 @@ test("the memory check that cannot be read says so instead of vanishing", async 
   renderApp(<Machines me={user(false)} />, "/machines");
   expect(await screen.findByText("memory check is down")).toBeTruthy();
 });
+
+test("admins get the join command at once, and the form to add a machine by hand below it", async () => {
+  const added = machine({ id: 9, name: "m9" });
+  let list: ReturnType<typeof machine>[] = [];
+  const writes = serveMachines(() => list, { "POST /api/admin/machines": () => ((list = [added]), json(added, 201)) });
+  const { queryClient } = renderApp(<Machines me={user(true)} />, "/machines");
+  expect(await screen.findByText("curl | sudo sh")).toBeTruthy();
+  expect(screen.getByText(/shows a link: open it on any device/)).toBeTruthy();
+  const byHand = screen.getByText(/^Add it by hand/).closest("details")!;
+  expect(byHand.open).toBe(false);
+  expect(within(byHand).getByText("curl | sudo sh -s -- --account-only")).toBeTruthy();
+  await userEvent.type(within(byHand).getByLabelText("Name"), "m9");
+  await userEvent.type(within(byHand).getByLabelText("Labels"), "gpu, fast");
+  await userEvent.click(within(byHand).getByText("Add and probe"));
+  await tile("m9");
+  expect(writes).toMatchObject([{ path: "POST /api/admin/machines", body: { name: "m9", labels: ["gpu", "fast"] } }]);
+  // A machine that joins by its link appears when the list is read again, as it is every few seconds.
+  list = [added, machine({ id: 10, name: "m10" })];
+  await queryClient.refetchQueries({ queryKey: ["/api/machines"] });
+  await tile("m10");
+});
+
+test("other users see no way to add a machine", async () => {
+  serveMachines([machine()]);
+  renderApp(<Machines me={user(false)} />, "/machines");
+  await tile("marin-1");
+  expect(screen.queryByText("Add a machine")).toBeNull();
+});

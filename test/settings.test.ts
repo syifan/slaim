@@ -1,12 +1,20 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it, vi } from "vitest";
 import { SshExecutor } from "../src/executor/ssh.ts";
 import { agentModel, testModel } from "../src/policy/model.ts";
 import { redactor } from "../src/policy/redact.ts";
-import { dir, job, testCluster } from "./helpers.ts";
+import { dir, job, tempDir, testCluster } from "./helpers.ts";
 
 const SETTINGS = "/api/admin/settings";
 const KEY = "sk-test-0123456789abcd";
+
+/** Shows the command lines it would run. */
+class ShownExecutor extends SshExecutor {
+  line = (host: string, port: number | null = null, newHostKey?: string) => this.argv({ host, port, user: "slaim", workDir: "slaim", newHostKey });
+}
 
 const answer = {
   content: [{ type: "text" as const, text: "OK" }],
@@ -398,13 +406,43 @@ describe("settings that apply while the head runs", () => {
 
   it("adds the extra ssh arguments of the moment to every ssh command", () => {
     let extraArgs = ["-v"];
-    class Shown extends SshExecutor {
-      line = () => this.argv({ host: "m1", port: null, user: "slaim", workDir: "slaim" }).join(" ");
-    }
-    const executor = new Shown({ keyPath: "/dev/null", extraArgs: () => extraArgs });
-    expect(executor.line()).toContain(" -v -l slaim m1 sh");
+    const executor = new ShownExecutor({ keyPath: "/dev/null", hostKeysDir: "/dev/null", extraArgs: () => extraArgs });
+    expect(executor.line("m1").join(" ")).toContain(" -v -l slaim m1 sh");
     extraArgs = ["-o", "ProxyJump=gate"];
-    expect(executor.line()).toContain(" -o ProxyJump=gate -l slaim m1 sh");
+    expect(executor.line("m1").join(" ")).toContain(" -o ProxyJump=gate -l slaim m1 sh");
+  });
+
+  it("accepts only the trusted host key of an address that has one, unless the extra arguments name another file", () => {
+    const hostKeysDir = join(tempDir(), "a dir with 100%");
+    let extraArgs: string[] = [];
+    const executor = new ShownExecutor({ keyPath: "/dev/null", hostKeysDir, extraArgs: () => extraArgs });
+    /** What the real ssh makes of such an option. */
+    const option = (name: string, ...target: Parameters<ShownExecutor["line"]>) => {
+      const [command, ...args] = executor.line(...target);
+      const lines = execFileSync(command!, ["-G", "-F", "/dev/null", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\n");
+      return lines.find((l) => l.startsWith(`${name} `))?.slice(name.length + 1);
+    };
+    const usual = option("userknownhostsfile", "m1");
+    expect(usual).toContain(".ssh/known_hosts");
+
+    executor.trustHostKey({ host: "m1", port: null }, "ssh-ed25519 OLD");
+    executor.trustHostKey({ host: "m1", port: 2222 }, "ssh-ed25519 OTHER");
+    executor.trustHostKey({ host: "M1", port: 22 }, "ssh-ed25519 NEW");
+    expect(readFileSync(join(hostKeysDir, "m1:22"), "utf8")).toBe("* ssh-ed25519 NEW\n");
+    expect(statSync(hostKeysDir).mode & 0o777).toBe(0o700);
+    expect(option("userknownhostsfile", "m1")).toBe(join(hostKeysDir, "m1:22"));
+    expect(option("userknownhostsfile", "m1", 2222)).toBe(join(hostKeysDir, "m1:2222"));
+    expect(option("hostkeyalgorithms", "m1")).toBe("ssh-ed25519");
+    expect(option("controlmaster", "m1")).toBe("auto");
+    expect(option("userknownhostsfile", "m2")).toBe(usual);
+    expect(option("hostkeyalgorithms", "m2")).toContain(",");
+
+    // While a new key is checked, over a connection of its own.
+    expect(option("userknownhostsfile", "m1", null, join(hostKeysDir, "m1:2222"))).toBe(join(hostKeysDir, "m1:2222"));
+    expect(option("controlpath", "m1", null, join(hostKeysDir, "m1:2222")) ?? "none").toBe("none");
+
+    extraArgs = ["-o", "UserKnownHostsFile=/dev/null"];
+    expect(option("userknownhostsfile", "m1")).toBe("/dev/null");
   });
 });
 

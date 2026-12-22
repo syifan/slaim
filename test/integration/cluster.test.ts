@@ -1,11 +1,12 @@
-import { execFile, execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { serve, type ServerType } from "@hono/node-server";
 import type { LanguageModel } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createSlaim, type Slaim } from "../../src/app.ts";
 import { parseConfig } from "../../src/config.ts";
 import type { Store } from "../../src/db.ts";
@@ -39,8 +40,10 @@ interface Head {
 
 describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
   const dataDir = mkdtempSync("/tmp/slaim-it-");
+  const hostKeysDir = join(dataDir, "host_keys");
   const workers: { name: string; container: string; port: number }[] = [];
   let head: Head;
+  let executor: SshExecutor;
   let token: string;
   /** The store of the head that runs now, for the agent's model to look at. */
   let store: Store;
@@ -75,9 +78,10 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     const port = (server.address() as AddressInfo).port;
     const config = parseConfig({ publicUrl: `http://host.docker.internal:${port}`, auth: { admins: ["admin"], devMode: true } });
     const key = ensureHeadKey(dataDir);
+    executor = new SshExecutor({ keyPath: key.keyPath, hostKeysDir, extraArgs: () => slaim.settings.get("ssh").extraArgs });
     slaim = createSlaim(config, {
       dataDir,
-      executor: new SshExecutor({ keyPath: key.keyPath, extraArgs: () => slaim.settings.get("ssh").extraArgs }),
+      executor,
       headPublicKey: key.publicKey,
       agentModel: () => model,
     });
@@ -143,9 +147,72 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     for (const w of workers) spawnSync("docker", ["rm", "-f", w.container], { stdio: "ignore" });
   });
 
-  it("joins machines with the join script, probes them and marks them ready", async () => {
+  /** Runs a join command in a container, which has no sudo and needs none; `code` waits for the one in the link it shows. */
+  function runJoin(container: string, command: string) {
+    const child = spawn("docker", ["exec", container, "sh", "-c", command.replace("| sudo sh", "| sh")]);
+    let output = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", (d) => (output += d));
+    const done = new Promise<{ exit: number | null; output: string }>((r) => child.on("close", (exit) => r({ exit, output })));
+    const code = () => vi.waitFor(() => output.match(/\/join\/(\S{4}-\S{4})\n/)?.[1] ?? expect.fail(`no link in: ${output}`), 20_000);
+    return { code, done };
+  }
+
+  it("lets a machine join by the link that the join command shows, and trusts the host key it reports and no other", async () => {
+    const w = workers[1]!;
     const { command } = (await api("GET", "/api/admin/join")).body;
     expect(command).toBe(`curl -fsSL ${head.url.replace("127.0.0.1", "host.docker.internal")}/join.sh | sudo sh`);
+    // Host keys count here: the other tests' arguments, which ignore them, are set again below. No other machine is registered yet.
+    const { extraArgs } = head.slaim.settings.get("ssh");
+    head.slaim.settings.update("ssh", { extraArgs: ["-o", "LogLevel=ERROR"] }, "admin");
+    const hostKey = (await docker("exec", w.container, "cut", "-d", " ", "-f", "1,2", "/etc/ssh/ssh_host_ed25519_key.pub")).trim();
+    const otherKey = `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${"A".repeat(43)}`;
+    const trusted = () => readFileSync(join(hostKeysDir, `127.0.0.1:${w.port}`), "utf8");
+    // An address with the key of another machine, as before one is installed anew.
+    executor.trustHostKey({ host: "127.0.0.1", port: w.port }, otherKey);
+
+    const joinOnce = async () => {
+      const joining = runJoin(w.container, `${command} -s -- --name w2 --address 127.0.0.1:${w.port}`);
+      const code = await joining.code();
+      return { path: `/api/admin/join-requests/${code}`, done: joining.done };
+    };
+    const first = await joinOnce();
+    const asked = (await api("GET", first.path)).body;
+    const fingerprint = (await docker("exec", w.container, "ssh-keygen", "-l", "-f", "/etc/ssh/ssh_host_ed25519_key.pub")).split(" ")[1];
+    expect(asked).toEqual({ name: "w2", address: `127.0.0.1:${w.port}`, fingerprint, state: "waiting", outcome: null, registered: false, conflict: null });
+    expect((await api("GET", "/api/machines")).body).toEqual([]);
+    const target = { host: "127.0.0.1", port: w.port, user: "slaim", workDir: "slaim" };
+    // The account is there, but the known key is another one.
+    await expect(executor.probe(target)).rejects.toThrow(/Host key verification failed/);
+    await expect(executor.probe(target, otherKey)).rejects.toThrow(/Host key verification failed/);
+
+    expect((await api("POST", `${first.path}/approve`)).body).toMatchObject({ state: "joined" });
+    const { exit, output } = await first.done;
+    expect([exit, output]).toEqual([0, expect.stringContaining("This machine is registered as w2, and slaim can use it.\n")]);
+    expect(output).toContain(`The machine's SSH host key is ${fingerprint}\n`);
+    expect(trusted()).toBe(`* ${hostKey}\n`);
+    expect((await api("GET", "/api/machines")).body).toMatchObject([{ name: "w2", host: "127.0.0.1", port: w.port, sshUser: "slaim", status: "ready", error: null, os: "linux" }]);
+    const { taskId } = await submit("echo joined");
+    expect(await waitFor(taskId, finished)).toMatchObject({ state: "succeeded", machine: "w2" });
+
+    // Once more, as after it was installed anew. The connection that is open says nothing about a new key.
+    await expect(executor.probe(target)).resolves.toMatchObject({ os: "linux" });
+    await expect(executor.probe(target, otherKey)).rejects.toThrow(/Host key verification failed/);
+    const { id } = (await api("GET", "/api/machines")).body[0];
+    const again = await joinOnce();
+    expect((await api("GET", again.path)).body).toMatchObject({ registered: true });
+    expect((await api("POST", `${again.path}/approve`)).body).toMatchObject({ state: "joined" });
+    expect((await again.done).exit).toBe(0);
+    expect((await api("GET", "/api/machines")).body).toMatchObject([{ id, name: "w2", status: "ready" }]);
+    expect(readdirSync(hostKeysDir)).toEqual([`127.0.0.1:${w.port}`]);
+
+    // The other tests need labels, which only a machine added by hand has.
+    head.slaim.settings.update("ssh", { extraArgs }, "admin");
+    expect((await api("POST", "/api/admin/machines/w2/drain", {})).status).toBe(200);
+    expect((await api("DELETE", "/api/admin/machines/w2")).status).toBe(200);
+  });
+
+  it("prepares machines with the join script for an admin to add by hand, probes them and marks them ready", async () => {
+    const { accountCommand } = (await api("GET", "/api/admin/join")).body;
     for (const w of workers) {
       // Before joining there is no account: the probe fails and says so.
       if (w.name === "w1") {
@@ -154,10 +221,8 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
         expect(early.body.error).toMatch(/Permission denied|failed/);
         expect((await api("DELETE", "/api/admin/machines/early")).status).toBe(200);
       }
-      // The container runs as root and has no sudo; otherwise this is the join command. Twice: it is idempotent.
-      const join = command.replace("| sudo sh", "| sh");
-      await docker("exec", w.container, "sh", "-c", join);
-      expect(await docker("exec", w.container, "sh", "-c", join)).toContain("is ready for slaim");
+      // Twice: it is idempotent.
+      for (let i = 0; i < 2; i++) expect(await runJoin(w.container, accountCommand).done).toMatchObject({ exit: 0, output: expect.stringContaining("is ready for slaim") });
       expect(await docker("exec", w.container, "sh", "-c", "wc -l < /home/slaim/.ssh/authorized_keys")).toBe("1");
 
       const added = await api("POST", "/api/admin/machines", { name: w.name, host: "127.0.0.1", port: w.port, labels: [w.name] });

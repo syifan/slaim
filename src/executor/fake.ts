@@ -23,6 +23,8 @@ export interface FakeWorker {
 /** An in-memory cluster for tests. Workers are keyed by host name. */
 export class FakeExecutor implements Executor {
   workers = new Map<string, FakeWorker>();
+  /** The trusted host keys, by `host:port`. */
+  hostKeys = new Map<string, string>();
 
   addWorker(host: string, probe: Partial<Hardware> = {}): FakeWorker {
     const worker: FakeWorker = {
@@ -60,6 +62,10 @@ export class FakeExecutor implements Executor {
     const stderr = t.files.get("stderr");
     const stderrTail = stderr ? Buffer.from(stderr).subarray(-STDERR_TAIL_BYTES).toString("utf8") : null;
     t.status = { state: "exited", exitCode, peakMemoryMb, stderrTail };
+  }
+
+  trustHostKey({ host, port }: Pick<Target, "host" | "port">, hostKey: string): void {
+    this.hostKeys.set(`${host}:${port ?? 22}`, hostKey);
   }
 
   async probe(target: Target): Promise<ProbeResult> {

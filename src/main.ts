@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { createSlaim, type Slaim } from "./app.ts";
@@ -33,7 +33,11 @@ try {
   slaim = createSlaim(config, {
     dataDir,
     // The settings live in the database, which `createSlaim` opens; no ssh command runs before that.
-    executor: new SshExecutor({ keyPath: key.keyPath, extraArgs: () => slaim.settings.get("ssh").extraArgs }),
+    executor: new SshExecutor({
+      keyPath: key.keyPath,
+      hostKeysDir: join(dataDir, "host_keys"),
+      extraArgs: () => slaim.settings.get("ssh").extraArgs,
+    }),
     headPublicKey: key.publicKey,
     webDir: existsSync(webDir) ? webDir : undefined,
   });

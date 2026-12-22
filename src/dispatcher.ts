@@ -3,7 +3,7 @@ import type { Executor, Target } from "./executor/types.ts";
 import type { PolicyEvent } from "./policy/events.ts";
 import { schedule, type MachineState, type Resources, type SchedulerInput } from "./scheduler.ts";
 
-export const targetOf = (m: Machine): Target => ({ host: m.host, port: m.port, user: m.sshUser, workDir: m.workDir });
+export const targetOf = (m: Pick<Machine, "host" | "port" | "sshUser" | "workDir">): Target => ({ host: m.host, port: m.port, user: m.sshUser, workDir: m.workDir });
 
 const declared = ({ cores, memoryMb, gpus, diskMb }: Resources): Resources => ({ cores, memoryMb, gpus, diskMb });
 
