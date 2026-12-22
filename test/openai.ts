@@ -40,7 +40,7 @@ export const text = (id: string, said: string): Event[] => [
 const usage = { input_tokens: 100, input_tokens_details: { cached_tokens: 40 }, output_tokens: 10, output_tokens_details: { reasoning_tokens: 4 } };
 const begin: Event = { type: "response.created", response: { id: "resp_1", created_at: 1_700_000_000, model: "gpt-6.2-sol" } };
 export const completed: Event = { type: "response.completed", response: { usage } };
-export const incomplete = (reason: string): Event => ({ type: "response.incomplete", response: { incomplete_details: { reason }, usage } });
+export const incomplete = (reason?: string): Event => ({ type: "response.incomplete", response: { incomplete_details: reason ? { reason } : null, usage } });
 export const failed = (code: string, message: string): Event => ({ type: "response.failed", sequence_number: 9, response: { error: { code, message }, usage: null } });
 /** A streamed answer of these events; without a last one such as `completed` it breaks off. */
 export const stream = (...events: Event[]): Response =>

@@ -55,29 +55,30 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
   const chatgpt = new ChatGPT(store, deps.fetch ?? fetch);
   const model = deps.agentModel ?? ((provider: ProviderSettings) => agentModel(provider, chatgpt, deps.fetch));
   const apiKeys = () => [settings.get("agent").apiKey, settings.get("agentBackup").apiKey, ...chatgpt.secrets()];
-  /** Takes out the API keys of this moment, also once they have been replaced. */
-  const currentRedactor = (): Redact => redactor(apiKeys());
+  /** Takes out the API keys of this moment, also once they have been replaced, and those there are when it is used. */
+  const currentRedactor = (): Redact => {
+    const atStart = apiKeys();
+    return (value) => redactor([...atStart, ...apiKeys()])(value);
+  };
   /** The agent with each provider that is set up, the main one first; none if that one is not. */
   const runners = (): AgentRunner[] => {
     const main = settings.get("agent");
     const backup = settings.get("agentBackup");
     if (!model(main)) return [];
-    const setUp = [main, ...(isSetUp(backup, chatgpt) ? [backup] : [])];
-    // A plan that cannot be used at the moment is left out, unless there is nothing else: its attempts then fail at once and say why.
-    const usable = setUp.filter((p) => p.provider !== "chatgpt" || chatgpt.unavailable === null);
-    // A key may be replaced during a run: both the old and the new one are taken out then.
-    const atStart = apiKeys();
-    const redact: Redact = (value) => redactor([...atStart, ...apiKeys()])(value);
-    return (usable.length > 0 ? usable : setUp).map((p) => (events, signal) =>
-      runAgent(store, events, {
-        model: model(p)!, provider: p.provider, modelName: modelName(p), maxSteps: main.maxSteps, redact, signal,
-        hooks: {
-          emit: (e) => policy.emit(e),
-          queuesChanged: () => void monitor.requestSchedule(),
-          killsWaiting: () => void monitor.requestTick().catch((e) => console.error("monitor tick failed:", e)),
-        },
-      }),
-    );
+    const redact = currentRedactor();
+    return [main, ...(isSetUp(backup, chatgpt) ? [backup] : [])].map((p) => {
+      const run: AgentRunner = (events, signal) =>
+        runAgent(store, events, {
+          model: model(p)!, provider: p.provider, modelName: modelName(p), maxSteps: main.maxSteps, redact, signal,
+          hooks: {
+            emit: (e) => policy.emit(e),
+            queuesChanged: () => void monitor.requestSchedule(),
+            killsWaiting: () => void monitor.requestTick().catch((e) => console.error("monitor tick failed:", e)),
+          },
+        });
+      run.unusable = p.provider === "chatgpt" && chatgpt.unavailable !== null;
+      return run;
+    });
   };
   const policy = new PolicyEngine(store, runners, { redact: (value) => currentRedactor()(value), retry: deps.agentRetry });
   const monitor = new Monitor(store, executor, dispatcher, (e) => policy.emit(e), () => settings.get("monitor"));

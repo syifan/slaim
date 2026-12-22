@@ -44,7 +44,7 @@ export function ChatGPTConnection({ chatgpt, changes, signingOut }: { chatgpt: C
     start.mutate(newAccount, { onSuccess: ({ url }) => tab?.location.replace(url), onError: () => tab?.close() });
   };
   const paste = () => {
-    if (address.trim()) finish.mutate(undefined, { onSuccess: () => setAddress("") });
+    if (address.trim() && !finish.isPending) finish.mutate(undefined, { onSuccess: () => setAddress("") });
   };
   const signOutButton = (
     <Button

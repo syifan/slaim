@@ -4,7 +4,11 @@ import { outlastsOff, redactEvent, type PolicyEvent } from "./events.ts";
 import type { Redact } from "./redact.ts";
 
 /** One attempt at a batch of events with one provider; resolves to whether it succeeded. */
-export type AgentRunner = (events: AgentEvent[], signal: AbortSignal) => Promise<boolean>;
+export interface AgentRunner {
+  (events: AgentEvent[], signal: AbortSignal): Promise<boolean>;
+  /** Set while an attempt can only fail: the provider is passed over then, unless no other one can be used either. */
+  unusable?: boolean;
+}
 
 /**
  * When a failed attempt is followed by another: each provider in turn gets
@@ -159,11 +163,25 @@ export class PolicyEngine {
       const runners = this.agent();
       const events = runners.length > 0 ? this.store.takeAgentEvents(BATCH) : [];
       if (events.length === 0) return null;
-      const runner = runners[Math.floor(this.failed / (this.retry.pausesMs.length + 1))]!;
+      // None is left if the last one became unusable during a pause: from the start then.
+      if (!this.turn(runners)) this.failed = 0;
+      const runner = this.turn(runners)!;
       return (signal) => runner(events, signal);
     } catch (e) {
       return () => Promise.reject(e);
     }
+  }
+
+  /**
+   * The provider whose turn it is after the failed attempts of this round, or
+   * undefined after the last one's. One that is passed over counts as if all
+   * its attempts had failed, so that the next one gets all of its own.
+   */
+  private turn(runners: AgentRunner[]): AgentRunner | undefined {
+    const perProvider = this.retry.pausesMs.length + 1;
+    let place = Math.floor(this.failed / perProvider);
+    if (runners.some((r) => !r.unusable)) while (runners[place]?.unusable) this.failed = ++place * perProvider;
+    return runners[place];
   }
 
   /** Makes one attempt; returns whether it succeeded. */
@@ -180,14 +198,13 @@ export class PolicyEngine {
   }
 
   private pauseAfterFailure(): number {
-    const perProvider = this.retry.pausesMs.length + 1;
     this.failed++;
-    if (this.failed >= perProvider * Math.max(this.agent().length, 1)) {
+    if (!this.turn(this.agent())) {
       this.failed = 0;
       return this.retry.roundPauseMs;
     }
     // The next provider is tried at once.
-    return this.retry.pausesMs[(this.failed % perProvider) - 1] ?? 0;
+    return this.retry.pausesMs[(this.failed % (this.retry.pausesMs.length + 1)) - 1] ?? 0;
   }
 
   private async sleep(ms: number): Promise<void> {

@@ -156,14 +156,40 @@ describe("signing in with ChatGPT", () => {
     expect((await finish(c, address)).body.error).toMatch(/could not be checked/);
   });
 
-  it("without the permission to use the plan is no use; the next sign-in asks for it again", async () => {
+  it("without the permission to use the plan is no use; the next sign-in asks for it again, also after a restart", async () => {
     const c = cluster();
     openai.scope = "openid profile email offline_access resource.invoke";
     expect(await finish(c, openai.consent(await begin(c)))).toMatchObject({ status: 400, body: { error: expect.stringMatching(/did not allow slaim to use your ChatGPT plan/) } });
     expect((await view(c)).state).toBe("none");
-    const asked = new URL(await begin(c)).searchParams;
-    expect(asked.get("prompt")).toBe("consent");
-    expect(asked.get("client_id")).toBe("client-1");
+    await c.slaim.stop();
+    const again = cluster({ dataDir: c.dataDir });
+    const url = await begin(again);
+    expect(Object.fromEntries(new URL(url).searchParams)).toMatchObject({ prompt: "consent", client_id: "client-1" });
+    openai.scope += " chatgpt.tokens.use.direct";
+    expect((await finish(again, openai.consent(url))).status).toBe(200);
+    await again.api("admin", "DELETE", "/api/admin/chatgpt");
+    expect(new URL(await begin(again)).searchParams.get("prompt")).toBeNull();
+  });
+
+  it("is finished one at a time: no session is replaced by another one that ends in the same moment", async () => {
+    const c = cluster();
+    c.slaim.store.upsertUser("eve", true);
+    const [mine, theirs] = [openai.consent(await begin(c)), openai.consent(await begin(c, false, "eve"))];
+    let answer!: () => void;
+    const held = new Promise<void>((r) => (answer = r));
+    openai.next.push({ url: TOKEN, answer: async () => (await held, openai.fetch(TOKEN, { body: new URLSearchParams(openai.to(TOKEN)[0]!.form).toString() })) });
+    const first = finish(c, mine);
+    await vi.waitFor(() => expect(openai.to(TOKEN)).toHaveLength(1));
+    const busy = { status: 400, body: { error: expect.stringMatching(/just being finished/) } };
+    expect(await finish(c, mine)).toMatchObject(busy); // pressed twice
+    expect(await finish(c, theirs, "eve")).toMatchObject(busy);
+    // Nor is the one under way replaced by a new one.
+    expect(await c.api("admin", "POST", SIGN_IN, {})).toMatchObject(busy);
+    answer();
+    expect((await first).status).toBe(200);
+    expect(await finish(c, theirs, "eve")).toMatchObject({ status: 400, body: { error: expect.stringMatching(/Sign out first/) } });
+    expect(openai.to(TOKEN).map((r) => r.form.code)).toEqual(["code-1", "code-1"]); // the second is the stand-in's own
+    expect(await audit(c)).toHaveLength(1);
   });
 
   it("can be tried again with the same address if OpenAI could not be reached, but not after a refusal", async () => {
@@ -219,14 +245,22 @@ describe("signing out of ChatGPT", () => {
 
   it("forgets the tokens also when OpenAI cannot be told, and says so", async () => {
     const c = await onPlan();
-    openai.next.push({ url: REVOKE, answer: new TypeError("fetch failed") });
+    openai.next.push({ url: REVOKE, answer: new TypeError("fetch failed") }, { url: REVOKE, answer: json(503, {}) });
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     expect((await c.api("admin", "DELETE", "/api/admin/chatgpt")).body).toEqual({ revoked: false });
     expect(log).toHaveBeenCalledOnce();
     expect(JSON.stringify(log.mock.calls)).not.toMatch(/-token-/);
     log.mockRestore();
+    expect(openai.to(REVOKE)).toHaveLength(2);
     expect((await view(c)).state).toBe("none");
     expect(JSON.stringify(c.slaim.store.getParam("chatgpt"))).not.toMatch(/-token-/);
+  });
+
+  it("tells OpenAI once more if it could not be reached", async () => {
+    const c = await onPlan();
+    openai.next.push({ url: REVOKE, answer: json(503, {}) });
+    expect((await c.api("admin", "DELETE", "/api/admin/chatgpt")).body).toEqual({ revoked: true });
+    expect(openai.to(REVOKE).map((r) => r.form.token)).toEqual(["refresh-token-2", "refresh-token-2"]);
   });
 
   it("waits for a renewal under way, whose new session it ends", async () => {
@@ -307,6 +341,14 @@ describe("the access to the ChatGPT plan", () => {
     expect((await view(c)).state).toBe("connected");
     expect(await test(c)).toEqual({ ok: false, error: expect.stringMatching(/must sign in again/) });
     expect((await view(c)).state).toBe("expired");
+  });
+
+  it("is not shown by a test that had to renew it, when OpenAI's error repeats it", async () => {
+    const c = await onPlan();
+    pass(HOUR);
+    openai.next.push({ url: RESPONSES, answer: json(400, { error: { message: "Bad token access-token-3, not access-token-2.", code: "odd" } }) });
+    expect(await test(c)).toEqual({ ok: false, error: "Bad token [API key], not [API key]. (odd)" });
+    expect(openai.to(RESPONSES)[0]!.authorization).toBe("Bearer access-token-3");
   });
 
   it("never shows its tokens, nor stores them with a run, also those that were replaced", async () => {
@@ -442,6 +484,7 @@ describe("a run that is paid from the plan", () => {
     ["is cut by a lost connection at its beginning", () => cut(stream()), /^OpenAI's answer broke off before its end\.$/],
     ["is cut by a lost connection", () => cut(stream(...text("msg_1", "I will"))), /^OpenAI's answer broke off before its end\.$/],
     ["is incomplete", () => stream(...text("msg_1", "I will"), incomplete("max_output_tokens")), /did not complete its answer: max_output_tokens/],
+    ["is incomplete for no given reason", () => stream(...toolCall("a", "query_state", {}), incomplete()), /did not complete its answer: it gave no reason/],
     ["fails at once", () => stream(failed("server_error", "Something broke.")), /^Something broke\. \(server_error\)$/],
     ["fails after it began", () => stream(...text("msg_1", "I will"), failed("server_error", "Something broke.")), /^Something broke\. \(server_error\)$/],
     ["is refused", () => json(403, { error: { code: "subscription_sharing_user_not_eligible", message: "Not with this plan." } }), /^Not with this plan\. \(subscription_sharing_user_not_eligible\)$/],
@@ -453,6 +496,7 @@ describe("a run that is paid from the plan", () => {
     await c.api("alice", "POST", "/api/sessions", { text: "please" });
     await c.slaim.policy.idle();
     expect(await runs(c)).toMatchObject([{ error: expect.stringMatching(error) }]);
+    expect(openai.to(RESPONSES)).toHaveLength(1); // no tool was called for a next step
     expect((await view(c)).restsUntil).toBeNull();
   });
 });
@@ -503,12 +547,49 @@ describe("the limit of the plan", () => {
     expect(await ask()).toEqual(["chatgpt", "openai", "openai", "chatgpt"]);
   });
 
+  const down = () => json(500, { error: { message: "down" } });
+
+  it("leaves the backup all of its attempts, the first of them at once", async () => {
+    const c = await onPlan({ agentRetry: { pausesMs: [1, 1], roundPauseMs: 1e9 } });
+    await put(c, "agentBackup", backup);
+    openai.answers.push(limitReached());
+    answersFor(down(), down(), down());
+    await c.api("alice", "POST", "/api/sessions", { text: "please" });
+    await vi.waitFor(async () => expect((await runs(c)).filter((r) => r.finishedAt)).toHaveLength(4));
+    await c.slaim.policy.idle();
+    expect((await runs(c)).map((r) => r.provider)).toEqual(["openai", "openai", "openai", "chatgpt"]);
+    expect((await c.api("bob", "GET", "/api/agent/status")).body.failing.nextAttemptAt).toBeGreaterThan(Date.now() + 1e8);
+  });
+
+  it("makes no pause before the backup, nor while the plan is left alone", async () => {
+    const c = await onPlan({ agentRetry: NEVER });
+    await put(c, "agentBackup", backup);
+    openai.answers.push(limitReached());
+    answersFor(plain(), down());
+    await c.api("alice", "POST", "/api/sessions", { text: "please" });
+    await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ provider: "openai", summary: "Done." }));
+    await c.api("alice", "POST", "/api/sessions", { text: "once more" });
+    await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ provider: "openai", error: "down" }));
+  });
+
+  it("reached during a pause of a plan that is the backup: it goes on with the main provider", async () => {
+    const c = cluster({ agentRetry: { pausesMs: [100, 1], roundPauseMs: 1e9 } });
+    await put(c, "agent", backup);
+    await put(c, "agentBackup", { provider: "chatgpt" });
+    await signIn(c);
+    answersFor(down(), down(), down(), plain());
+    openai.next.push({ url: RESPONSES, answer: async () => (setTimeout(() => c.slaim.chatgpt.rest(), 20), down()) });
+    await c.api("alice", "POST", "/api/sessions", { text: "please" });
+    await vi.waitFor(async () => expect((await runs(c))[0]).toMatchObject({ summary: "Done." }));
+    expect((await runs(c)).map((r) => r.provider)).toEqual(["openai", "chatgpt", "openai", "openai", "openai"]);
+  });
+
   it("of a plan that is the backup starts the round over with the main provider", async () => {
     const c = cluster({ agentRetry: AT_ONCE });
     await put(c, "agent", backup);
     await put(c, "agentBackup", { provider: "chatgpt" });
     await signIn(c);
-    answersFor(...[1, 2, 3].map(() => json(500, { error: { message: "down" } })));
+    answersFor(down(), down(), down());
     openai.answers.push(limitReached());
     await c.api("alice", "POST", "/api/sessions", { text: "please" });
     await vi.waitFor(async () => expect(await runs(c)).toHaveLength(4));
@@ -542,6 +623,20 @@ describe("the limit of the plan", () => {
     expect((await view(c)).restsUntil).toBeNull();
     await c.slaim.policy.idle();
     expect(await runs(c)).toMatchObject([{ error: null }, { error: expect.any(String) }]);
+  });
+
+  it("is not over with a test that fails for another reason", async () => {
+    const c = await onPlan();
+    openai.answers.push(limitReached());
+    await test(c);
+    const { restsUntil } = await view(c);
+    expect(restsUntil).not.toBeNull();
+    pass(1000);
+    openai.next.push({ url: RESPONSES, answer: down() });
+    expect(await test(c)).toEqual({ ok: false, error: "down (HTTP 500)" });
+    expect((await view(c)).restsUntil).toBe(restsUntil);
+    expect(await test(c)).toEqual({ ok: true });
+    expect((await view(c)).restsUntil).toBeNull();
   });
 
   it("is over with a new sign-in", async () => {

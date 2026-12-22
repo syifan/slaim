@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { createRemoteJWKSet, customFetch, jwtVerify } from "jose";
 import { z } from "zod";
 import type { Store } from "../db.ts";
@@ -28,6 +29,8 @@ const REDIRECT = new URL("http://127.0.0.1:18455/auth/callback");
 
 const SIGN_IN_MS = 15 * 60_000;
 const OAUTH_TIMEOUT_MS = 30_000;
+/** After this pause OpenAI is told once more of a sign-out, if it could not be reached; the admin waits meanwhile. */
+const TELL_AGAIN_MS = 1000;
 /** An access token is valid for an hour; it is renewed this long before its end. */
 const RENEW_BEFORE_MS = 5 * 60_000;
 /** OpenAI ends a session that was not renewed for so long. */
@@ -50,6 +53,8 @@ interface Connection {
   email?: string | undefined;
   /** When somebody signed in; not set while nobody is. */
   since?: number | undefined;
+  /** The last sign-in did not give the permission to use the plan: OpenAI must be told to ask for it again. */
+  askAgain?: boolean | undefined;
   /** Not set either once OpenAI has ended the session. */
   tokens?: { access: string; refresh: string; accessUntil: number; renewedAt: number } | undefined;
 }
@@ -113,8 +118,8 @@ export class ChatGPT {
   private keys: ReturnType<typeof createRemoteJWKSet>;
   /** The sign-ins under way, one per admin. */
   private attempts = new Map<string, Attempt>();
-  /** Whether the last sign-in ended without the permission to use the plan: OpenAI must be told to ask for it again. */
-  private askAgain = false;
+  /** Whether a sign-in is being finished, of whichever admin. */
+  private finishing = false;
   private renewal: Promise<string> | null = null;
   private restUntil = 0;
   private replaced: { tokens: string[]; until: number }[] = [];
@@ -160,17 +165,17 @@ export class ChatGPT {
    * account that was signed in last.
    */
   startSignIn(admin: string, newAccount: boolean): string {
-    this.refuseIfConnected();
+    this.refuseIfTaken();
     const connection = this.connection;
     // From now on the head has its ID.
     this.save(connection);
-    const { hostId, clientId = null, email } = newAccount ? { hostId: connection.hostId } : connection;
+    const { hostId, clientId = null, email, askAgain } = newAccount ? { hostId: connection.hostId } : connection;
     const [state, nonce, verifier] = [random(), random(), random()];
     const url = `${AUTHORIZE_URL}?${new URLSearchParams({
       client_id: clientId ?? REGISTER,
       ...(clientId ? {} : { agent_name_hint: "slaim" }),
       ...(email ? { login_hint: email } : {}),
-      ...(clientId && this.askAgain ? { prompt: "consent" } : {}),
+      ...(clientId && askAgain ? { prompt: "consent" } : {}),
       ext_agent_host_id: hostId,
       response_type: "code",
       redirect_uri: REDIRECT.href,
@@ -193,9 +198,18 @@ export class ChatGPT {
 
   /** Ends the admin's sign-in with the address that the browser was sent to. Throws a SignInError if that does not sign in. */
   async finishSignIn(admin: string, address: string): Promise<void> {
+    this.refuseIfTaken();
+    this.finishing = true;
+    try {
+      await this.finish(admin, address);
+    } finally {
+      this.finishing = false;
+    }
+  }
+
+  private async finish(admin: string, address: string): Promise<void> {
     const attempt = this.attempts.get(admin);
     if (!attempt || attempt.until <= Date.now()) throw new SignInError("This sign-in has expired, or the head was restarted. Start again.");
-    this.refuseIfConnected();
     const answer = parseAddress(address);
     if (answer.get("state") !== attempt.state) throw new SignInError("This address is from another sign-in. Copy the one of the page that you opened last, or start again.");
     if ((answer.get("iss") ?? ISSUER) !== ISSUER) throw new SignInError("This address does not come from OpenAI.");
@@ -235,14 +249,17 @@ export class ChatGPT {
     if (attempt.clientId && connection.subject && payload.sub !== connection.subject) {
       throw new SignInError(`This is not the ChatGPT account ${connection.email ?? "that was signed in before"}. To change the account, sign out and choose "Use another account".`);
     }
-    this.askAgain = !given.data.scope.split(" ").includes(PLAN_SCOPE);
-    if (this.askAgain) throw new SignInError("You are signed in, but did not allow slaim to use your ChatGPT plan. Start again, and allow it.");
+    if (!given.data.scope.split(" ").includes(PLAN_SCOPE)) {
+      this.save({ ...connection, askAgain: true });
+      throw new SignInError("You are signed in, but did not allow slaim to use your ChatGPT plan. Start again, and allow it.");
+    }
     this.restUntil = 0;
     this.save({ hostId: connection.hostId, clientId, subject: payload.sub, email: payload.email, since: Date.now(), tokens: received(given.data) });
   }
 
-  /** A session that is replaced could not be ended any more. */
-  private refuseIfConnected(): void {
+  /** There is one session at most: one that is replaced could not be ended any more. */
+  private refuseIfTaken(): void {
+    if (this.finishing) throw new SignInError("A sign-in is just being finished. Look again in a moment.");
     if (this.view().state === "connected") throw new SignInError("Somebody is signed in to ChatGPT already. Sign out first.");
   }
 
@@ -254,8 +271,13 @@ export class ChatGPT {
     this.save({ hostId, clientId, subject, email });
     this.restUntil = 0;
     if (!tokens || !clientId) return true;
+    const tell = () => this.post(REVOKE_URL, { token: tokens.refresh, token_type_hint: "refresh_token", client_id: clientId });
     try {
-      await this.post(REVOKE_URL, { token: tokens.refresh, token_type_hint: "refresh_token", client_id: clientId });
+      await tell().catch(async (e: unknown) => {
+        if (e instanceof Refusal) throw e;
+        await sleep(TELL_AGAIN_MS);
+        await tell();
+      });
       return true;
     } catch (e) {
       console.error("OpenAI could not be told of the sign-out from ChatGPT:", (e as Error).message);
@@ -305,9 +327,13 @@ export class ChatGPT {
     this.restUntil = Date.now() + REST_MS;
   }
 
-  /** An admin wants to know whether the plan can be used again. */
-  endRest(): void {
+  /** Lets `test` use the plan even while it is left alone, which ends if the test succeeds. */
+  async tryNow<T extends { ok: boolean }>(test: () => Promise<T>): Promise<T> {
+    const { restUntil } = this;
     this.restUntil = 0;
+    const result = await test();
+    if (!result.ok) this.restUntil = Math.max(this.restUntil, restUntil);
+    return result;
   }
 
   // ----

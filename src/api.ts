@@ -42,7 +42,7 @@ export interface ApiContext {
   policy: PolicyEngine;
   /** The model for these settings of a provider, or null if it is not set up. */
   agentModel: (settings: ProviderSettings) => LanguageModel | null;
-  /** Takes the API keys the policy agent has at the time of this call out of what is returned. */
+  /** Takes out the API keys the policy agent has at the time of this call, and those it has when the result is used. */
   currentRedactor: () => Redact;
   headPublicKey: string;
   /** Directory of the built website; nothing is served if absent. */
@@ -813,11 +813,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const redact = ctx.currentRedactor();
     if (provider.provider !== "chatgpt") return c.json(await testModel(model, redact));
     const wasUsable = chatgpt.unavailable === null;
-    // To find out whether the plan can be used again, OpenAI must be asked; if not, it is left alone anew.
-    chatgpt.endRest();
-    const result = await testModel(model, redact);
-    // The agent has another choice of providers now.
-    if (wasUsable !== (chatgpt.unavailable === null)) policy.settingsChanged();
+    const result = await chatgpt.tryNow(() => testModel(model, redact));
+    // What waits is tried with the plan again at once.
+    if (result.ok && !wasUsable) policy.settingsChanged();
     return c.json(result);
   });
 

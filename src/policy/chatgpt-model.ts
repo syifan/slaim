@@ -23,7 +23,7 @@ export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globa
     model: openai(name),
     middleware: {
       // With `forceReasoning` also a model that the SDK does not know yet gets its reasoning back, and instructions as developer messages.
-      transformParams: async ({ params }) => ({ ...params, providerOptions: { openai: { store: false, forceReasoning: true } } }),
+      transformParams: async ({ params }) => ({ ...params, includeRawChunks: true, providerOptions: { openai: { store: false, forceReasoning: true } } }),
       wrapGenerate: async ({ doStream, params }) => {
         try {
           return await whole(await doStream());
@@ -59,6 +59,7 @@ async function whole({ stream, request, response }: Streamed): Promise<Generated
   const open = new Map<string, Extract<Content, { type: "text" | "reasoning" }>>();
   let warnings: Generated["warnings"] = [];
   let about: Generated["response"] = {};
+  let completed = false;
   for await (const part of stream) {
     switch (part.type) {
       case "stream-start":
@@ -66,6 +67,10 @@ async function whole({ stream, request, response }: Streamed): Promise<Generated
         break;
       case "response-metadata":
         about = { id: part.id, modelId: part.modelId, timestamp: part.timestamp };
+        break;
+      case "raw":
+        // Said by OpenAI itself: the SDK makes the same of an incomplete answer if no reason is given.
+        completed ||= (part.rawValue as { type?: string } | null)?.type === "response.completed";
         break;
       case "text-start":
       case "reasoning-start": {
@@ -91,8 +96,7 @@ async function whole({ stream, request, response }: Streamed): Promise<Generated
       case "finish": {
         const { unified, raw } = part.finishReason;
         if (unified === "interrupted") throw new Error(BROKE_OFF);
-        // `raw` says why an answer is incomplete.
-        if (unified === "error" || raw !== undefined) throw new Error(`OpenAI did not complete its answer: ${raw ?? "it gave no reason"}.`);
+        if (!completed) throw new Error(`OpenAI did not complete its answer: ${raw ?? "it gave no reason"}.`);
         return { content, warnings, finishReason: part.finishReason, usage: part.usage, providerMetadata: part.providerMetadata, request, response: { ...about, headers: response?.headers } };
       }
     }
