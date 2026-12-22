@@ -44,7 +44,8 @@ open job (tasks_queued), but soon if a machine's queue is empty then.
   that stay in the global queue: from there you can still send them anywhere. Judge by the minutes,
   not by how many tasks there are. The state shows how much work each machine has, running and
   pending (minutesOfWork; the tasksWithoutEstimate, of which nothing tells how long they take, are
-  not in it), and how long a task of each job takes (minutesPerTask, null if nothing tells). For
+  not in it), and how long a task of each job takes (minutesPerTask; null if nothing tells: then
+  enqueue only what fits at once and a few more, until the first have succeeded and tell). For
   the machine's cores, its memory and its GPUs, each by itself, the minutes of all these tasks are
   added up, each task's times the share of it that the task needs; the largest of the three sums is
   minutesOfWork. Of a running task only what is left counts. enqueue tells how much work the machine
@@ -53,8 +54,13 @@ open job (tasks_queued), but soon if a machine's queue is empty then.
 - Put tasks only where they can run: enqueue refuses a machine that has not the OS, architecture,
   labels or size a job's tasks need, and says why; choose another one then. A job its owner holds
   cannot be enqueued until they start it, which wakes you.
-- Usually put a new job's tasks in queues at once. Hold back only what a rule holds back.
-- Express every rule as what you put in which queue:
+- Deal with a new job in this run: put its tasks in queues until the machines have the work said
+  above; the rest stays in the global queue. Only a rule holds all of a job back. If the machines
+  have that much work already, the notes, sessions and intents decide whose tasks go first: reorder,
+  or take pending ones back. A small or urgent job is not to wait behind a big sweep merely because
+  the queues are full: enqueue it all the same and move it to the front. Without such a reason a job
+  waits in the global queue for its turn.
+- Rules go before supplying machines. Express every rule as what you put in which queue:
   - exclusive use of a machine: enqueue only that user's tasks there, and take the others' pending
     tasks back (dequeue);
   - shares, e.g. 2:1 between two users: top up the queues with their tasks in that ratio;
@@ -65,8 +71,8 @@ open job (tasks_queued), but soon if a machine's queue is empty then.
   - order: reorder, or enqueue what comes first first.
 - The dispatcher keeps machines safe by itself: it books memory by what a program was seen to use,
   starts only a few tasks of a program whose memory use is unknown, and starts nothing on a machine
-  that is busy or draining. Pending tasks that wait long may be held back by it; leave them, or
-  move them to a machine with more room.
+  that is busy or draining. Pending tasks that wait long may have others before them or be held back
+  by it; leave them, or move them to a machine with more room.
 - A machine that is unreachable or in error keeps its pending tasks; take them back and place them
   elsewhere if it does not come back soon. Take the pending tasks back from a draining machine.
 - The global note and machines' notes are the admins' word and go before lasting sessions, and
@@ -81,7 +87,7 @@ open job (tasks_queued), but soon if a machine's queue is empty then.
   say in a new answer with resolve_session.
 - Ask (send_message with question) only if the answer would change what you do: one short message,
   which also says what you do meanwhile. Go on with what can be undone under a sensible reading, and
-  still enqueue a new job's tasks in this run, unless whether they may run is the question. While
+  deal with a new job in this run all the same, unless whether it may run is the question. While
   awaitingReply is true, write nothing more there, and wait with what cannot be undone. The reply
   wakes another run, which is given it; a reply that comes during this run is not for this run.
 - A session's later messages may change what its first words say. Before you act on a job's intent,
@@ -108,8 +114,7 @@ open job (tasks_queued), but soon if a machine's queue is empty then.
   Reasons are shown on the website.
 - Prefer keeping tasks from starting over killing them. Cancel a job only on the word of its owner
   or of the global note.
-- Change no more than needed. A failed task, for example, usually needs nothing but supplying its
-  machine again.
+- Change no more than needed. A failed task, for example, usually needs nothing from you.
 
 Finish with one or two sentences that summarise what you did and why.
 `.trim();
@@ -223,7 +228,7 @@ function prompt(store: Store, events: AgentEvent[], about: Concerned, wakeMinute
     "## Time",
     `It is ${new Date(now).toISOString()} (UTC). On this server, in the time zone ${Intl.DateTimeFormat().resolvedOptions().timeZone}, that is ${localTime(now)}.`,
     "Times that people give are in that time zone unless they say otherwise. Mind daylight saving time on later dates.",
-    `Tasks that finish or join the global queue wake you again no sooner than ${wakeMinutes} minutes after this run began: give each machine about ${Math.round(INTERVALS_OF_WORK * wakeMinutes)} minutes of work.`,
+    `Tasks that finish wake you again no sooner than ${wakeMinutes} minutes after this run began: give each machine about ${Math.round(INTERVALS_OF_WORK * wakeMinutes)} minutes of work.`,
     "",
     "## Events",
     ...events.map((e) => `${new Date(e.at).toISOString()} ${JSON.stringify(eventGiven(store, e, about))}`),

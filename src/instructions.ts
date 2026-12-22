@@ -98,10 +98,11 @@ A task's command is a shell command line; this job needs no input files:
   on the first line, then one task object per line.
 
 The response is the job, with its \`id\`. Its tasks wait in the global queue
-until the policy agent puts them in machines' queues, usually soon; see
-section 4. Without the agent the global queue does not move: if
-\`GET /api/info\` says \`"agentEnabled": false\`, new tasks stay in it until
-an admin sets the agent up. Tasks already in machines' queues still start.
+until the policy agent puts them in machines' queues: usually soon, but of a
+large job only some at a time, and the others later; see section 4. Without
+the agent the global queue does not move: if \`GET /api/info\` says
+\`"agentEnabled": false\`, new tasks stay in it until an admin sets the agent
+up. Tasks already in machines' queues still start.
 
 ### Adding tasks later
 

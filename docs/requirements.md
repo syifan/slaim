@@ -153,7 +153,9 @@ only to hardware safety.
 - A machine's queue is an ordered list of pending tasks. It has no size
   limit: the agent gives each machine about three times as much work as lasts
   for the interval between its routine runs (30 minutes by default). Tasks beyond that stay
-  in the global queue, from where they can still go to any machine.
+  in the global queue, from where they can still go to any machine. A small or
+  urgent job does not wait behind a big one merely because the queues are
+  full: the agent then puts its tasks first.
 - How much work a machine has is judged in minutes, of its running and
   pending tasks, by the resource that they need most of. How long a task
   takes is what its submission says; else the last successful run of the same
