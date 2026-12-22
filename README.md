@@ -127,16 +127,18 @@ IPv4 address if it has one, else at its host name. To choose others:
     curl -fsSL https://<head>/join.sh | sudo sh -s -- --name m1 --address m1.lab:2222
 
 From then on the head accepts only the SSH host key that the machine reported,
-which it keeps in `host_keys/` in its data directory. After a machine was
-installed anew, run the join command there again: once approved, the new host
-key takes the place of the old one, and the machine keeps its labels, limits
-and note.
+also if the extra `ssh` arguments switch that check off or name other files. It
+keeps the key in `host_keys/` in its data directory, even when the machine is
+removed. After a machine was installed anew, run the join command there again:
+once approved, the new host key takes the place of the old one, and the machine
+keeps its labels, limits and note.
 
 To give a machine labels, or to limit how much of it slaim may use, add it by
 hand. Run the command with `--account-only`, which creates the account and does
 not ask to join, then fill in the form under "Add it by hand" on the Machines
 page. The head trusts the host key that such a machine shows at the first
-connection.
+connection, unless it has a key on record for the address from an earlier join:
+then only that one is accepted, and only the join command replaces it.
 
 A machine gets the SSH user and work directory that are the defaults at that
 moment (Admin > SSH defaults), unless you give it its own. To change them

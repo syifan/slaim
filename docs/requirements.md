@@ -353,12 +353,14 @@ only to hardware safety.
   admins whether a name or address is registered.
 - An approved machine is probed, accepting only the host key it reported. If
   slaim can use it, it is registered with the SSH defaults and ready at once,
-  and that host key is the only one trusted at its address from then on. If
-  not, nothing is changed; the page and the command both say why.
+  and that host key is the only one trusted at its address from then on, also
+  if the extra ssh arguments switch the check off, and also after the machine
+  is removed. If not, nothing is changed; the page and the command both say why.
 - A machine that is registered already under the same name and address may join
   again, e.g. after it was installed anew: its host key is replaced, and its
   labels, limits and note stay. The same name at another address, or the same
-  address under another name, cannot be approved.
+  address under another name, cannot be approved, nor can a machine whose
+  address is registered under two names.
 - Requests to join are kept in memory, for an hour and up to a fixed number.
 - An admin can also register a host by hand on the Machines page, after the
   join command has only set up the account (`--account-only`): hostname or

@@ -1,5 +1,5 @@
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -157,17 +157,16 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     return { code, done };
   }
 
+  const otherKey = `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${"A".repeat(43)}`;
+
   it("lets a machine join by the link that the join command shows, and trusts the host key it reports and no other", async () => {
     const w = workers[1]!;
     const { command } = (await api("GET", "/api/admin/join")).body;
     expect(command).toBe(`curl -fsSL ${head.url.replace("127.0.0.1", "host.docker.internal")}/join.sh | sudo sh`);
-    // Host keys count here: the other tests' arguments, which ignore them, are set again below. No other machine is registered yet.
-    const { extraArgs } = head.slaim.settings.get("ssh");
-    head.slaim.settings.update("ssh", { extraArgs: ["-o", "LogLevel=ERROR"] }, "admin");
     const hostKey = (await docker("exec", w.container, "cut", "-d", " ", "-f", "1,2", "/etc/ssh/ssh_host_ed25519_key.pub")).trim();
-    const otherKey = `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${"A".repeat(43)}`;
     const trusted = () => readFileSync(join(hostKeysDir, `127.0.0.1:${w.port}`), "utf8");
-    // An address with the key of another machine, as before one is installed anew.
+    // An address with the key of another machine, as before one is installed anew. It counts although the
+    // extra ssh arguments switch the check off.
     executor.trustHostKey({ host: "127.0.0.1", port: w.port }, otherKey);
 
     const joinOnce = async () => {
@@ -206,7 +205,6 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     expect(readdirSync(hostKeysDir)).toEqual([`127.0.0.1:${w.port}`]);
 
     // The other tests need labels, which only a machine added by hand has.
-    head.slaim.settings.update("ssh", { extraArgs }, "admin");
     expect((await api("POST", "/api/admin/machines/w2/drain", {})).status).toBe(200);
     expect((await api("DELETE", "/api/admin/machines/w2")).status).toBe(200);
   });
@@ -237,6 +235,35 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
       expect(added.body.load1).toBeGreaterThanOrEqual(0);
       expect(added.body.measuredAt).toBeGreaterThan(0);
     }
+  });
+
+  it("holds an address to the host key on record at once, whatever connection is open and whoever else vouches for another", async () => {
+    const w = workers[0]!;
+    // Another name for w1, so that its polls are not disturbed.
+    const target = { host: "localhost", port: w.port, user: "slaim", workDir: "slaim" };
+    const hostKey = (await docker("exec", w.container, "cut", "-d", " ", "-f", "1,2", "/etc/ssh/ssh_host_ed25519_key.pub")).trim();
+    const accepted = () => expect(executor.probe(target)).resolves.toMatchObject({ os: "linux" });
+    const refused = () => expect(executor.probe(target)).rejects.toThrow(/Host key verification failed/);
+    await accepted(); // no key on record; the connection stays open
+    executor.trustHostKey(target, otherKey);
+    await refused();
+    executor.trustHostKey(target, hostKey);
+    await accepted();
+    executor.trustHostKey(target, otherKey);
+    await refused();
+    // A line that ssh skips leaves no key to accept.
+    executor.trustHostKey(target, otherKey.replace("AAAAIA", "AAAAIQ"));
+    await refused();
+
+    // The machine's true key is known system-wide, but another one is on record.
+    const systemWide = join(dataDir, "system_known_hosts");
+    writeFileSync(systemWide, `* ${hostKey}\n`);
+    const { extraArgs } = head.slaim.settings.get("ssh");
+    head.slaim.settings.update("ssh", { extraArgs: [...extraArgs, "-o", `GlobalKnownHostsFile=${systemWide}`] }, "admin");
+    executor.trustHostKey(target, otherKey);
+    await refused();
+    await expect(executor.probe(target, otherKey)).rejects.toThrow(/Host key verification failed/);
+    head.slaim.settings.update("ssh", { extraArgs }, "admin");
   });
 
   it("runs a job end to end: upload inputs, pull them in the task, fetch outputs", async () => {

@@ -1,8 +1,12 @@
 import { createHash, randomInt } from "node:crypto";
 import { sq } from "./executor/scripts.ts";
 
-/** An ed25519 host key as `ssh-keygen` writes it, without the comment. */
-export const HOST_KEY = /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$/;
+/**
+ * An ed25519 host key as `ssh-keygen` writes it, without the comment. The
+ * first letter after the fixed part also holds the end of the key's length,
+ * hence A to P: ssh skips a key of another length.
+ */
+export const HOST_KEY = /^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-P][A-Za-z0-9+/]{42}$/;
 
 /** A host key's fingerprint as `ssh-keygen -l` shows it. */
 export const fingerprint = (hostKey: string): string =>
@@ -179,16 +183,19 @@ ask() {
   status=$(printf '%s\\n' "$answer" | tail -n 1)
   answer=$(printf '%s\\n' "$answer" | sed '$d')
 }
-if ! ask --data-urlencode "name=$name" --data-urlencode "address=$address" \\
-  --data-urlencode "hostKey=$(cut -d ' ' -f 1,2 "$host_key")" "$head/api/join"; then
-  echo "The head at $head did not answer. Run the same command again later." >&2
-  exit 1
-fi
-if [ "$status" != 201 ]; then
-  printf '%s\\n' "$answer" >&2
-  exit 1
-fi
-code=$answer
+ask --data-urlencode "name=$name" --data-urlencode "address=$address" \\
+  --data-urlencode "hostKey=$(cut -d ' ' -f 1,2 "$host_key")" "$head/api/join" || status=
+case $status in
+  201) code=$answer ;;
+  4*)
+    printf '%s\\n' "$answer" >&2
+    exit 1
+    ;;
+  *) # none, or one from a proxy in front of the head
+    echo "The head at $head did not answer\${status:+ (HTTP status $status)}. Run the same command again later." >&2
+    exit 1
+    ;;
+esac
 echo
 echo "To add this machine as $name at $address, open this link and log in as an admin:"
 echo

@@ -57,6 +57,7 @@ test("does not offer to add a machine whose name or address is taken, but to ref
   open(() => json(asks({ conflict: "Another machine named m7 is registered, at m7:22." })));
   expect(await screen.findByText(/Another machine named m7/)).toBeTruthy();
   expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Refuse"]);
+  expect(screen.queryByText(/Go on only/)).toBeNull();
 });
 
 test("shows the check of another admin's approval as under way", async () => {

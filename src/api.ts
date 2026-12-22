@@ -113,9 +113,9 @@ function newTasks(tasks: z.infer<typeof taskSchema>[], defaults: z.infer<typeof 
 }
 
 const machineSchema = z.strictObject({
-  // Names stand in addresses, where "." and ".." mean something else.
-  name: z.string().regex(/^[\w.-]+$/).refine((n) => n !== "." && n !== "..", { message: 'must not be "." or ".."' }),
-  // Not with a "-" in front: ssh would take it for an option.
+  // Names stand in addresses, where "." and ".." mean something else. Neither a name, which is the default
+  // host, nor a host starts with "-": ssh would take it for an option.
+  name: z.string().regex(/^[\w.][\w.-]*$/).refine((n) => n !== "." && n !== "..", { message: 'must not be "." or ".."' }),
   host: z.string().regex(/^[\w.:][\w.:-]*$/).optional(),
   port: z.number().int().positive().optional(),
   sshUser: sshUserSchema.optional(),
@@ -317,7 +317,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const asked = machineSchema.safeParse({ name: field("name"), host, port: port && Number(port) });
     if (!asked.success) {
       return c.text(
-        `slaim takes no machine named "${field("name")}" at "${field("address")}": both have letters, digits, ".", "_" and "-" only, and the address may end in ":PORT". ` +
+        `slaim takes no machine named "${field("name")}" at "${field("address")}": both have letters, digits, ".", "_" and "-" only, with no "-" in front, and the address may end in ":PORT". ` +
           "To choose others, end the command with: sudo sh -s -- --name NAME --address HOST[:PORT]",
         400,
       );
@@ -837,12 +837,13 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   /** Where approving a request leads as things are now: to a new machine, to the one of this name and address, or nowhere because of a conflict. */
   const placeOf = (r: JoinRequest) => {
     const named = store.getMachine(r.name);
-    const there = store.listMachines().find((m) => addressOf(m) === addressOf(r));
+    // By hand, several machines can be registered at one address.
+    const other = store.listMachines().find((m) => m.name !== r.name && addressOf(m) === addressOf(r));
     let conflict: string | null = null;
     if (named && addressOf(named) !== addressOf(r)) {
       conflict = `Another machine named ${r.name} is registered, at ${addressOf(named)}. Remove that one first, or run the join command with another name: sudo sh -s -- --name NAME`;
-    } else if (!named && there) {
-      conflict = `The machine at ${addressOf(r)} is registered already, as ${there.name}. To add it as ${r.name}, remove ${there.name} first.`;
+    } else if (other) {
+      conflict = `The machine at ${addressOf(r)} is registered already, as ${other.name}. To let it join as ${r.name}, remove ${other.name} first.`;
     }
     const machine = named ?? newMachine({ name: r.name, host: r.host, port: r.port ?? undefined, labels: [] });
     return { registered: named?.id, target: targetOf(machine), conflict, machine };
@@ -887,7 +888,6 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       if (!isDeepStrictEqual(now, place)) {
         throw new HTTPException(409, { message: `what is registered as ${r.name} or at ${addressOf(r)} was changed meanwhile: look at the request again` });
       }
-      executor.trustHostKey(r, r.hostKey);
       store.transaction(() => {
         const key = hostKeyFingerprint(r.hostKey);
         const user = c.get("user").login;
@@ -898,6 +898,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
           store.addAudit(user, `machines.${r.name}.hostKey`, "(replaced)", key);
         }
         store.updateMachine(r.name, seen.found);
+        executor.trustHostKey(r, r.hostKey); // last: if it fails, nothing is registered, and the other way round
       });
       // What was sent to it before, and failed, no longer counts.
       if (place.registered !== undefined) monitor.forget({ id: place.registered });

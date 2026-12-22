@@ -285,6 +285,7 @@ describe("admin and public pages", () => {
     expect((await c.api("admin", "POST", "/api/admin/machines", { name: "bad name!" })).status).toBe(400);
     // ssh would take it for an option.
     expect((await c.api("admin", "POST", "/api/admin/machines", { name: "m1", host: "-Econfig.json" })).status).toBe(400);
+    expect((await c.api("admin", "POST", "/api/admin/machines", { name: "-Econfig.json" })).status).toBe(400); // its host too
   });
 
   it("refuses the machine names . and .., which an address would swallow, and takes others with dots", async () => {

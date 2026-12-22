@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { PassThrough, type Readable } from "node:stream";
@@ -44,7 +44,8 @@ interface ScriptResult {
 export class SshExecutor implements Executor {
   /** ControlMaster sockets. Socket paths are limited to about 100 characters, so the directory is short and fixed. */
   private controlDir = `/tmp/slaim-ssh-${userInfo().uid}`;
-  private targets = new Map<string, Target>();
+  /** The commands that close the connections which may be open, each once, by its text. */
+  private closing = new Map<string, string[]>();
   private sessions = new Map<string, { active: number; waiting: (() => void)[] }>();
 
   private options: SshOptions;
@@ -56,19 +57,48 @@ export class SshExecutor implements Executor {
 
   private hostKeyFile = ({ host, port }: Pick<Target, "host" | "port">): string => join(this.options.hostKeysDir, `${host.toLowerCase()}:${port ?? 22}`);
 
-  private writeHostKey(file: string, hostKey: string): void {
+  /** Writes a host key to a file that is not in use for any address yet. */
+  private newHostKeyFile(hostKey: string): string {
     mkdirSync(this.options.hostKeysDir, { recursive: true, mode: 0o700 });
+    const file = join(this.options.hostKeysDir, `new-${randomUUID()}`);
     // For any host name: a file is used for one address only, which ~/.ssh/config may give another name.
     writeFileSync(file, `* ${hostKey}\n`);
+    return file;
   }
 
   trustHostKey(address: Pick<Target, "host" | "port">, hostKey: string): void {
-    this.writeHostKey(this.hostKeyFile(address), hostKey);
+    renameSync(this.newHostKeyFile(hostKey), this.hostKeyFile(address));
+  }
+
+  /**
+   * How ssh checks the target's host key, and which connection it may share.
+   * With a key on record, that one alone is accepted: these options stand
+   * before the admins' arguments, as ssh takes the first value it is given.
+   * The connection is shared only among commands with the same key on
+   * record: one that is open has not been checked against another.
+   */
+  private hostKeyArgs(target: Connection): string[] {
+    const shared = (name: string) => ["-o", "ControlMaster=auto", "-o", `ControlPath=${this.controlDir}/${name}`, "-o", "ControlPersist=120"];
+    const file = target.newHostKey ?? this.hostKeyFile(target);
+    let known;
+    try {
+      known = readFileSync(file);
+    } catch (e) {
+      // Any other failure is one of the command: a key that cannot be read must not count as none.
+      if (target.newHostKey || (e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      return [...shared("%C"), "-o", "StrictHostKeyChecking=accept-new"];
+    }
+    return [
+      ...(target.newHostKey ? ["-o", "ControlPath=none"] : shared(`%C-${createHash("sha256").update(known).digest("hex").slice(0, 12)}`)),
+      "-o", "StrictHostKeyChecking=yes",
+      "-o", "HostKeyAlgorithms=ssh-ed25519",
+      "-o", `UserKnownHostsFile="${file.replaceAll("%", "%%")}"`,
+      "-o", "GlobalKnownHostsFile=/dev/null",
+    ];
   }
 
   /** The command line that gives a POSIX shell on the target, reading its script from stdin. */
   protected argv(target: Connection, ...sshArgs: string[]): string[] {
-    const hostKeyFile = target.newHostKey ?? this.hostKeyFile(target);
     return [
       "ssh",
       "-o", "BatchMode=yes",
@@ -76,16 +106,10 @@ export class SshExecutor implements Executor {
       // A connection that died silently is given up after 15 s (three
       // unanswered messages by default), long before a slow command is.
       "-o", "ServerAliveInterval=5",
-      "-o", "StrictHostKeyChecking=accept-new",
-      ...(target.newHostKey
-        ? ["-o", "ControlPath=none"]
-        : ["-o", "ControlMaster=auto", "-o", `ControlPath=${this.controlDir}/%C`, "-o", "ControlPersist=120"]),
+      ...this.hostKeyArgs(target),
       "-i", this.options.keyPath,
       ...(target.port ? ["-p", String(target.port)] : []),
       ...(this.options.extraArgs?.() ?? []),
-      // After the admins' arguments: ssh takes the first value it is given for an option. The file takes the place
-      // of the account's known_hosts: beside it, an old key of another type there could make ssh ask for that type.
-      ...(existsSync(hostKeyFile) ? ["-o", "HostKeyAlgorithms=ssh-ed25519", "-o", `UserKnownHostsFile="${hostKeyFile.replaceAll("%", "%%")}"`] : []),
       ...sshArgs,
       "-l", target.user,
       target.host,
@@ -95,9 +119,7 @@ export class SshExecutor implements Executor {
 
   /** Waits for a free session of this kind on the host; the result gives it back. */
   private async acquire(target: Connection, kind: SessionKind): Promise<() => void> {
-    const host = `${target.user}@${target.host}:${target.port}`;
-    if (!target.newHostKey) this.targets.set(host, target); // else nothing is left open
-    const key = `${kind} ${host}`;
+    const key = `${kind} ${target.user}@${target.host}:${target.port}`;
     let s = this.sessions.get(key);
     if (!s) this.sessions.set(key, (s = { active: 0, waiting: [] }));
     const slot = s;
@@ -112,6 +134,10 @@ export class SshExecutor implements Executor {
 
   private spawnShell(target: Connection, script: string): ChildProcess {
     const [command, ...args] = this.argv(target);
+    if (!target.newHostKey) { // else nothing is left open
+      const close = this.argv(target, "-O", "exit");
+      this.closing.set(close.join(" "), close);
+    }
     const child = spawn(command!, args, { stdio: ["pipe", "pipe", "pipe"] });
     child.stdin!.on("error", () => {}); // the exit status reports a dead connection
     child.stdin!.end(script + "\n");
@@ -189,8 +215,7 @@ export class SshExecutor implements Executor {
   }
 
   async probe(target: Target, hostKey?: string): Promise<ProbeResult> {
-    const newHostKey = hostKey && join(this.options.hostKeysDir, `new-${randomUUID()}`);
-    if (newHostKey) this.writeHostKey(newHostKey, hostKey);
+    const newHostKey = hostKey && this.newHostKeyFile(hostKey);
     try {
       return scripts.parseProbe(await this.runOk({ ...target, newHostKey }, scripts.probeScript(target.workDir)));
     } finally {
@@ -229,10 +254,9 @@ export class SshExecutor implements Executor {
   /** Closes the ControlMaster connections. */
   async close(): Promise<void> {
     await Promise.all(
-      [...this.targets.values()].map(
-        (target) =>
+      [...this.closing.values()].map(
+        ([command, ...args]) =>
           new Promise<void>((resolve) => {
-            const [command, ...args] = this.argv(target, "-O", "exit");
             spawn(command!, args, { stdio: "ignore" }).on("close", () => resolve()).on("error", () => resolve());
           }),
       ),

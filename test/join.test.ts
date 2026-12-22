@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -87,6 +87,19 @@ describe("join requests", () => {
 });
 
 describe("a machine that asks to join", () => {
+  it("must report a host key that ssh does not skip", () => {
+    const file = join(tempDir(), "k.pub");
+    /** Whether ssh-keygen can read a key with this letter where the end of its length is. */
+    const readable = (letter: string) => {
+      writeFileSync(file, `${HOSTKEY.slice(0, -43)}${letter}${"A".repeat(42)}\n`);
+      return spawnSync("ssh-keygen", ["-l", "-f", file]).status === 0;
+    };
+    for (const [letter, ok] of [["A", true], ["P", true], ["Q", false], ["/", false]] as const) {
+      expect(readable(letter), letter).toBe(ok);
+      expect(HOST_KEY.test(readFileSync(file, "utf8").trim()), letter).toBe(ok);
+    }
+  });
+
   it("is registered once an admin approves, and ready at once; until then the head does not connect to it", async () => {
     const c = testCluster();
     c.executor.addWorker("gate.lab", { cores: 3 });
@@ -158,7 +171,7 @@ describe("a machine that asks to join", () => {
     const c = testCluster();
     for (const bad of [
       { name: "" }, { name: "a b" }, { name: ".." }, { address: "" }, { address: "m1:x" }, { address: "m1:0" }, { address: "fe80::1" }, { address: "m1;reboot" },
-      { address: "-Econfig.json" }, // an option of ssh
+      { address: "-Econfig.json" }, { name: "-Econfig.json", address: "m1" }, // an option of ssh
       { hostKey: "" }, { hostKey: `${HOSTKEY} root@m1` }, { hostKey: `${HOSTKEY}\n* ${HOSTKEY}` }, { hostKey: HOSTKEY.replace("ssh-ed25519", "ssh-rsa") },
     ]) {
       expect((await ask(c, bad)).status, JSON.stringify(bad)).toBe(400);
@@ -183,6 +196,34 @@ describe("a machine that asks to join", () => {
     // Once the other one is gone, the same link works.
     c.slaim.store.deleteMachine("m1");
     expect((await answer(c, name.text, "approve")).body.state).toBe("joined");
+  });
+
+  it("cannot be let in under one of two names that are registered at its address", async () => {
+    const c = testCluster();
+    await c.addMachine("m1");
+    await c.addMachine("m2", {}, { host: "m1" });
+    for (const [name, other] of [["m1", "m2"], ["m2", "m1"]] as const) {
+      const { text: code } = await ask(c, { name, address: "m1" });
+      expect((await request(c, code)).body).toMatchObject({ registered: true, conflict: expect.stringMatching(`as ${other}\\. .*remove ${other} first`) });
+      expect((await answer(c, code, "approve")).status).toBe(409);
+    }
+    expect(c.executor.hostKeys.size).toBe(0);
+  });
+
+  it("is registered together with its host key, or not at all", async () => {
+    const c = testCluster();
+    c.executor.addWorker("m1");
+    const { text: code } = await ask(c);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const fail of [vi.spyOn(c.executor, "trustHostKey"), vi.spyOn(c.slaim.store, "addAudit")]) {
+      fail.mockImplementationOnce(() => { throw new Error("disk full"); });
+      expect(await answer(c, code, "approve")).toMatchObject({ status: 500, body: { error: "disk full" } });
+      expect(c.slaim.store.listMachines()).toEqual([]);
+      expect(c.slaim.store.listAudit(10)).toEqual([]);
+      expect(c.executor.hostKeys.size).toBe(0);
+      expect((await outcome(c, code)).status).toBe(202);
+    }
+    expect((await answer(c, code, "approve")).body.state).toBe("joined");
   });
 
   it("that is registered already keeps its registration and gets the new host key trusted, if slaim can use it", async () => {
@@ -375,8 +416,10 @@ describe("the join script", () => {
   it("says so when the head refuses the name, or does not answer at all", async () => {
     const m = await newMachine();
     expect(await (await m.run("--name", "a b")).done).toMatchObject({ code: 1, err: expect.stringContaining('no machine named "a b"') });
+    m.state.away = true; // a proxy answers in its place
+    expect(await (await m.run()).done).toMatchObject({ code: 1, err: expect.stringMatching(/^The head at \S+ did not answer \(HTTP status 502\)\. Run the same command again later\.\n$/) });
     m.command("curl", "exit 7");
-    expect(await (await m.run()).done).toMatchObject({ code: 1, err: expect.stringContaining("did not answer") });
+    expect(await (await m.run()).done).toMatchObject({ code: 1, err: expect.stringMatching(/ did not answer\. Run/) });
   });
 
   it("asks for the SSH server first when there is no host key, and changes nothing", async () => {

@@ -22,7 +22,7 @@ function Decision({ request: r, pending, onAnswer }: { request: JoinRequest; pen
       ) : (
         <Text size="sm">slaim will connect to it over SSH and check it. If all is well, the policy agent may run users' tasks there at once.</Text>
       )}
-      <Text size="sm">Go on only if you ran the join command on that machine yourself. Its terminal shows the same host key.</Text>
+      {!r.conflict && <Text size="sm">Go on only if you ran the join command on that machine yourself. Its terminal shows the same host key.</Text>}
       <Group gap="sm">
         {!r.conflict && (
           <Button size="md" loading={checking} disabled={pending !== null} onClick={() => onAnswer("approve")}>{r.registered ? "Trust and check" : `Add ${r.name}`}</Button>
