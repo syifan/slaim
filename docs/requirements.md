@@ -365,6 +365,8 @@ only to hardware safety.
   be several, each with a sign-in of its own, as each API key is of one model.
   To sign in to an account adds a model on its subscription, and there is no
   other way to add one; removing it signs out of that account and of no other.
+  Models from version 8 of the database may share an account; it is signed out
+  with the last of them.
   No model changes to a subscription, from it or to another one.
   - An admin signs in on the website. As OpenAI sends the browser back only to
     its own computer, the admin copies the address of that page, which does

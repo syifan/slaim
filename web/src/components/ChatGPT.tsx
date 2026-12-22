@@ -90,7 +90,7 @@ function SignIn({ offers, signIn, changes, onSignedIn }: SignInProps) {
 
 /** Adds a model on a ChatGPT subscription, by signing in to its account. `accounts` are those that were signed out before. */
 export function AddSubscription({ accounts, ...signIn }: Omit<SignInProps, "offers"> & { accounts: ChatGPTAccount[] }) {
-  const known = accounts.filter((a) => a.email).map((a) => ({ label: `Continue as ${a.email}`, account: a.id as string | null }));
+  const known: SignInProps["offers"] = accounts.map(({ id, email }) => ({ label: `Continue ${email ? `as ${email}` : `with a saved account (****${id.slice(-4)})`}`, account: id }));
   return (
     <Stack gap="sm" align="flex-start" w="100%">
       <Text size="sm">Sign in with the ChatGPT account whose subscription is to pay for the agent.</Text>

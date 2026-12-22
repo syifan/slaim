@@ -498,6 +498,25 @@ describe("signing out of ChatGPT", () => {
     await signIn(c);
   });
 
+  it("ends the renewed session also if the same person has signed in anew before the renewal is over", async () => {
+    const c = await onPlan();
+    pass(HOUR);
+    const renewed = hold(TOKEN);
+    const renewing = access(c);
+    await vi.waitFor(() => expect(openai.to(TOKEN)).toHaveLength(2));
+    const signedOut = signOut(c);
+    await vi.waitFor(async () => expect((await view(c)).state).toBe("none"));
+    await signIn(c, null); // what was kept of the account before is forgotten
+    const anew = await view(c);
+    expect(anew.id).not.toBe("client-1");
+    renewed();
+    await expect(renewing).rejects.toThrow(/signed out of ChatGPT/);
+    expect((await signedOut).body).toEqual({ revoked: true });
+    expect(openai.to(REVOKE).map((r) => [r.form.client_id, r.form.token])).toEqual([["client-1", "refresh-token-5"]]);
+    expect(await view(c)).toEqual(anew);
+    expect(await test(c)).toEqual({ ok: true });
+  });
+
   it("ends a run that waits for a renewal: nothing is asked with the new token, nor with another account's", async () => {
     const c = cluster({ agentPausesMs: THREE_ROUNDS });
     await addModel(c, other);

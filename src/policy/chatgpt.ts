@@ -332,10 +332,10 @@ export class ChatGPTAccount {
 
   private async renew(refresh: string): Promise<Tokens> {
     const { since } = this.stored!;
-    /** Changes the session, unless somebody has signed out meanwhile. */
+    /** Changes the session, unless somebody has signed out meanwhile, since when the account may even be forgotten. */
     const change = (tokens: Tokens | undefined) => {
-      const stored = this.stored!;
-      if (stored.since === since) this.accounts.save({ ...stored, tokens });
+      const { stored } = this;
+      if (stored && stored.since === since) this.accounts.save({ ...stored, tokens });
       // They serve only to end the session then, and are not stored again.
       else if (tokens) this.accounts.remember(tokens);
     };

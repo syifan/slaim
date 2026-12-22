@@ -390,9 +390,9 @@ test("another ChatGPT subscription is added like the first one, with a sign-in o
 
 test("an account that was signed out is offered again, next to another one", async () => {
   vi.stubGlobal("open", () => null);
-  const writes = await agentPage([OPENAI, { ...PLAN, account: BOB.id }], [{ ...ADA, state: "none", since: null }, BOB], signingIn);
+  const writes = await agentPage([OPENAI, { ...PLAN, account: BOB.id }], [{ ...ADA, state: "none", since: null }, BOB, { ...BOB, id: "client-7xyz", state: "none", email: null }], signingIn);
   const page = await addSubscription();
-  expect(buttons(page)).toEqual(["Continue as ada@example.com", "Use another account", "Cancel"]);
+  expect(buttons(page)).toEqual(["Continue as ada@example.com", "Continue with a saved account (****7xyz)", "Use another account", "Cancel"]);
   await userEvent.click(page.getByRole("button", { name: "Continue as ada@example.com" }));
   await userEvent.type(await page.findByLabelText("Address of the page that does not load"), `${ADDRESS}{Enter}`);
   await waitFor(() => expect(listed()).toHaveLength(3));

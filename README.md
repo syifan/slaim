@@ -248,10 +248,13 @@ Each subscription has a sign-in of its own: to add another one, do the same
 again with another ChatGPT account. Each has its own limit, and when one is
 reached the next model in the list takes over. An account that you add twice does
 not give you more: both share one limit, unless they are in different ChatGPT
-workspaces. Removing a subscription signs out of its account and of no other:
-slaim ends the session at OpenAI and deletes the tokens, and a run that was using
-it uses no more answers. slaim remembers the account without a session, and offers
-it when you add a subscription again.
+workspaces.
+
+Removing a subscription signs out of its account and of no other: slaim ends the
+session at OpenAI and deletes the tokens, and a run that was using it uses no
+more answers. (Models from an earlier version may share an account, which is
+signed out with the last of them.) slaim remembers the account without a session,
+and offers it when you add a subscription again.
 
 A model on a subscription has no key and no base URL: its tokens go to OpenAI
 only. The database holds, in plain text like a key, the access token (valid
