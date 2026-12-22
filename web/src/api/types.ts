@@ -124,6 +124,8 @@ export interface Job {
   acceptsTasks: boolean;
   /** For its tasks that do not say otherwise, also those added later. */
   defaultResources: Partial<Resources>;
+  /** The same for a task's `estimateMinutes`. */
+  defaultEstimateMinutes: number | null;
   /** When the job last began to have pending tasks, or last had one started if that is later. */
   waitingSince: number;
   longWaitNotifiedAt: number | null;
@@ -151,6 +153,8 @@ export interface Task extends Resources {
   idx: number;
   command: string;
   env: Record<string, string>;
+  /** How long it takes, as its owner expects; null if they did not say. It limits nothing. */
+  estimateMinutes: number | null;
   /** Names the program: tasks that differ only in argument values share it. */
   fingerprint: string;
   /** Names the exact command and environment. */

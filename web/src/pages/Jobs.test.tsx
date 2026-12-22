@@ -10,7 +10,7 @@ const me: User = { login: "me", isAdmin: false, createdAt: 0 };
 const two = { cores: 2, memoryMb: 4096, gpus: 0, diskMb: 0 };
 const job = (id: number, user: string, state: Job["state"], name: string): Job => ({
   id, user, name, sessionId: id + 100, state, intent: "", taskResources: { min: two, max: two }, coresInUse: state === "running" ? 6 : 0, os: null, arch: null, labels: [],
-  held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, waitingSince: 1, longWaitNotifiedAt: null, pendingOn: state === "pending" ? [{ machine: "m1", tasks: 3 }] : [], messages: 0, awaitingReply: false, createdAt: 1_800_000_000_000, taskCounts: { [state === "held" ? "queued" : state]: 3 },
+  held: false, cancelled: false, acceptsTasks: false, defaultResources: {}, defaultEstimateMinutes: null, waitingSince: 1, longWaitNotifiedAt: null, pendingOn: state === "pending" ? [{ machine: "m1", tasks: 3 }] : [], messages: 0, awaitingReply: false, createdAt: 1_800_000_000_000, taskCounts: { [state === "held" ? "queued" : state]: 3 },
 });
 const mine = job(1, "me", "running", "fir sweep");
 const theirs = job(2, "alice", "succeeded", "training");

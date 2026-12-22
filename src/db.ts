@@ -7,13 +7,20 @@ import { DEFAULT_PARAMS, type Learnt, type MemoryHistory, type ProgramMemory, ty
 
 /**
  * Raise this with a change of SCHEMA that a database made before it does not
- * get, or that the slaim from before could not work with: there are no
- * migrations, so a database of another version is refused. A new table alone
- * is no such change: it is made when the database is next opened, and the
- * slaim from before leaves it alone. The version is kept in the file as
- * SQLite's `user_version`, which is 0 in those from before versions were counted.
+ * get, or that the slaim from before could not work with: a database of
+ * another version is refused, but for the one that FROM_BEFORE converts. A
+ * new table or index alone is no such change: it is made when the database is
+ * next opened, and the slaim from before leaves it alone. The version is kept
+ * in the file as SQLite's `user_version`, which is 0 in those from before
+ * versions were counted.
  */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
+
+/** Makes a database of the version before this one what SCHEMA says of the tables it has; all rows stay. */
+const FROM_BEFORE = `
+ALTER TABLE jobs ADD COLUMN defaultEstimateMinutes REAL;
+ALTER TABLE tasks ADD COLUMN estimateMinutes REAL;
+`;
 
 /**
  * SQLite schema and data access. Column names are camelCase so rows map
@@ -63,6 +70,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   cancelled INTEGER NOT NULL DEFAULT 0,
   acceptsTasks INTEGER NOT NULL DEFAULT 0, -- submitted as open, and neither closed nor cancelled since
   defaultResources TEXT NOT NULL,  -- JSON; what its tasks declare unless they say otherwise
+  defaultEstimateMinutes REAL,     -- the same for estimateMinutes; null: none
   waitingSince INTEGER NOT NULL,   -- when it last began to have pending tasks, or last had one started if that is later
   longWaitNotifiedAt INTEGER,
   createdAt INTEGER NOT NULL
@@ -84,6 +92,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   command TEXT NOT NULL,
   env TEXT NOT NULL DEFAULT '{}',
   cores REAL NOT NULL, memoryMb REAL NOT NULL, gpus INTEGER NOT NULL, diskMb REAL NOT NULL,
+  estimateMinutes REAL,            -- how long it takes, as its owner expects; null: not said
   fingerprint TEXT NOT NULL,       -- names the program, whatever its argument values
   commandKey TEXT NOT NULL,        -- names the exact command and environment
   state TEXT NOT NULL DEFAULT 'queued', -- see TaskState
@@ -320,6 +329,8 @@ export interface Job {
   acceptsTasks: boolean;
   /** For its tasks that do not say otherwise, also those added later. */
   defaultResources: Partial<Resources>;
+  /** The same for a task's `estimateMinutes`. */
+  defaultEstimateMinutes: number | null;
   /** When the job last began to have pending tasks, or last had one started if that is later. */
   waitingSince: number;
   longWaitNotifiedAt: number | null;
@@ -370,6 +381,8 @@ export interface Task extends Resources {
   idx: number;
   command: string;
   env: Record<string, string>;
+  /** How long it takes, as its owner expects; null if they did not say. It limits nothing. */
+  estimateMinutes: number | null;
   /** Names the program: tasks that differ only in argument values share it. */
   fingerprint: string;
   /** Names the exact command and environment (see `commandKey`). */
@@ -610,12 +623,16 @@ export interface NewJob {
   acceptsTasks?: boolean;
   /** Kept for tasks added later; `tasks` have them filled in already. */
   defaultResources?: Partial<Resources>;
+  /** Likewise. */
+  defaultEstimateMinutes?: number | null;
   tasks: NewTask[];
 }
 
 export interface NewTask extends Resources {
   command: string;
   env: Record<string, string>;
+  /** How long it takes, as its owner expects (default: not said). */
+  estimateMinutes?: number | null;
   fingerprint: string;
 }
 
@@ -781,8 +798,12 @@ export function commandKey(command: string, env: Record<string, string>): string
  * Of tasks as a client sends them, before the job's defaults are filled in:
  * equal for the same tasks in the same order, however the JSON is written.
  */
-export function contentHash(tasks: { command: string; env: Record<string, string>; resources: Partial<Resources> }[]): string {
-  const content = tasks.map(({ command, env, resources: r }) => [command, sortedEnv(env), r.cores, r.memoryMb, r.gpus, r.diskMb]);
+export function contentHash(tasks: { command: string; env: Record<string, string>; resources: Partial<Resources>; estimateMinutes?: number | undefined }[]): string {
+  const content = tasks.map(({ command, env, resources: r, estimateMinutes }) => [
+    command, sortedEnv(env), r.cores, r.memoryMb, r.gpus, r.diskMb,
+    // Only if given: a batch from before there were estimates keeps its hash.
+    ...(estimateMinutes === undefined ? [] : [estimateMinutes]),
+  ]);
   return createHash("sha256").update(JSON.stringify(content)).digest("base64url");
 }
 
@@ -924,23 +945,25 @@ function resourceRange(rows: TasksInState[]): ResourceRange | null {
 export class SchemaVersionError extends Error {}
 
 /**
- * Refuses a database with another schema than this version's; a missing or
- * empty one passes. Reads only: opened for writing, SQLite might already
- * change the file, by moving what is left in its write-ahead log into it.
+ * Refuses a database that is neither of this version nor of the one before;
+ * a missing or empty one passes. Returns whether it is of the one before.
+ * Reads only: opened for writing, SQLite might already change the file, by
+ * moving what is left in its write-ahead log into it.
  */
-function checkSchemaVersion(path: string): void {
-  if (!existsSync(path)) return;
+function isFromBefore(path: string): boolean {
+  if (!existsSync(path)) return false;
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     const { version, tables } = db
       .prepare("SELECT (SELECT user_version FROM pragma_user_version) AS version, (SELECT count(*) FROM sqlite_master) AS tables")
       .get() as { version: number; tables: number };
-    if (tables > 0 && version !== SCHEMA_VERSION) {
+    if (tables > 0 && version !== SCHEMA_VERSION && version !== SCHEMA_VERSION - 1) {
       throw new SchemaVersionError(
         `${path} was made by another version of slaim (its schema is version ${version}, this slaim needs ${SCHEMA_VERSION}), and slaim cannot convert it. ` +
           "Start slaim with a new data directory. The old one was not changed and still works with the version that made it.",
       );
     }
+    return tables > 0 && version !== SCHEMA_VERSION;
   } finally {
     db.close();
   }
@@ -949,15 +972,15 @@ function checkSchemaVersion(path: string): void {
 export class Store {
   private db: DatabaseSync;
 
-  /** Throws a `SchemaVersionError` for a database with another schema. */
+  /** Converts a database of the version before in place; throws a `SchemaVersionError` for any other version. */
   constructor(path: string) {
-    checkSchemaVersion(path);
+    const fromBefore = isFromBefore(path);
     this.db = new DatabaseSync(path);
     // The settings hold the policy agent's API key: the file is for the head's account only.
     chmodSync(path, 0o600);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
-    // Together, so that a head stopped in between leaves no tables without their version.
-    this.transaction(() => this.db.exec(`${SCHEMA}; PRAGMA user_version = ${SCHEMA_VERSION};`));
+    // Together, so that a head stopped in between leaves no tables without their version, nor a database half converted.
+    this.transaction(() => this.db.exec(`${fromBefore ? FROM_BEFORE : ""}${SCHEMA}; PRAGMA user_version = ${SCHEMA_VERSION};`));
   }
 
   close(): void {
@@ -1170,10 +1193,10 @@ export class Store {
       const sessionId = this.run("INSERT INTO sessions (user, createdAt) VALUES (?, ?)", j.user, now).id;
       if (j.intent) this.opens(sessionId, { author: j.user, token: j.tokenName ?? null, text: j.intent });
       const jobId = this.run(
-        `INSERT INTO jobs (user, name, sessionId, os, arch, labels, token, held, acceptsTasks, defaultResources, waitingSince, createdAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO jobs (user, name, sessionId, os, arch, labels, token, held, acceptsTasks, defaultResources, defaultEstimateMinutes, waitingSince, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         j.user, j.name, sessionId, j.os, j.arch,
-        JSON.stringify(j.labels), j.token, j.held ? 1 : 0, j.acceptsTasks ? 1 : 0, JSON.stringify(j.defaultResources ?? {}), now, now,
+        JSON.stringify(j.labels), j.token, j.held ? 1 : 0, j.acceptsTasks ? 1 : 0, JSON.stringify(j.defaultResources ?? {}), j.defaultEstimateMinutes ?? null, now, now,
       ).id;
       this.insertTasks(jobId, 0, j.tasks);
       return jobId;
@@ -1182,10 +1205,10 @@ export class Store {
 
   private insertTasks(jobId: number, firstIndex: number, tasks: NewTask[]): void {
     const insert = this.prepare(
-      "INSERT INTO tasks (jobId, idx, command, env, cores, memoryMb, gpus, diskMb, fingerprint, commandKey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO tasks (jobId, idx, command, env, cores, memoryMb, gpus, diskMb, estimateMinutes, fingerprint, commandKey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
     tasks.forEach((t, i) =>
-      insert.run(jobId, firstIndex + i, t.command, JSON.stringify(t.env), t.cores, t.memoryMb, t.gpus, t.diskMb, t.fingerprint, commandKey(t.command, t.env)));
+      insert.run(jobId, firstIndex + i, t.command, JSON.stringify(t.env), t.cores, t.memoryMb, t.gpus, t.diskMb, t.estimateMinutes ?? null, t.fingerprint, commandKey(t.command, t.env)));
   }
 
   /**
@@ -1196,7 +1219,7 @@ export class Store {
    * is to be added does `complete` fill in the job's defaults; if it throws,
    * nothing is added.
    */
-  appendTasks(jobId: number, batchId: string, hash: string, complete: (defaults: Partial<Resources>) => NewTask[]): AppendResult {
+  appendTasks(jobId: number, batchId: string, hash: string, complete: (job: Job) => NewTask[]): AppendResult {
     return this.transaction(() => {
       const known = this.get<Batch & { contentHash: string }>(
         "SELECT batchId, firstIndex, count, contentHash FROM batches WHERE jobId = ? AND batchId = ?", jobId, batchId,
@@ -1208,7 +1231,7 @@ export class Store {
       const job = this.getJob(jobId);
       if (!job?.acceptsTasks) return { outcome: "refused" };
 
-      const tasks = complete(job.defaultResources);
+      const tasks = complete(job);
       const now = Date.now();
       // Tasks are never removed, so their number is the next index.
       const batch: Batch = { batchId, firstIndex: this.countTasks({ jobId }), count: tasks.length };

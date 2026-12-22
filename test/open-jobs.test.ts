@@ -124,6 +124,18 @@ describe("open jobs", () => {
     expect(c.slaim.store.countTasks({ jobId: 1 })).toBe(2);
   });
 
+  it("fills in the job's estimate where a task of a batch gives none, and tells batches with other estimates apart", async () => {
+    const c = testCluster();
+    expect(await open(c, { estimateMinutes: 30 })).toMatchObject({ defaultEstimateMinutes: 30 });
+    const batch = [{ command: "./sim 0" }, { command: "./sim 1", estimateMinutes: 0.5 }];
+    expect((await append(c, "b1", batch)).status).toBe(201);
+    expect(c.slaim.store.listTasks({ jobId: 1, limit: 10 }).map((t) => t.estimateMinutes)).toEqual([30, 0.5]);
+    expect((await append(c, "b1", batch)).status).toBe(200);
+    expect((await append(c, "b1", [batch[0], { ...batch[1], estimateMinutes: 5 }])).status).toBe(409);
+    expect((await append(c, "b1", [batch[0], { command: "./sim 1" }])).status).toBe(409);
+    expect((await append(c, "b2", [{ command: "./sim 2", estimateMinutes: -1 }])).status).toBe(400);
+  });
+
   it("adds a batch in full or not at all", async () => {
     const c = testCluster();
     await open(c, { resources: { cores: 1 } });

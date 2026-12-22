@@ -65,17 +65,22 @@ const resourcesSchema = z.strictObject({
   diskMb: z.number().min(0).optional(),
 });
 
+/** How long a task takes, as its owner expects: for planning only, it limits nothing. */
+const estimateSchema = z.number().positive().optional();
+
 const taskSchema = z.strictObject({
   command: z.string().min(1),
   env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string()).default({}),
   resources: resourcesSchema.default({}),
+  estimateMinutes: estimateSchema,
 });
 
 const jobSchema = z.strictObject({
   name: z.string().max(200).default(""),
   intent: z.string().max(4000).default(""),
-  /** For the tasks that do not say otherwise. */
+  /** For the tasks that do not say otherwise, as is `estimateMinutes`. */
   resources: resourcesSchema.default({}),
+  estimateMinutes: estimateSchema,
   constraints: z
     .strictObject({
       os: z.enum(["linux", "macos"]).optional(),
@@ -98,17 +103,18 @@ const batchSchema = z.strictObject({
 });
 
 /**
- * Submitted tasks as they are stored: each resource is the task's own, or
- * else the default. One task without cores or memory refuses them all.
+ * Submitted tasks as they are stored: each resource, and the estimate, is the
+ * task's own, or else the job's default. One task without cores or memory
+ * refuses them all.
  */
-function newTasks(tasks: z.infer<typeof taskSchema>[], defaults: z.infer<typeof resourcesSchema>): NewTask[] {
-  return tasks.map(({ command, env, resources }, i) => {
-    const { cores, memoryMb, gpus = 0, diskMb = 0 } = { ...defaults, ...resources };
+function newTasks(tasks: z.infer<typeof taskSchema>[], job: Pick<Job, "defaultResources" | "defaultEstimateMinutes">): NewTask[] {
+  return tasks.map(({ command, env, resources, estimateMinutes = job.defaultEstimateMinutes }, i) => {
+    const { cores, memoryMb, gpus = 0, diskMb = 0 } = { ...job.defaultResources, ...resources };
     if (cores === undefined || memoryMb === undefined) {
       const missing = [cores === undefined && "cores", memoryMb === undefined && "memoryMb"].filter(Boolean).join(" and ");
       throw new HTTPException(400, { message: `tasks[${i}] has no ${missing}: give it in the task's resources, or in the job's for all tasks` });
     }
-    return { command, env, cores, memoryMb, gpus, diskMb, fingerprint: fingerprint(command) };
+    return { command, env, cores, memoryMb, gpus, diskMb, estimateMinutes, fingerprint: fingerprint(command) };
   });
 }
 
@@ -377,6 +383,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   app.post("/api/jobs", async (c) => {
     const j = parse(jobSchema, await bodyWithTasks(c));
     const user = c.get("user").login;
+    const defaults = { defaultResources: j.resources, defaultEstimateMinutes: j.estimateMinutes ?? null };
     // With its event or not at all; so it is with everything that wakes the policy agent.
     const jobId = store.transaction(() => {
       const jobId = store.createJob({
@@ -390,8 +397,8 @@ export function createApi(ctx: ApiContext): Hono<Env> {
         token: newSecret("job"),
         held: j.hold,
         acceptsTasks: j.open,
-        defaultResources: j.resources,
-        tasks: newTasks(j.tasks, j.resources),
+        ...defaults,
+        tasks: newTasks(j.tasks, defaults),
       });
       policy.emit(store.jobSubmitted(store.getJob(jobId)!));
       return jobId;
@@ -445,7 +452,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     const job = ownJob(c);
     const { batchId, tasks } = parse(batchSchema, await bodyWithTasks(c));
     const result = store.transaction(() => {
-      const result = store.appendTasks(job.id, batchId, contentHash(tasks), (defaults) => newTasks(tasks, defaults));
+      const result = store.appendTasks(job.id, batchId, contentHash(tasks), (job) => newTasks(tasks, job));
       // Those of a held job wait for its start, which tells the agent of them all.
       if (result.outcome === "added" && !store.getJob(job.id)!.held) policy.emit({ type: "tasks_queued", jobId: job.id, tasks: result.batch.count });
       return result;
