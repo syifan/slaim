@@ -66,6 +66,8 @@ export class FakeOpenAI {
   expiresIn = 3600;
   /** Changes the claims of the next ID tokens, or the key they are signed with. */
   idToken: { claims?: Record<string, unknown>; key?: CryptoKey } = {};
+  /** Fields that the next answers to a code leave out. */
+  leftOut: string[] = [];
   /** What the next requests get in place of the usual answer; an Error is thrown, as when OpenAI cannot be reached. */
   next: { url: string; answer: Response | Error | (() => Promise<Response>) }[] = [];
   /** The model's answers, in turn. */
@@ -135,7 +137,7 @@ export class FakeOpenAI {
       .setIssuedAt()
       .setExpirationTime("1h")
       .sign(this.idToken.key ?? signing.privateKey);
-    return json(200, { ...this.issue(), id_token, scope: grant.scope });
+    return json(200, { ...this.issue(), id_token, scope: grant.scope, ...Object.fromEntries(this.leftOut.map((field) => [field, undefined])) });
   }
 
   private refresh(form: Record<string, string>): Response {

@@ -77,6 +77,9 @@ interface Rest {
 /** Why a sign-in did not work, for the admin who tried. */
 export class SignInError extends Error {}
 
+const INCOMPLETE = "OpenAI's answer is not complete. Start again.";
+const BUSY = "A sign-in or sign-out is just being finished. Look again in a moment.";
+
 /** OpenAI's sign-in server refused a request. The message has OpenAI's own text, which may repeat what was sent. */
 class Refusal extends Error {
   code: string | undefined;
@@ -97,7 +100,7 @@ class Refusal extends Error {
 }
 
 const tokensSchema = z.object({ access_token: z.string().min(1), refresh_token: z.string().min(1), expires_in: z.number().positive() });
-const signedInSchema = tokensSchema.extend({ id_token: z.string(), scope: z.string() });
+const signedInSchema = z.object({ id_token: z.string(), scope: z.string() });
 
 const received = (t: z.infer<typeof tokensSchema>): Connection["tokens"] => {
   const now = Date.now();
@@ -248,7 +251,7 @@ export class ChatGPT {
     // The code has been used.
     this.attempts.delete(admin);
     const given = signedInSchema.safeParse(body);
-    if (!given.success) throw new SignInError("OpenAI's answer is not complete. Start again.");
+    if (!given.success) throw new SignInError(INCOMPLETE);
     const { payload } = await jwtVerify<{ nonce?: string; email?: string }>(given.data.id_token, this.keys, {
       issuer: ISSUER, audience: clientId, algorithms: ["RS256"], requiredClaims: ["sub", "exp", "nonce"], clockTolerance: 60,
     }).catch((e: Error) => {
@@ -266,29 +269,36 @@ export class ChatGPT {
       this.save({ ...account, since: connection.since, askAgain: true });
       throw new SignInError("You are signed in, but did not allow slaim to use your ChatGPT plan. Start again, and allow it.");
     }
+    // Only now: without that permission OpenAI may leave out some of the tokens.
+    const tokens = tokensSchema.safeParse(body);
+    if (!tokens.success) throw new SignInError(INCOMPLETE);
     this.resting = null;
-    this.save({ ...account, since: Date.now(), tokens: received(given.data) });
+    this.save({ ...account, since: Date.now(), tokens: received(tokens.data) });
   }
 
   /** There is one session at most: one that is replaced could not be ended any more. */
   private refuseIfTaken(): void {
-    if (this.finishing) throw new SignInError("A sign-in is just being finished. Look again in a moment.");
     if (this.view().state === "connected") throw new SignInError("Somebody is signed in to ChatGPT already. Sign out first.");
+    // A renewal still under way is of the session before, and would put its tokens in place of the new ones.
+    if (this.finishing || this.renewal) throw new SignInError(BUSY);
   }
 
   /**
-   * Forgets the tokens and calls `signedOut` in the same moment, with what
+   * Ends the session here and calls `signedOut` in the same moment, with what
    * was before; only then tells OpenAI, which may take a minute. Returns
-   * whether OpenAI ended the session too.
+   * whether OpenAI ended the session too. Throws a SignInError while a
+   * sign-in is being finished, which would undo it.
    */
   async signOut(signedOut: (before: ChatGPTView) => void): Promise<boolean> {
-    // A renewal under way would leave a session that nobody can end.
-    await this.renewal?.catch(() => {});
+    if (this.finishing) throw new SignInError(BUSY);
     const before = this.view();
-    const { hostId, clientId, subject, email, tokens } = this.connection;
-    this.save({ hostId, clientId, subject, email });
+    this.save({ ...this.connection, since: undefined });
     this.resting = null;
     signedOut(before);
+    // The tokens are forgotten after a renewal under way, or it would leave a session that nobody can end.
+    await this.renewal?.catch(() => {});
+    const { hostId, clientId, subject, email, tokens } = this.connection;
+    this.save({ hostId, clientId, subject, email });
     if (!tokens || !clientId) return true;
     const tell = () => this.post(REVOKE_URL, { token: tokens.refresh, token_type_hint: "refresh_token", client_id: clientId });
     try {
@@ -306,15 +316,27 @@ export class ChatGPT {
 
   // ---- using the plan
 
-  /** A valid access token; it is renewed if it ends soon. Throws if the plan is `unavailable`, but with `evenAtRest` not because it is left alone. */
-  async accessToken(evenAtRest = false): Promise<string> {
+  /** Throws if the session since `since` is not the present one: whoever began with it must not go on with another one. */
+  refuseUnless(since: number | null): void {
+    if (this.view().since !== since) throw new Error("Somebody signed out of ChatGPT, or in again, meanwhile.");
+  }
+
+  /**
+   * A valid access token of the session since `since`; it is renewed if it
+   * ends soon. Throws if there is another session or none, or if the plan is
+   * `unavailable`, but with `evenAtRest` not because it is left alone.
+   */
+  async accessToken(since: number | null, evenAtRest = false): Promise<string> {
+    this.refuseUnless(since);
     const { unavailable } = this;
     if (unavailable && !(evenAtRest && this.view().state === "connected")) throw new Error(unavailable);
     const tokens = this.connection.tokens!;
     if (tokens.accessUntil - Date.now() > RENEW_BEFORE_MS) return tokens.access;
     // One at a time: each renewal also replaces the refresh token, and a second use of the same one ends the session.
     this.renewal ??= this.renew(tokens.refresh).finally(() => (this.renewal = null));
-    return this.renewal;
+    const access = await this.renewal;
+    this.refuseUnless(since);
+    return access;
   }
 
   private async renew(refresh: string): Promise<string> {

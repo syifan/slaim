@@ -849,9 +849,9 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   });
   /** Signs out. `revoked`: whether OpenAI ended the session as well. */
   app.delete("/api/admin/chatgpt", async (c) => {
-    const revoked = await chatgpt.signOut((before) => {
+    const revoked = await signingIn(() => chatgpt.signOut((before) => {
       if (before.state !== "none") recordSignIn(c, before);
-    });
+    }));
     return c.json({ revoked });
   });
   app.get("/api/admin/audit", (c) => c.json(store.listAudit(limit(c, 200))));

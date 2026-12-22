@@ -25,13 +25,13 @@ const BROKE_OFF = "OpenAI's answer broke off before its end.";
  * `evenAtRest` it asks OpenAI also while the plan is left alone.
  *
  * It is made for one run and belongs to the session of that moment: once
- * somebody has signed out, no answer is used any more, also if somebody
- * else has signed in since.
+ * somebody has signed out, it asks for nothing more and no answer is used,
+ * also if somebody else has signed in since.
  */
 export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globalThis.fetch, evenAtRest: boolean): LanguageModel {
   const { since } = chatgpt.view();
   // The SDK wants a key; `asPlan` puts the access token in its place.
-  const openai = createOpenAI({ apiKey: "the-chatgpt-plan", baseURL: OPENAI_API, fetch: asPlan(chatgpt, fetch, evenAtRest) });
+  const openai = createOpenAI({ apiKey: "the-chatgpt-plan", baseURL: OPENAI_API, fetch: asPlan(chatgpt, fetch, since, evenAtRest) });
   return wrapLanguageModel({
     model: openai(name),
     middleware: {
@@ -40,7 +40,7 @@ export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globa
       wrapGenerate: async ({ doStream, params }) => {
         try {
           const answer = await whole(await doStream());
-          if (chatgpt.view().since !== since) throw new Error("Somebody signed out of ChatGPT, or in again, during this answer.");
+          chatgpt.refuseUnless(since);
           return answer;
         } catch (e) {
           throw params.abortSignal?.aborted ? e : explained(e, chatgpt, since);
@@ -51,8 +51,8 @@ export function chatgptModel(name: string, chatgpt: ChatGPT, fetch: typeof globa
 }
 
 /** Sends a request with the plan's access token, and to nobody but OpenAI. */
-const asPlan = (chatgpt: ChatGPT, fetch: typeof globalThis.fetch, evenAtRest: boolean): typeof globalThis.fetch => async (url, init) => {
-  const access = await chatgpt.accessToken(evenAtRest);
+const asPlan = (chatgpt: ChatGPT, fetch: typeof globalThis.fetch, since: number | null, evenAtRest: boolean): typeof globalThis.fetch => async (url, init) => {
+  const access = await chatgpt.accessToken(since, evenAtRest);
   const headers = new Headers(init?.headers);
   headers.set("authorization", `Bearer ${access}`);
   const res = await fetch(url, { ...init, headers, body: withNamespace(String(init?.body)), redirect: "error" });
