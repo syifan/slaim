@@ -1,12 +1,12 @@
 import { expectTypeOf, test } from "vitest";
 import type * as Web from "../web/src/api/types.ts";
+import type { AdminSettings } from "../src/api.ts";
 import type { DeviceCode, LoginResult } from "../src/auth.ts";
 import type * as Db from "../src/db.ts";
 import type { OutputFile } from "../src/executor/types.ts";
 import type { JoinRequestView } from "../src/join.ts";
 import type { AgentStatus } from "../src/policy/engine.ts";
 import type { SchedulerParams } from "../src/scheduler.ts";
-import type { SettingsView } from "../src/settings.ts";
 import type { Attention, ClusterSummary } from "../src/views.ts";
 
 /**
@@ -28,7 +28,7 @@ test("the website's API types match the server's", () => {
   expectTypeOf<Web.AgentStatus>().toEqualTypeOf<AgentStatus>();
   expectTypeOf<Web.FileEntry>().toEqualTypeOf<OutputFile>();
   expectTypeOf<Web.SchedulerParams>().toEqualTypeOf<SchedulerParams>();
-  expectTypeOf<Web.Settings>().toEqualTypeOf<SettingsView>();
+  expectTypeOf<Web.Settings>().toEqualTypeOf<AdminSettings>();
   expectTypeOf<Web.AuditEntry>().toEqualTypeOf<Db.AuditEntry>();
   expectTypeOf<Web.DeviceCode>().toEqualTypeOf<DeviceCode>();
   expectTypeOf<Web.LoginResult>().toEqualTypeOf<LoginResult>();

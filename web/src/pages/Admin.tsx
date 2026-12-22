@@ -1,10 +1,11 @@
 import { Button, Group, NativeSelect, PasswordInput, SimpleGrid, Stack, Tabs, Text, Textarea, TextInput } from "@mantine/core";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../api/client.ts";
 import { POLL, useAction, useApiQuery } from "../api/hooks.ts";
-import type { AuditEntry, ProviderSettings, SchedulerParams, Settings, User } from "../api/types.ts";
+import type { AuditEntry, ChatGPT, ProviderSettings, SchedulerParams, Settings, User } from "../api/types.ts";
 import { Notice, NumberField, Page, QueryError, Section, StateChip } from "../components/bits.tsx";
+import { ChatGPTConnection } from "../components/ChatGPTConnection.tsx";
 import { confirmDestructive } from "../components/confirm.tsx";
 import { DataTable } from "../components/DataTable.tsx";
 import { NoteEditor } from "../components/NoteEditor.tsx";
@@ -148,82 +149,119 @@ const PROVIDERS = {
   agent: {
     label: "Model",
     on: "The agent is on.",
-    off: "The agent is off: it has no API key. Sessions wait for an answer until it has one.",
+    off: (lacks: string) => `The agent is off: ${lacks}. Sessions wait for an answer until that changes.`,
     removed: "API key removed: the policy agent starts no more runs",
-    removing: "The policy agent stops: a run in progress is stopped, and it starts no more. The global queue stands still, so new tasks wait there, while tasks already in machines' queues still start. Sessions and intents get no answer until a key is set again.",
+    removing: "The policy agent stops: a run in progress is stopped, and it starts no more. The global queue stands still, so new tasks wait there, while tasks already in machines' queues still start. Sessions and intents get no answer until it is set up again.",
   },
   agentBackup: {
     label: "Backup model",
     on: "The backup is set up.",
-    off: "There is no backup: it has no API key.",
+    off: (lacks: string) => `There is no backup: ${lacks}.`,
     removed: "API key removed: the policy agent has no backup",
     removing: "When the main provider fails, the policy agent has no other to turn to.",
   },
 } as const;
 
-function ProviderForm({ section, settings }: { section: keyof typeof PROVIDERS; settings: ProviderSettings & { maxSteps?: number; wakeMinutes?: number } }) {
+/** Whether the provider can be used, and with what: an API key, or the ChatGPT plan of whoever signed in. */
+function providerState(settings: ProviderSettings, chatgpt: ChatGPT): { setUp: boolean; text: string } {
+  if (settings.provider !== "chatgpt") return settings.apiKeySet ? { setUp: true, text: `API key: ${settings.apiKeyHint}` } : { setUp: false, text: "it has no API key" };
+  if (chatgpt.state === "none") return { setUp: false, text: "nobody is signed in to ChatGPT" };
+  return { setUp: true, text: chatgpt.state === "expired" ? "Its sign-in with ChatGPT has ended." : "Using ChatGPT plan" };
+}
+
+interface ProviderFormProps {
+  section: keyof typeof PROVIDERS;
+  settings: ProviderSettings & { maxSteps?: number; wakeMinutes?: number };
+  chatgpt: ChatGPT;
+  /** What follows from signing out of ChatGPT. */
+  signingOut: string;
+}
+
+function ProviderForm({ section, settings, chatgpt, signingOut }: ProviderFormProps) {
   const says = PROVIDERS[section];
+  const queryClient = useQueryClient();
+  const { setUp, text } = providerState(settings, chatgpt);
   const [form, setForm] = useState({ provider: settings.provider, model: settings.model ?? "", baseURL: settings.baseURL ?? "", maxSteps: String(settings.maxSteps ?? ""), wakeMinutes: String(settings.wakeMinutes ?? ""), apiKey: "" });
   const save = useSaveSettings(section, section === "agent" ? "Policy agent settings saved" : "Backup settings saved");
   const removeKey = useSaveSettings(section, says.removed);
   // Not an action with a notification: the answer stays on the page, next to the settings it is about.
-  const test = useMutation({ mutationFn: () => api<{ ok: boolean; error?: string }>("POST", `${SETTINGS}/${section}/test`) });
+  const test = useMutation({
+    mutationFn: () => api<{ ok: boolean; error?: string }>("POST", `${SETTINGS}/${section}/test`),
+    // It may show that the ChatGPT plan can be used again, or not any more.
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: [SETTINGS] }),
+  });
   const set = (change: Partial<typeof form>) => setForm((current) => ({ ...current, ...change }));
-  const submit = () =>
+  const onPlan = form.provider === "chatgpt";
+  const write = () =>
     save.mutate(
       {
         provider: form.provider,
         model: form.model.trim() || null,
-        baseURL: form.baseURL.trim() || null,
         ...(settings.maxSteps === undefined ? {} : { maxSteps: Number(form.maxSteps) }),
         ...(settings.wakeMinutes === undefined ? {} : { wakeMinutes: Number(form.wakeMinutes) }),
+        ...(onPlan ? { baseURL: null, apiKey: null } : { baseURL: form.baseURL.trim() || null }),
         // An empty field keeps the stored key.
-        ...(form.apiKey ? { apiKey: form.apiKey } : {}),
+        ...(!onPlan && form.apiKey ? { apiKey: form.apiKey } : {}),
       },
       // The key has been handed over: it does not stay on the page, and a later save does not send it again.
       { onSuccess: () => set({ apiKey: "" }) },
     );
+  const submit = () => {
+    if (!onPlan || !settings.apiKeySet) return write();
+    confirmDestructive({
+      title: "Change to the ChatGPT plan?",
+      message: `The plan takes no API key, so slaim forgets the one that is stored (${settings.apiKeyHint}). To change back, you have to enter a key again.`,
+      confirmLabel: "Change and remove key",
+      onConfirm: write,
+    });
+  };
 
   return (
     <form aria-label={says.label} onSubmit={(e) => (e.preventDefault(), submit())}>
       <Stack gap="sm" align="flex-start">
         <Group gap="xs">
-          <StateChip state={settings.apiKeySet ? "enabled" : "disabled"} />
-          <Text size="sm">{settings.apiKeySet ? `${says.on} API key: ${settings.apiKeyHint}` : says.off}</Text>
+          <StateChip state={setUp ? "enabled" : "disabled"} />
+          <Text size="sm">{setUp ? `${says.on} ${text}` : says.off(text)}</Text>
         </Group>
         <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm" w="100%">
           <NativeSelect
             label="Provider"
-            data={[{ value: "openai", label: "OpenAI" }, { value: "anthropic", label: "Anthropic" }]}
+            data={[{ value: "openai", label: "OpenAI" }, { value: "anthropic", label: "Anthropic" }, { value: "chatgpt", label: "ChatGPT plan" }]}
             value={form.provider}
             onChange={(e) => set({ provider: e.currentTarget.value as ProviderSettings["provider"] })}
           />
           <TextInput
             label="Model"
-            placeholder={form.provider === "openai" ? DEFAULT_OPENAI_MODEL : "required"}
+            placeholder={form.provider === "anthropic" ? "required" : DEFAULT_OPENAI_MODEL}
             value={form.model}
             autoCapitalize="none"
             onChange={(e) => set({ model: e.currentTarget.value })}
           />
-          <TextInput
-            label="Base URL"
-            description="Only for another server that speaks the provider's API."
-            placeholder="the provider's own"
-            value={form.baseURL}
-            autoCapitalize="none"
-            onChange={(e) => set({ baseURL: e.currentTarget.value })}
-          />
+          {!onPlan && (
+            <TextInput
+              label="Base URL"
+              description="Only for another server that speaks the provider's API."
+              placeholder="the provider's own"
+              value={form.baseURL}
+              autoCapitalize="none"
+              onChange={(e) => set({ baseURL: e.currentTarget.value })}
+            />
+          )}
           {settings.maxSteps !== undefined && <TextInput label="Maximum steps per run" description="Upper bound on model calls in one agent run." type="number" min={1} step={1} value={form.maxSteps} onChange={(e) => set({ maxSteps: e.currentTarget.value })} />}
           {settings.wakeMinutes !== undefined && <TextInput label="Minutes between routine runs" description="Tasks that finish start a run no sooner than this after the last one began; new jobs and messages start one at once. The agent is told to give each machine about three times as much work." type="number" min={1} max={1440} step="any" value={form.wakeMinutes} onChange={(e) => set({ wakeMinutes: e.currentTarget.value })} />}
-          <PasswordInput
-            label="API key"
-            description="Write-only: it is stored on the head and never shown again."
-            placeholder={settings.apiKeySet ? "leave empty to keep the current key" : "not set"}
-            value={form.apiKey}
-            autoComplete="off"
-            onChange={(e) => set({ apiKey: e.currentTarget.value })}
-          />
+          {!onPlan && (
+            <PasswordInput
+              label="API key"
+              description="Write-only: it is stored on the head and never shown again."
+              placeholder={settings.apiKeySet ? "leave empty to keep the current key" : "not set"}
+              value={form.apiKey}
+              autoComplete="off"
+              onChange={(e) => set({ apiKey: e.currentTarget.value })}
+            />
+          )}
         </SimpleGrid>
+        {onPlan && <ChatGPTConnection chatgpt={chatgpt} changes={SETTINGS_CHANGED} signingOut={signingOut} />}
+        {onPlan && settings.provider !== "chatgpt" && <Text size="sm">Save to use the ChatGPT plan here.</Text>}
         <Group gap="xs">
           <Button type="submit" loading={save.isPending}>Save</Button>
           <Button variant="default" loading={test.isPending} onClick={() => test.mutate()}>Test connection</Button>
@@ -253,16 +291,18 @@ function ProviderForm({ section, settings }: { section: keyof typeof PROVIDERS; 
 
 function Agent() {
   const settings = useSettings();
+  const paidByPlan = (["agent", "agentBackup"] as const).find((section) => settings.data?.[section].provider === "chatgpt");
+  const signingOut = paidByPlan ? PROVIDERS[paidByPlan].removing : "Nothing uses the ChatGPT plan at the moment.";
   // Each form starts over from what the server holds whenever that changes, e.g. after a save.
   const form = (section: keyof typeof PROVIDERS) =>
-    settings.data && <ProviderForm key={JSON.stringify(settings.data[section])} section={section} settings={settings.data[section]} />;
+    settings.data && <ProviderForm key={JSON.stringify(settings.data[section])} section={section} settings={settings.data[section]} chatgpt={settings.data.chatgpt} signingOut={signingOut} />;
   return (
     <>
-      <Section title={PROVIDERS.agent.label} hint="The model behind the policy agent. A change applies from the agent's next run, also setting or removing the API key, which turns the agent on or off. A run in progress finishes with the settings it started with, but turning the agent off stops it.">
+      <Section title={PROVIDERS.agent.label} hint="The model behind the policy agent. A change applies from the agent's next run, also setting or removing the API key, or signing in to ChatGPT or out, which turns the agent on or off. A run in progress finishes with the settings it started with, but turning the agent off stops it, and so does signing out of the ChatGPT plan it uses.">
         <QueryError error={settings.error} updatedAt={settings.dataUpdatedAt} />
         {form("agent")}
       </Section>
-      <Section title={PROVIDERS.agentBackup.label} hint="Optional: another provider, or another key. A run that fails is tried again; after three failed attempts with the model above the agent tries this one three times, then starts over.">
+      <Section title={PROVIDERS.agentBackup.label} hint="Optional: another provider, another key, or the ChatGPT plan. A run that fails is tried again; after three failed attempts with the model above the agent tries this one three times, then starts over.">
         {form("agentBackup")}
       </Section>
     </>

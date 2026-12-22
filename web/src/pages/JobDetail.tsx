@@ -264,7 +264,7 @@ function Waiting({ job, p }: { job: Job; p: Params }) {
           : `${plural(queued, "task")} in the global queue, until the policy agent puts them in a machine's queue.`)}
       </div>
       {queued > 0 && !job.held && status.data && !status.data.enabled && (
-        <Notice tone="warning" title="No policy agent is set up">Nothing is put in machines' queues, so queued tasks do not start until an admin sets up its provider and API key.</Notice>
+        <Notice tone="warning" title="No policy agent is set up">Nothing is put in machines' queues, so queued tasks do not start until an admin sets up its provider.</Notice>
       )}
       {queued > 0 && !job.held && status.data?.failing && <Failing failing={status.data.failing} />}
     </Stack>

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { join } from "node:path";
 import { Store, type AgentEvent } from "../src/db.ts";
-import { PolicyEngine, SOON_MS, type Gaps } from "../src/policy/engine.ts";
+import { PolicyEngine, SOON_MS, type AgentRunner, type Gaps } from "../src/policy/engine.ts";
 import { urgency, type PolicyEvent } from "../src/policy/events.ts";
 import { anySize, newJob, tempDir, testCluster } from "./helpers.ts";
 
@@ -232,6 +232,67 @@ describe("a run starts", () => {
     policy.emit(finished);
     await pass(9);
     expect(runs[1]).toEqual([10, "tasks_finished"]);
+  });
+});
+
+describe("while the main provider can only fail", () => {
+  /** Its attempts find out the first time, as with the limit of a ChatGPT plan; from then on it is `unusable` until that is changed. */
+  function limited(providers: ("main" | "backup")[]) {
+    const store = new Store(join(tempDir(), "slaim.db"));
+    store.createJob(newJob(1));
+    const start = performance.now();
+    const runs: [minute: number, provider: string, ...events: string[]][] = [];
+    const main = { spent: true, unusable: false };
+    const runners = (): AgentRunner[] =>
+      providers.map((provider) =>
+        Object.assign(async (events: AgentEvent[]) => {
+          runs.push([Math.round(((performance.now() - start) / MINUTE) * 100) / 100, provider, ...events.map((e) => e.event.type)]);
+          const id = store.startAgentRun({ eventIds: events.map((e) => e.id), provider, model: "m", instructions: "", prompt: "" });
+          const fails = provider === "main" && main.spent;
+          main.unusable = main.spent;
+          store.finishAgentRun(id, fails ? { error: "the limit was reached" } : { summary: "Done." });
+          return !fails;
+        }, { unusable: provider === "main" && main.unusable }));
+    const policy = new PolicyEngine(store, runners, { redact: (x) => x, gaps: () => ({ soon: SOON_MS, routine: 60 * MINUTE }) });
+    return { policy, runs, main };
+  }
+
+  it("the backup's attempt follows at once, and later runs are its own and come as often as ever", async () => {
+    const { policy, runs, main } = limited(["main", "backup"]);
+    policy.emit(finished);
+    await pass(0);
+    expect(runs).toEqual([[0, "main", "tasks_finished"], [0, "backup", "tasks_finished"]]);
+    await pass(5);
+    policy.emit(finished);
+    await pass(54);
+    expect(runs).toHaveLength(2);
+    await pass(1);
+    expect(runs[2]).toEqual([60, "backup", "tasks_finished"]);
+    policy.emit(note);
+    await pass(0);
+    expect(runs[3]).toEqual([60, "backup", "global_note_changed"]);
+    main.spent = main.unusable = false;
+    await pass(10);
+    policy.emit(note);
+    await pass(100);
+    expect(runs.slice(4)).toEqual([[70, "main", "global_note_changed"]]);
+  });
+
+  it("without a backup the attempts follow the pauses between them, neither faster nor put off by the interval", async () => {
+    const { policy, runs, main } = limited(["main"]);
+    policy.emit(finished);
+    await pass(25);
+    policy.emit(finished); // joins what waits, and hurries nothing
+    await pass(5);
+    const minutes = [0, 0.17, 1.17, 11.17, 11.33, 12.33, 22.33, 22.5, 23.5];
+    expect(runs.map(([at]) => at)).toEqual(minutes);
+    main.spent = main.unusable = false;
+    await pass(3.4);
+    expect(runs).toHaveLength(minutes.length);
+    await pass(0.1);
+    expect(runs.at(-1)).toEqual([33.5, "main", "tasks_finished", "tasks_finished"]);
+    await pass(100);
+    expect(runs).toHaveLength(minutes.length + 1);
   });
 });
 

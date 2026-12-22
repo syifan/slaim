@@ -342,7 +342,7 @@ only to hardware safety.
 - **Audit**: of every attempt, what the agent was given (events, exact
   instructions and prompt), each step (text, tool calls, results, tokens) and
   what it changed is kept without limit and readable by every user. A run
-  blanks out the agent's API keys, those configured when it started and those
+  blanks out the agent's API keys and ChatGPT tokens, those configured when it started and those
   configured at the moment something is recorded or sent, also in the notes
   and messages the agent writes. Job tokens are never
   part of what the agent is given, so they are not in the record. Nothing else
@@ -357,6 +357,27 @@ only to hardware safety.
   or removing the key, applies from the agent's next run; a run in progress
   finishes with the settings it started with, but removing the key stops it. Tests use a fake model.
   The backup provider has the same settings under the same rules.
+- **ChatGPT plan**: a third provider, in place of an API key. One ChatGPT
+  account per slaim, for the main and the backup provider alike.
+  - An admin signs in on the website. As OpenAI sends the browser back only to
+    its own computer, the admin copies the address of that page, which does
+    not load, into the website.
+  - The provider takes a model, but no API key and no base URL. A change to it
+    forgets the stored key, which the website says before.
+  - The head renews the session. The tokens are stored like a key, never
+    returned, and sent to OpenAI only. A session that OpenAI has ended leaves
+    the agent on: its attempts fail and say that somebody must sign in again,
+    or go to the other provider if that is set up. Signing out ends the
+    session at OpenAI and turns the agent off, like removing a key. No answer
+    asked for with that session is used any more, also when the plan is the
+    backup's and the agent stays on.
+  - Once the plan's limit is reached, or OpenAI says that the account may not
+    use its plan here or that it does not support the request, the plan is
+    left alone for 30 minutes, and the website says why. The other provider,
+    if set up, is used from the next attempt on. A successful
+    connection test or a new sign-in ends the pause.
+  - The website says that the runs use up the plan of whoever signed in, and
+    that a team should use an API key.
 - The agent cannot change the admin console's settings.
 
 ## Machines
@@ -433,11 +454,11 @@ only to hardware safety.
   wait, its session, and links to the runs about it.
 - An **admin console**, for admins only, with a tab per area: users;
   scheduler parameters; the policy agent (the global note, and its
-  model and API key, with a connection test); the monitor (poll interval,
+  model and API key or ChatGPT sign-in, with a connection test); the monitor (poll interval,
   failed polls before a worker is unreachable, long-wait and re-probe times);
   SSH defaults (user and work directory of new machines, extra ssh
   arguments); and an **audit log** of the changes to the scheduler parameters, the
-  agent's model settings, the monitor, the SSH defaults, the global note and a
+  agent's model settings and ChatGPT sign-in, the monitor, the SSH defaults, the global note and a
   machine's SSH settings and note, and of the machines let join (not of
   users): who, when, which setting, old and new value (secrets masked).
 

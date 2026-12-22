@@ -159,7 +159,7 @@ export function Agent({ me, agentEnabled }: { me: User; agentEnabled: boolean })
         </>
       ) : (
         <Notice tone="warning" title="The policy agent is off">
-          The main provider has no API key; an admin can set one in the Admin console. Until then new tasks stay in the global queue, tasks already in machines' queues still start, and sessions wait for an answer.
+          Its main provider is not set up; an admin can do that in the Admin console. Until then new tasks stay in the global queue, tasks already in machines' queues still start, and sessions wait for an answer.
         </Notice>
       )}
 

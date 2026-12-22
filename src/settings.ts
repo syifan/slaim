@@ -25,16 +25,20 @@ const API_KEY = /^[!#-&(-[\]-~]{8,}$/;
 
 /** Where a model of the policy agent is and how to reach it: the same fields for the main and the backup provider. */
 const providerFields = {
-  provider: z.enum(["openai", "anthropic"]).default("openai"),
-  /** Defaults to gpt-6.2-sol for openai; required for anthropic. */
+  /** `chatgpt`: OpenAI's API, paid from the ChatGPT plan of whoever signed in (see policy/chatgpt.ts) instead of with a key. */
+  provider: z.enum(["openai", "anthropic", "chatgpt"]).default("openai"),
+  /** Defaults to gpt-6.2-sol; required for anthropic. */
   model: z.string().min(1).optional(),
   /** Another server that speaks the provider's API, e.g. an OpenAI-compatible one. */
   baseURL: z.url().optional(),
   /** Never sent back to a client: see `providerView`. */
   apiKey: z.string().regex(API_KEY, "an API key has at least 8 characters, all of them ASCII and none a space, a quote or a backslash").optional(),
 };
-const withModel = <T extends z.ZodType<{ provider: string; model?: string | undefined }>>(schema: T) =>
-  schema.refine((a) => a.provider === "openai" || a.model !== undefined, { message: "a model is required for this provider", path: ["model"] });
+const providerSection = <T extends z.ZodType<{ provider: string; model?: string | undefined; baseURL?: string | undefined; apiKey?: string | undefined }>>(schema: T) =>
+  schema
+    .refine((a) => a.provider !== "anthropic" || a.model !== undefined, { message: "a model is required for this provider", path: ["model"] })
+    // Refused rather than ignored: a key that is of no use is not kept, and the plan's tokens go to OpenAI only.
+    .refine((a) => a.provider !== "chatgpt" || (a.apiKey === undefined && a.baseURL === undefined), { message: "the ChatGPT plan takes no API key and no base URL", path: ["provider"] });
 
 const schemas = {
   ssh: z.strictObject({
@@ -54,15 +58,15 @@ const schemas = {
     /** How often a machine on which a task start failed is probed again. */
     reprobeMinutes: z.number().positive().default(5),
   }),
-  /** The main provider: without its key the agent is off. */
-  agent: withModel(z.strictObject({
+  /** The main provider: until it is set up the agent is off (see `isSetUp` in policy/model.ts). */
+  agent: providerSection(z.strictObject({
     ...providerFields,
     maxSteps: z.number().int().positive().default(20),
     /** For what happens all the time, tasks that finish above all, a run begins no sooner than this after the last one began. */
     wakeMinutes: z.number().min(1).max(24 * 60).default(10),
   })),
-  /** Tried when the main provider keeps failing. Without a key there is no backup. */
-  agentBackup: withModel(z.strictObject(providerFields)),
+  /** Tried when the main provider keeps failing. Until it is set up there is no backup. */
+  agentBackup: providerSection(z.strictObject(providerFields)),
 };
 
 export type Section = keyof typeof schemas;

@@ -46,7 +46,7 @@ try {
   console.error(e.message);
   process.exit(1);
 }
-if (!slaim.policy.enabled) console.warn("The policy agent has no API key: it is off, and requests will stay open. Set one in the Admin console.");
+if (!slaim.policy.enabled) console.warn("The policy agent is not set up: it is off, and requests will stay open. Set it up in the Admin console.");
 
 const server = serve({ fetch: slaim.app.fetch, hostname: config.listen.host, port: config.listen.port }, (info) => {
   console.log(`slaim listens on http://${info.address}:${info.port} (public URL ${config.publicUrl}), data in ${dataDir}`);

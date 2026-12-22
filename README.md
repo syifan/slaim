@@ -16,8 +16,9 @@ members submit work through AI agents.
   per-machine queues, in the order they should start. On each machine a
   deterministic dispatcher starts the tasks of its queue as they fit (a
   resource ledger per worker, memory learning with slow start, a load
-  limit). Without the agent, and so without an API key, nothing leaves the
-  global queue; what is already in machines' queues still starts.
+  limit). Without the agent, and so without an API key or a ChatGPT plan for
+  it, nothing leaves the global queue; what is already in machines' queues
+  still starts.
 
 A task is `queued` (in the global queue), then `pending` (in a machine's
 queue), `running`, and at last `succeeded`, `failed` or `cancelled`.
@@ -62,7 +63,8 @@ Pick any machine that can SSH to the workers.
 
 Create the account the head runs as, then its data directory, which that
 account must own and only it should be able to read (it will hold the head's
-SSH key and the policy agent's API key), then the config file. The directory
+SSH key and the policy agent's API key or ChatGPT sign-in), then the config
+file. The directory
 is also the account's home, where `ssh` keeps its `known_hosts`:
 
     sudo useradd --system --home-dir /var/lib/slaim --shell /usr/sbin/nologin slaim-head
@@ -202,7 +204,8 @@ again it is probed before it is used.
 
 ### 5. Policy agent
 
-The agent is off until an admin gives it an API key: Admin > Policy agent.
+The agent is off until an admin gives it an API key or signs in to ChatGPT
+(see below): Admin > Policy agent.
 It uses OpenAI's `gpt-6.2-sol` by default; choose Anthropic and a model
 there, or point either provider at a compatible server with a base URL.
 "Test connection" makes one small call to the model. The key is write-only:
@@ -215,6 +218,41 @@ or removing the key, applies from the agent's next run; a run in progress
 finishes with the settings it started with. Removing the key, however, stops
 it at once: it changes nothing any more, and what it was given waits until the
 agent is on again.
+
+**A ChatGPT plan instead of a key.** With the provider "ChatGPT plan" the runs
+are paid from the plan of whoever signs in. They then share its limits with
+that person's own use of ChatGPT and Codex, and OpenAI's terms do not allow
+making an account available to others: this suits a slaim that one person uses.
+For a team, use an API key. To sign in:
+
+1. Choose "ChatGPT plan" and press "Continue with ChatGPT". ChatGPT opens in a
+   new tab; allow slaim there to use your plan.
+2. The browser then goes to an address that begins with `http://127.0.0.1:18455/`,
+   and shows that it cannot load it. That is expected: OpenAI sends the answer
+   only to the computer the browser runs on, and slaim is on another one. Copy
+   the whole address, paste it on the Admin page and press "Finish signing in".
+   There are 15 minutes for that.
+3. Save, if the provider was another one before. An API key that was stored
+   for it is forgotten then.
+
+There is one sign-in per slaim, for the main and the backup provider alike.
+The plan takes a model but no key and no base URL: its tokens go to OpenAI
+only. The database holds, in plain text like a key, the access token (valid
+for an hour, renewed in time), the refresh token, the account's email and its
+IDs; the API returns none of the tokens. OpenAI ends a session that was not
+used for 30 days, or when you disconnect slaim in ChatGPT's settings: the
+page and the failed runs then ask to sign in again. "Sign out" ends the
+session at OpenAI and deletes the tokens; a run that was using it uses no more
+answers. Who signed in or out is in the audit log.
+
+When the limit of the plan is reached, or the one set for slaim at
+<https://chatgpt.com/settings/usage>, slaim leaves the plan alone for 30
+minutes. It does the same when OpenAI says that this account's plan may not be
+used by slaim, or that it does not support what slaim asks for, such as the
+model; the Admin page and the runs say which it was. Meanwhile the other
+provider, if one is set up, does all the work; otherwise the runs fail and are
+tried again later. A successful "Test connection" or a new sign-in ends the
+pause.
 
 **Every task waits for the agent**: it starts only after the agent has put it
 in a machine's queue, however long that takes. Every submission thus costs a
@@ -317,9 +355,9 @@ Times are not exact. When a wake-up is due, tasks already in a machine's
 queue may still start there until the agent has answered, which takes longer
 while its provider fails. Such tasks then run to their end.
 
-**Without a key the global queue does not move**: new tasks stay in it, and
-sessions get no answer. There is no fallback. While the agent is off,
-machines go on starting what is already in their queues. When it is turned
+**While the agent is off the global queue does not move**: new tasks stay in
+it, and sessions get no answer. There is no fallback. Machines go on starting
+what is already in their queues. When the agent is turned
 on, it is told about the jobs that came meanwhile. While the agent is on but
 its attempts fail, placing tasks may be late, and machines go on starting
 what is in their queues; what an attempt put in or took out of the queues
@@ -354,7 +392,7 @@ users can read the record on the Policy agent page. A job's page links to
 the runs that were woken by an event about the job or changed something
 about it; a run that only looked at the job is not among them. Everyone can
 thus read the global note and the list of users, which the prompt
-contains. A run blanks out the providers' API keys, those
+contains. A run blanks out the providers' API keys and the ChatGPT tokens, those
 configured when it started and those configured at the moment something is
 recorded or sent to the model, in its prompt and record and in the notes and
 messages that the agent writes; what is already recorded or already in the
@@ -418,10 +456,10 @@ The Admin page, for admins only:
 | --- | --- |
 | Users | Who may log in, who is an admin. |
 | Scheduler | The dispatcher's hardware safety: slow start, memory margin, load factor. Admins only. |
-| Policy agent | The global note in plain language; the agent's provider, model, base URL, API key, maximum steps per run (20) and minutes between routine runs (10); a backup provider. |
+| Policy agent | The global note in plain language; the agent's provider, model, base URL, API key or ChatGPT sign-in, maximum steps per run (20) and minutes between routine runs (10); a backup provider. |
 | Monitor | Poll interval (default 10 s), failed polls before a worker is unreachable and its tasks are requeued (3), minutes between probes of a machine in the `error` state (5), minutes a job waits before the agent is told (60). |
 | SSH defaults | SSH user (`slaim`) and work directory (`slaim`, relative to that user's home) of newly added machines, and extra arguments for every `ssh` call. |
-| Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings, monitor settings, SSH defaults, the global note, and a machine's SSH settings and note; and which machines were let join. Changes of users are not recorded, nor the agent's: its changes of notes are in its runs. |
+| Audit log | Who changed what when, from what to what, for: scheduler parameters, the policy agent's model settings and ChatGPT sign-in, monitor settings, SSH defaults, the global note, and a machine's SSH settings and note; and which machines were let join. Changes of users are not recorded, nor the agent's: its changes of notes are in its runs. |
 
 The policy agent cannot change these settings, apart from the global note on
 an admin's word.
