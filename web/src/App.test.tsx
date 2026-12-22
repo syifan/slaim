@@ -86,7 +86,7 @@ test("who opens the link of a machine that asks to join comes back to it after t
       case "GET /api/me":
         return json({ ...user("alice"), isAdmin: true });
       case "GET /api/admin/join-requests/ABCD-2345":
-        return json({ name: "m7", address: "m7:22", fingerprint: "SHA256:abc", state: "waiting", outcome: null, registered: false, conflict: null });
+        return json({ name: "m7", address: "m7:22", fingerprint: "SHA256:abc", state: "waiting", outcome: null, reason: null, registered: false, conflict: null });
       default:
         return json({ error: "not found" }, 404);
     }

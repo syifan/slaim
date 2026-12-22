@@ -109,7 +109,7 @@ describe("a machine that asks to join", () => {
     expect(status).toBe(201);
     expect(await outcome(c, code)).toEqual({ status: 202, text: "Waiting for an admin." });
     expect((await request(c, code.toLowerCase())).body).toEqual({
-      name: "m1", address: "gate.lab:2222", fingerprint: fingerprint(HOSTKEY), state: "waiting", outcome: null, registered: false, conflict: null,
+      name: "m1", address: "gate.lab:2222", fingerprint: fingerprint(HOSTKEY), state: "waiting", outcome: null, reason: null, registered: false, conflict: null,
     });
     await c.tick();
     expect(probe).not.toHaveBeenCalled();
@@ -151,13 +151,15 @@ describe("a machine that asks to join", () => {
   it("is not registered when slaim cannot use it, and may ask again", async () => {
     const c = testCluster();
     const { text: first } = await ask(c);
-    expect((await answer(c, first, "approve")).body).toMatchObject({ state: "failed", outcome: expect.stringMatching(/nothing was changed.*cannot reach m1/), registered: false });
-    expect(await outcome(c, first)).toMatchObject({ status: 422, text: expect.stringContaining("cannot reach m1") });
+    expect((await answer(c, first, "approve")).body).toMatchObject({
+      state: "failed", outcome: "slaim cannot use this machine, so nothing was changed.", reason: expect.stringContaining("cannot reach m1"), registered: false,
+    });
+    expect(await outcome(c, first)).toEqual({ status: 422, text: "slaim cannot use this machine, so nothing was changed." });
     expect((await answer(c, first, "approve")).status).toBe(409); // one approval, one outcome
 
     const worker = c.executor.addWorker("m1", { missingTools: ["curl"] });
     const { text: second } = await ask(c);
-    expect((await answer(c, second, "approve")).body.outcome).toContain("missing tools on the machine: curl");
+    expect((await answer(c, second, "approve")).body.reason).toContain("missing tools on the machine: curl");
     expect(c.slaim.store.listMachines()).toEqual([]);
     expect(c.slaim.store.listAudit(10)).toEqual([]);
     expect(c.executor.hostKeys.size).toBe(0);
@@ -395,7 +397,7 @@ describe("the join script", () => {
     expect(m.c.slaim.store.listMachines()).toMatchObject([{ name: "inner", host: "gate", port: 2222 }, { name: "m7", host: "m7.lab.example", port: null }]);
   });
 
-  it("fails with the reason when the machine is refused, cannot be used, or the head was restarted", async () => {
+  it("fails and says so when the machine is refused, cannot be used, or the head was restarted", async () => {
     const m = await newMachine();
     const refused = await m.run();
     await answer(m.c, await refused.link(), "refuse");
@@ -404,7 +406,7 @@ describe("the join script", () => {
     const unusable = await m.run();
     await answer(m.c, await unusable.link(), "approve");
     expect(await unusable.done).toMatchObject({
-      code: 1, err: expect.stringMatching(/The reason: cannot reach m7\.lab\.example\nIs the SSH server.* on.*--address HOST\[:PORT\]\nThen run the command again for a new link\.\n$/),
+      code: 1, err: expect.stringMatching(/^slaim cannot use this machine, so nothing was changed\.\nAn admin can read the reason on the page behind the link\.\nIs the SSH server.* on.*--address HOST\[:PORT\]\nThen run the command again for a new link\.\n$/),
     });
 
     const orphan = await m.run();
@@ -421,6 +423,25 @@ describe("the join script", () => {
     expect(out).toContain("/join/");
     expect([code, err]).toEqual([1, "The link has expired. Run the same command again for a new one.\n"]);
     expect(readFileSync(join(m.dir, "clock"), "utf8")).toBe("x\n".repeat(5)); // the start, three requests, the end
+  });
+
+  it("does not say why slaim cannot use the machine, which could tell how it is registered; the admin's page does", async () => {
+    const m = await newMachine();
+    m.c.executor.addWorker("m7.lab.example");
+    await m.c.addMachine("m7", {}, { host: "m7.lab.example", sshUser: "special" });
+    // As ssh puts it.
+    m.c.executor.probe = async ({ host, user }) => Promise.reject(new Error(`command on ${host} failed (exit 255): ${user}@${host}: Permission denied (publickey).`));
+    const joining = await m.run();
+    const code = await joining.link();
+    const approved = await answer(m.c, code, "approve");
+    expect(await outcome(m.c, code)).toEqual({ status: 422, text: "slaim cannot use this machine, so nothing was changed." });
+    const { code: exit, out, err } = await joining.done;
+    for (const leak of ["special", "Permission denied", "exit 255"]) expect(out + err).not.toContain(leak);
+    expect(exit).toBe(1);
+    expect(err).toContain("An admin can read the reason on the page behind the link.");
+    for (const { body } of [approved, await request(m.c, code)]) {
+      expect(body).toMatchObject({ state: "failed", registered: true, reason: expect.stringContaining("special@m7.lab.example: Permission denied") });
+    }
   });
 
   it("says so when the head refuses the name, or does not answer at all", async () => {

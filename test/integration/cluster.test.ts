@@ -177,7 +177,7 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     const first = await joinOnce();
     const asked = (await api("GET", first.path)).body;
     const fingerprint = (await docker("exec", w.container, "ssh-keygen", "-l", "-f", "/etc/ssh/ssh_host_ed25519_key.pub")).split(" ")[1];
-    expect(asked).toEqual({ name: "w2", address: `127.0.0.1:${w.port}`, fingerprint, state: "waiting", outcome: null, registered: false, conflict: null });
+    expect(asked).toEqual({ name: "w2", address: `127.0.0.1:${w.port}`, fingerprint, state: "waiting", outcome: null, reason: null, registered: false, conflict: null });
     expect((await api("GET", "/api/machines")).body).toEqual([]);
     const target = { host: "127.0.0.1", port: w.port, user: "slaim", workDir: "slaim" };
     // The account is there, but the known key is another one.

@@ -495,6 +495,8 @@ export interface JoinRequest {
   state: "waiting" | "checking" | "joined" | "failed" | "refused";
   /** How it ended, in a sentence; null until then. */
   outcome: string | null;
+  /** Why it failed; null unless it did. */
+  reason: string | null;
   /** A machine of this name is registered at this address: to approve means to trust this host key in place of the known one. */
   registered: boolean;
   /** Why it cannot be approved as things are, or null. */

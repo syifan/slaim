@@ -355,7 +355,8 @@ only to hardware safety.
   slaim can use it, it is registered with the SSH defaults and ready at once,
   and that host key is the only one trusted at its address from then on, also
   if the extra ssh arguments switch the check off, and also after the machine
-  is removed. If not, nothing is changed; the page and the command both say why.
+  is removed. If not, nothing is changed. The page says why; the command says
+  only that it failed, as the reason can tell how a machine is registered.
 - A machine that is registered already under the same name and address may join
   again, e.g. after it was installed anew: its host key is replaced, and its
   labels, limits and note stay. The same name at another address, or the same

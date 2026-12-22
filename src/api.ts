@@ -308,7 +308,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
    * Machine side of the join command (join.ts), without a login: a machine
    * asks to join, and later how that went. The answers are plain text, for
    * the person at the machine. Until an admin approves, the head does not
-   * connect to the machine, nor say what it knows of its name or address.
+   * connect to the machine. It never says what it knew of its name or address.
    */
   app.post("/api/join", bodyLimit({ maxSize: 4096 }), async (c) => {
     const body = await c.req.parseBody();
@@ -850,7 +850,7 @@ export function createApi(ctx: ApiContext): Hono<Env> {
   };
   const joinView = (r: JoinRequest): JoinRequestView => {
     const { registered, conflict } = placeOf(r);
-    return { name: r.name, address: addressOf(r), fingerprint: hostKeyFingerprint(r.hostKey), state: r.state, outcome: r.outcome, registered: registered !== undefined, conflict };
+    return { name: r.name, address: addressOf(r), fingerprint: hostKeyFingerprint(r.hostKey), state: r.state, outcome: r.outcome, reason: r.reason, registered: registered !== undefined, conflict };
   };
   /** Only a request that nobody has answered yet can be answered. */
   const unanswered = (c: Context) => {
@@ -881,7 +881,8 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       const seen = await monitor.look(place.target, r.hostKey);
       if (seen.failure !== null) {
         r.state = "failed";
-        r.outcome = `slaim cannot use this machine, so nothing was changed. The reason: ${seen.failure}`;
+        r.outcome = "slaim cannot use this machine, so nothing was changed.";
+        r.reason = seen.failure;
         return c.json(joinView(r));
       }
       const { machine: _, ...now } = placeOf(r);

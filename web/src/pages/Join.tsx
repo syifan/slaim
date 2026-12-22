@@ -63,7 +63,7 @@ function Request({ code }: { code: string }) {
       </SimpleGrid>
       {r.outcome === null && <Decision request={r} pending={answer.isPending ? answer.variables : null} onAnswer={(what) => answer.mutate(what)} />}
       {r.state === "joined" && <Notice tone="good" title="Done">{r.outcome} <Anchor component={Link} href={machinePath(r.name)} inherit>Go to {r.name}</Anchor></Notice>}
-      {r.state === "failed" && <Notice tone="bad" title="That did not work">{r.outcome}<br />Once that is mended, run the join command on the machine again for a new link.</Notice>}
+      {r.state === "failed" && <Notice tone="bad" title="That did not work">{r.outcome} The reason: {r.reason}<br />Once that is mended, run the join command on the machine again for a new link.</Notice>}
       {r.state === "refused" && <Notice tone="neutral" title="Refused">{r.outcome}</Notice>}
     </Page>
   );

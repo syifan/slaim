@@ -27,10 +27,15 @@ export interface JoinRequest extends AskedToJoin {
   state: "waiting" | "checking" | "joined" | "failed" | "refused";
   /** How it ended, for the person at the machine and for the admin; null until then. */
   outcome: string | null;
+  /**
+   * Why it failed, for admins only: what ssh says can tell that the machine
+   * is registered, and as what. Null unless it failed.
+   */
+  reason: string | null;
 }
 
 /** A request as an admin sees it before answering. */
-export interface JoinRequestView extends Pick<JoinRequest, "name" | "state" | "outcome"> {
+export interface JoinRequestView extends Pick<JoinRequest, "name" | "state" | "outcome" | "reason"> {
   /** `host:port`. */
   address: string;
   fingerprint: string;
@@ -61,7 +66,7 @@ export class JoinRequests {
       this.requests.delete(r.code);
     }
     const four = () => Array.from({ length: 4 }, () => ALPHABET[randomInt(ALPHABET.length)]).join("");
-    const request: JoinRequest = { ...asked, code: `${four()}-${four()}`, expiresAt: Date.now() + VALID_MS, state: "waiting", outcome: null };
+    const request: JoinRequest = { ...asked, code: `${four()}-${four()}`, expiresAt: Date.now() + VALID_MS, state: "waiting", outcome: null, reason: null };
     this.requests.set(request.code, request);
     return request;
   }
@@ -220,6 +225,7 @@ while [ "$(date +%s)" -lt "$end" ]; do
       ;;
     422)
       printf '%s\\n' "$answer" >&2
+      echo "An admin can read the reason on the page behind the link." >&2
       echo "Is $ssh_server on, and may '$account' log in? If the head should reach this machine at another address, end the command with: sudo sh -s -- --address HOST[:PORT]" >&2
       echo "Then run the command again for a new link." >&2
       exit 1

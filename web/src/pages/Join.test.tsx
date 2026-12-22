@@ -8,7 +8,7 @@ import { Join } from "./Join.tsx";
 
 const PATH = "/api/admin/join-requests/ABCD-2345";
 const asks = (over: Partial<JoinRequest> = {}): JoinRequest => ({
-  name: "m7", address: "100.64.0.7:22", fingerprint: "SHA256:abc", state: "waiting", outcome: null, registered: false, conflict: null, ...over,
+  name: "m7", address: "100.64.0.7:22", fingerprint: "SHA256:abc", state: "waiting", outcome: null, reason: null, registered: false, conflict: null, ...over,
 });
 
 /** The page with a head that answers so to its request, and to an approval. */
@@ -35,9 +35,9 @@ test("shows which machine asks, and adds it only when the button is pressed", as
 });
 
 test("says why a machine could not be used", async () => {
-  open(() => json(asks()), () => json(asks({ state: "failed", outcome: "slaim cannot use this machine, so nothing was changed. The reason: Connection refused" })));
+  open(() => json(asks()), () => json(asks({ state: "failed", outcome: "slaim cannot use this machine, so nothing was changed.", reason: "Connection refused" })));
   await userEvent.click(await screen.findByRole("button", { name: "Add m7" }));
-  expect(await screen.findByText(/Connection refused/)).toBeTruthy();
+  expect(await screen.findByText(/nothing was changed\. The reason: Connection refused/)).toBeTruthy();
   for (const name of ["Add m7", "Refuse"]) expect(screen.queryByRole("button", { name })).toBeNull();
 });
 

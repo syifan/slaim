@@ -116,10 +116,11 @@ It creates the service account (default `slaim`), installs the head's public
 key, shows a link and waits. Open the link on any device, log in as an admin,
 compare the SSH host key with the one in the terminal, and approve. The head
 then connects to the machine and probes it. If slaim can use it, it is
-registered and ready at once; if not, nothing is changed, and both the page and
-the command say why. Run the command again for a new link then. A link works
-for an hour, and not beyond a restart of the head. Stopping the command does
-not matter: the link still works.
+registered and ready at once; if not, nothing is changed, and the page says
+why. The command says only that it failed, as the reason can tell how a machine
+is registered. Run it again for a new link then. A link works for an hour, and
+not beyond a restart of the head. Stopping the command does not matter: the
+link still works.
 
 The machine joins under its host name up to the first dot, and at its Tailscale
 IPv4 address if it has one, else at its host name. To choose others:
