@@ -13,17 +13,17 @@ const defaults = (): Settings => ({
   monitor: { pollIntervalSeconds: 10, unreachableAfterPolls: 3, longWaitMinutes: 60, reprobeMinutes: 5 },
   agent: { provider: "openai", maxSteps: 20, apiKeySet: false, apiKeyHint: null },
   agentBackup: { provider: "openai", apiKeySet: false, apiKeyHint: null },
+  chatgpt: { state: "none", email: null, since: null, restsUntil: null, signInUrl: null },
 });
 
 /** A head that keeps settings as the real one does: the key goes in and never comes out. */
-function serve(routes: Record<string, () => Response> = {}) {
-  const settings = defaults();
+function serve(routes: Record<string, (body: any) => Response> = {}, settings = defaults()) {
   const writes: { path: string; body: any }[] = [];
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const key = `${init?.method} ${String(input)}`;
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     if (init?.method !== "GET") writes.push({ path: key, body });
-    if (routes[key]) return routes[key]();
+    if (routes[key]) return routes[key](body);
     const section = key.match(/^PUT \/api\/admin\/settings\/(ssh|monitor|agent|agentBackup)$/)?.[1] as keyof Settings | undefined;
     if (section === "agent" || section === "agentBackup") {
       const { apiKey, ...rest } = body;
@@ -203,4 +203,113 @@ test("an admin edits the global note; a draft from before a newer change is not 
   expect((dialog.getByLabelText("Note") as HTMLTextAreaElement).value).toBe("alice goes first this week, bob next");
   expect(writes.at(-1)).toEqual({ path: "PUT /api/admin/note", body: { note: "alice goes first this week, bob next", expected: "alice goes first this week" } });
   note = "";
+});
+
+/** The policy agent tab of a head with this sign-in to ChatGPT, which `routes` may change. */
+async function planPage(chatgpt: Partial<Settings["chatgpt"]>, agent: Partial<Settings["agent"]>, routes: (settings: Settings) => Parameters<typeof serve>[0] = () => ({})) {
+  const settings = defaults();
+  Object.assign(settings.chatgpt, chatgpt);
+  Object.assign(settings.agent, agent);
+  const writes = serve(routes(settings), settings);
+  renderApp(<Admin />, "/admin");
+  await openTab("Policy agent");
+  return { writes, page: await form("Model") };
+}
+
+test("signing in with ChatGPT: a new tab, the address of the page that does not load, and the plan is used once saved", async () => {
+  const tab = { opener: window as unknown, location: { replace: vi.fn() }, close: vi.fn() };
+  const open = vi.fn(() => tab);
+  vi.stubGlobal("open", open);
+  const signInUrl = "https://auth.openai.com/api/accounts/authorize?state=s";
+  const { writes, page } = await planPage({}, {}, (settings) => ({
+    "POST /api/admin/chatgpt/sign-in": () => (Object.assign(settings.chatgpt, { signInUrl }), json({ url: signInUrl })),
+    "POST /api/admin/chatgpt/callback": ({ address }) => {
+      if (!address.includes("state=s")) return json({ error: "This address is from another sign-in." }, 400);
+      Object.assign(settings.chatgpt, { state: "connected", email: "ada@example.com", since: 1, signInUrl: null });
+      return json(settings);
+    },
+  }));
+  await userEvent.selectOptions(page.getByLabelText("Provider"), "ChatGPT plan");
+  expect(page.queryByLabelText("API key")).toBeNull();
+  expect(page.queryByLabelText("Base URL")).toBeNull();
+  expect(page.getByText(/shows a page that will not load. That is expected: copy its address and paste it here/)).toBeTruthy();
+  expect(page.getByText(/do not allow making an account available to others.*For a team, use an API key/)).toBeTruthy();
+  expect(page.queryByLabelText("Address of the page that does not load")).toBeNull();
+
+  await userEvent.click(page.getByRole("button", { name: "Continue with ChatGPT" }));
+  const field = await page.findByLabelText("Address of the page that does not load");
+  expect(open).toHaveBeenCalledOnce();
+  expect(tab.location.replace).toHaveBeenCalledWith(signInUrl);
+  expect(tab.opener).toBeNull();
+  expect(page.getByRole("link", { name: "Go on in ChatGPT" }).getAttribute("href")).toBe(signInUrl);
+
+  // Enter ends the sign-in and does not save the settings around it.
+  await userEvent.type(field, "http://127.0.0.1:18455/auth/callback?state=x{Enter}");
+  expect((await page.findByRole("alert")).textContent).toContain("This address is from another sign-in.");
+  await userEvent.clear(field);
+  await userEvent.type(field, "http://127.0.0.1:18455/auth/callback?state=s");
+  await userEvent.click(page.getByRole("button", { name: "Finish signing in" }));
+  expect(await page.findByText("ada@example.com")).toBeTruthy();
+  expect(page.queryByRole("alert")).toBeNull();
+  expect(page.queryByRole("button", { name: "Continue with ChatGPT" })).toBeNull();
+  expect(writes.map((w) => w.path)).toEqual(["POST /api/admin/chatgpt/sign-in", "POST /api/admin/chatgpt/callback", "POST /api/admin/chatgpt/callback"]);
+
+  expect(page.getByText(/The agent is off: it has no API key/)).toBeTruthy();
+  expect(page.getByText("Save to use the ChatGPT plan here.")).toBeTruthy();
+  await userEvent.click(page.getByRole("button", { name: "Save" }));
+  expect(await screen.findByText("The agent is on. Using ChatGPT plan")).toBeTruthy();
+  expect(writes.at(-1)!.body).toEqual({ provider: "chatgpt", model: null, maxSteps: 20, baseURL: null, apiKey: null });
+});
+
+test("a sign-in that cannot begin closes the tab it opened", async () => {
+  const tab = { opener: null, location: { replace: vi.fn() }, close: vi.fn() };
+  vi.stubGlobal("open", () => tab);
+  const { page } = await planPage({}, { provider: "chatgpt" }, () => ({ "POST /api/admin/chatgpt/sign-in": () => json({ error: "Sign out first." }, 400) }));
+  await userEvent.click(page.getByRole("button", { name: "Continue with ChatGPT" }));
+  expect(await screen.findByText("Sign out first.")).toBeTruthy();
+  expect(tab.close).toHaveBeenCalledOnce();
+  expect(tab.location.replace).not.toHaveBeenCalled();
+});
+
+test("a change to the ChatGPT plan says that the stored key is forgotten before it happens", async () => {
+  const { writes, page } = await planPage({}, { apiKeySet: true, apiKeyHint: "****wxyz" });
+  await userEvent.selectOptions(page.getByLabelText("Provider"), "ChatGPT plan");
+  await userEvent.click(page.getByRole("button", { name: "Save" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByText(/slaim forgets the one that is stored \(\*\*\*\*wxyz\)/)).toBeTruthy();
+  expect(writes).toEqual([]);
+  await userEvent.click(dialog.getByRole("button", { name: "Change and remove key" }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]!.body).toMatchObject({ provider: "chatgpt", apiKey: null, baseURL: null });
+  expect(await screen.findByText(/The agent is off: nobody is signed in to ChatGPT/)).toBeTruthy();
+});
+
+test("a connected ChatGPT plan shows its account and use, and can be signed out", async () => {
+  const { writes, page } = await planPage({ state: "connected", email: "ada@example.com", since: 1, restsUntil: Date.now() + 60_000 }, { provider: "chatgpt" }, (settings) => ({
+    "DELETE /api/admin/chatgpt": () => (Object.assign(settings.chatgpt, { state: "none", since: null, restsUntil: null }), json({ revoked: false })),
+  }));
+  expect(page.getByText("ada@example.com")).toBeTruthy();
+  expect(page.getByRole("link", { name: "Manage usage" }).getAttribute("href")).toBe("https://chatgpt.com/settings/usage");
+  expect(page.getByText(/slaim leaves the plan alone until/)).toBeTruthy();
+
+  await userEvent.click(page.getByRole("button", { name: "Sign out" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByText(/The policy agent stops/)).toBeTruthy();
+  await userEvent.click(dialog.getByRole("button", { name: "Sign out" }));
+  expect(await page.findByText("OpenAI could not be told")).toBeTruthy();
+  expect(writes).toEqual([{ path: "DELETE /api/admin/chatgpt", body: undefined }]);
+  expect(page.getByText(/The agent is off: nobody is signed in to ChatGPT/)).toBeTruthy();
+  expect(page.getByRole("button", { name: "Use another account" })).toBeTruthy();
+});
+
+test("a ChatGPT session that has ended asks to sign in again", async () => {
+  vi.stubGlobal("open", () => null); // the browser lets no page open a tab
+  const { writes, page } = await planPage({ state: "expired", email: "ada@example.com", since: 1 }, { provider: "chatgpt" }, (settings) => ({
+    "POST /api/admin/chatgpt/sign-in": () => (Object.assign(settings.chatgpt, { signInUrl: "https://auth.openai.com/x" }), json({ url: "https://auth.openai.com/x" })),
+  }));
+  expect(page.getByText(/OpenAI has ended the session of ada@example.com/)).toBeTruthy();
+  await userEvent.click(page.getByRole("button", { name: "Sign in again" }));
+  expect((await page.findByRole("link", { name: "Go on in ChatGPT" })).getAttribute("href")).toBe("https://auth.openai.com/x");
+  await userEvent.click(page.getByRole("button", { name: "Use another account" }));
+  await waitFor(() => expect(writes.map((w) => w.body)).toEqual([{ newAccount: false }, { newAccount: true }]));
 });

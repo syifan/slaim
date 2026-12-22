@@ -505,12 +505,26 @@ export interface JoinRequest {
 
 /** A model provider of the policy agent. */
 export interface ProviderSettings {
-  provider: "openai" | "anthropic";
+  /** `chatgpt`: OpenAI's API, paid from the ChatGPT plan of whoever signed in, without a key. */
+  provider: "openai" | "anthropic" | "chatgpt";
   model?: string | undefined;
   baseURL?: string | undefined;
   /** The API key is write-only: the server says only whether one is set, and how it ends. */
   apiKeySet: boolean;
   apiKeyHint: string | null;
+}
+
+/** The ChatGPT account whose plan can pay for the policy agent. */
+export interface ChatGPT {
+  /** `expired`: OpenAI ended the session, and somebody must sign in again. */
+  state: "none" | "connected" | "expired";
+  /** Of the account; while nobody is signed in, of the last one. */
+  email: string | null;
+  since: number | null;
+  /** Set while the plan is left alone because its limit was reached. */
+  restsUntil: number | null;
+  /** OpenAI's page of the sign-in that this admin has begun, if any. */
+  signInUrl: string | null;
 }
 
 /** The settings admins edit in the Admin console, as `GET /api/admin/settings` returns them. */
@@ -529,8 +543,9 @@ export interface Settings {
     reprobeMinutes: number;
   };
   agent: ProviderSettings & { maxSteps: number };
-  /** Tried when the main provider keeps failing; without a key there is none. */
+  /** Tried when the main provider keeps failing; until it is set up there is none. */
   agentBackup: ProviderSettings;
+  chatgpt: ChatGPT;
 }
 
 /** One change an admin made to a setting; a secret value is masked. */

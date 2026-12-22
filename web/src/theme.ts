@@ -131,6 +131,7 @@ const TONES: Record<string, Tone> = {
   // the policy agent
   enabled: "good",
   disabled: "warning",
+  connected: "good",
   // memory mismatches
   over: "bad",
   under: "warning",
