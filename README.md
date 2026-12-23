@@ -320,6 +320,9 @@ said in the job's session and in the one it names, as a later message may
 have changed it. Whether the text calls for cancelling is the model's
 judgment. Its decisions and their reasons are on the job's page.
 
+The agent does not review what a job runs: whoever may log in can run any
+program on the workers, under the service account. Add only users you trust.
+
 Everything that people and the agent say to each other is said in a
 **session**. Every job has one, opened by its intent; besides, a user (or the
 user's agent, or an admin) can start one for anything else: "Start session" on

@@ -82,11 +82,13 @@ A task's command is a shell command line; this job needs no input files:
   \`"constraints": {"os": "linux", "arch": "x86_64", "labels": ["bigmem"]}\`:
   \`os\` is "linux" or "macos", \`arch\` is
   "x86_64" or "arm64", \`labels\` must all be present on the machine
-  (see \`GET /api/machines\`).
+  (see \`GET /api/machines\`). If the tasks need something else of a machine,
+  e.g. Python 3.13, and no label there stands for it, say so in the intent.
 - \`intent\` is free text for slaim's policy agent, which decides when and
   where the job's tasks run: what matters for that, e.g. "urgent, paper
   deadline Friday", "do not use marin-5 between 8 am and 10 pm" or "not
-  before Monday". What the job is belongs in \`name\`. Write it as your user
+  before Monday". What the job is belongs in \`name\`; there is no need to
+  explain its code, which the agent does not review. Write it as your user
   would say it, with the time zone if it is not the cluster's. Leave it out if
   there is nothing to say. It is the first message of the job's session, its
   conversation with the policy agent: the agent may ask something back, and you
