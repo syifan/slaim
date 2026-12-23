@@ -244,13 +244,13 @@ only to hardware safety.
   long wait; time in a machine's queue is.
 - **It schedules and does not review.** The team is assumed to trust each
   other, so what a job runs, where its code and files come from and what it
-  accesses are its owner's business: the agent neither holds a job back for
-  that nor asks about it. What it does not know of a machine, e.g. whether a
-  program is installed, holds nothing back either: it goes by the notes and by
-  where such tasks succeeded, else tries the likeliest machine, with a few
-  tasks first if the job is big, and a failure tells the owner. Apart from
-  waiting for its turn, a job waits only for a rule in a note or a session, or
-  on the word of its owner or an admin.
+  accesses are its owner's business: unless a rule speaks of it, the agent
+  neither holds a job back for that nor asks about it. What it does not know of
+  a machine, e.g. whether a program is installed, holds nothing back either: it
+  goes by the notes and by where such tasks succeeded, else tries the likeliest
+  machine, with a few tasks first if the job is big, and a failure tells the
+  owner. Apart from waiting for its turn, a job waits only for a rule in a note
+  or a session, or on the word of its owner or an admin.
 - Taking tasks out of a queue does not affect running tasks. Cancelling a
   job kills them, and must name as its ground a session of the job's owner, a
   message, the global note or the job's intent. The code checks that the ground
