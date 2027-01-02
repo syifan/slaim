@@ -1,6 +1,6 @@
 import { tool } from "ai";
 import { z } from "zod";
-import { TASK_STATES, UNFINISHED_STATES, accessWorks, admits, limits, userKey, type FailuresThere, type JobSummary, type Machine, type MachineDurations, type Message, type Session, type Store, type Task, type TaskEvent, type TaskPeaks, type WaitingKind } from "../db.ts";
+import { TASK_STATES, UNFINISHED_STATES, accessWorks, admits, distinctNotes, limits, userKey, type FailuresThere, type JobSummary, type Machine, type MachineDurations, type Message, type Selection, type Session, type Store, type Task, type TaskEvent, type TaskPeaks, type WaitingKind } from "../db.ts";
 import { usageInput } from "../dispatcher.ts";
 import { FAILED, STDERR_WHOLE } from "../executor/scripts.ts";
 import { WEEKDAYS, headTimeZone, isTimeOfDay, nextDue, type Repeat } from "../recurrence.ts";
@@ -214,25 +214,31 @@ const kindState = ({ kind, tasks, cameBack, memoryMb, withoutEstimate }: Waiting
   ...(memoryMb && withoutEstimate ? { withoutNeedMb: withoutEstimate } : {}),
 });
 
-/** A job's tasks in the global queue as they are now, and what the briefing says of them; nothing if none waits there. */
-function waiting(store: Store, j: JobSummary) {
+/**
+ * A job's tasks in the global queue as they are now, and what the briefings
+ * say of them, all together; nothing if none waits there. Of those that the
+ * run is not given (`given` has the others) only how many there are.
+ */
+function waiting(store: Store, j: JobSummary, given: number[] = []) {
   if (!j.taskCounts.queued) return {};
-  const all = store.waitingByKind(j.id);
+  const all = store.waitingByKind(j.id, given);
   const kinds = all.filter((k) => k.kind !== null);
   const unknown = all.find((k) => k.kind === null);
-  const briefing = store.getBriefing(j.id);
+  const notes = distinctNotes(store.briefings(j.id, given));
+  const notGiven = Object.entries(store.countBriefed(j.id, given)).filter(([, n]) => n > 0);
   return {
     waiting: {
-      ...(briefing ? { briefedAt: iso(briefing.at), notes: briefing.notes } : {}),
+      ...(notes.length ? { notes: notes.map(({ at, ...n }) => ({ ...n, at: iso(at) })) } : {}),
       ...(kinds.length ? { kinds: kinds.slice(0, SHOWN_KINDS).map(kindState) } : {}),
       ...(kinds.length > SHOWN_KINDS ? { otherKinds: others(kinds.slice(SHOWN_KINDS)) } : {}),
       ...(unknown ? { notBriefed: kindState(unknown) } : {}),
+      ...(notGiven.length ? { notGiven: Object.fromEntries(notGiven) } : {}),
     },
   };
 }
 
 /** A job as the agent sees it, without what was said about it. */
-const jobState = (store: Store, j: JobSummary, redact: Redact) => ({
+const jobState = (store: Store, j: JobSummary, redact: Redact, given: Selection) => ({
   id: j.id,
   user: j.user,
   name: j.name,
@@ -253,7 +259,7 @@ const jobState = (store: Store, j: JobSummary, redact: Redact) => ({
   ...outOfTime(store.countOutOfTime(j.id)),
   ...failures(store, j, redact),
   memoryUsed: memoryUsed(store.taskPeaks(j.id)),
-  ...waiting(store, j),
+  ...waiting(store, j, given.get(j.id)),
   constraints: { os: j.os, arch: j.arch, labels: j.labels },
   submittedAt: iso(j.createdAt),
   /** In its session, the intent among them. */
@@ -262,9 +268,9 @@ const jobState = (store: Store, j: JobSummary, redact: Redact) => ({
 });
 
 /** A job as the agent sees it in lists: with its intent. If that is all that was said about it, its session is added to `shown`. */
-const listedJob = (store: Store, j: JobSummary, redact: Redact, shown?: Set<number>) => {
+const listedJob = (store: Store, j: JobSummary, redact: Redact, given: Selection, shown?: Set<number>) => {
   if (j.messages === (j.intent ? 1 : 0)) shown?.add(j.sessionId);
-  return { ...jobState(store, j, redact), intent: j.intent };
+  return { ...jobState(store, j, redact, given), intent: j.intent };
 };
 
 /** The state lists this many unfinished jobs, the newest, besides those that are asked for; `list_jobs` as many at a time. */
@@ -305,9 +311,9 @@ export function stepEnded(about: Concerned): void {
 }
 
 /** A job that the events are about, as the agent sees it: with its session, which its intent opens. */
-function concernedJob(store: Store, j: JobSummary, redact: Redact, about: Concerned) {
-  if (!about.jobs.get(j.id)) return { ...jobState(store, j, redact), ...conversation(store, j.sessionId, j.messages, about.messages, about.shown) };
-  return { ...jobState(store, j, redact), name: LEFT_OUT, intent: LEFT_OUT, failures: undefined };
+function concernedJob(store: Store, j: JobSummary, redact: Redact, given: Selection, about: Concerned) {
+  if (!about.jobs.get(j.id)) return { ...jobState(store, j, redact, given), ...conversation(store, j.sessionId, j.messages, about.messages, about.shown) };
+  return { ...jobState(store, j, redact, given), name: LEFT_OUT, intent: LEFT_OUT, failures: undefined };
 }
 
 /** What tasks may use of a machine at most: its size with its caps, without the memory that is kept free, and its free disk of the moment. Rounded down, so that a task may need all that is told. */
@@ -367,8 +373,8 @@ function mismatch(m: Machine, j: Pick<JobSummary, "os" | "arch" | "labels">): st
   return `${m.name} is not what the job asks for: ${wrong.join(", ")}`;
 }
 
-/** A compact picture of the cluster for the agent, with the jobs and sessions that its events are about, whether or not they are listed anyway. */
-export function snapshot(store: Store, redact: Redact, about: Concerned = concernedWith()) {
+/** A compact picture of the cluster for the agent, with the jobs and sessions that its events are about, whether or not they are listed anyway; `given` are the waiting tasks that the run may place. */
+export function snapshot(store: Store, redact: Redact, about: Concerned = concernedWith(), given: Selection = store.tasksForAgent()) {
   const running = store.runningTasks();
   const queues = store.queues();
   const has = work(store);
@@ -435,7 +441,7 @@ export function snapshot(store: Store, redact: Redact, about: Concerned = concer
     unfinishedJobs,
     unfinishedJobsNotListed: unfinishedJobs - [...jobs.values()].filter((j) => UNFINISHED_STATES.includes(j.state)).length,
     /** The newest of them, if there are many, and those that the events are about, finished or not. */
-    activeJobs: [...jobs.values()].map((j) => (about.jobs.has(j.id) ? concernedJob(store, j, redact, about) : listedJob(store, j, redact, about.shown))),
+    activeJobs: [...jobs.values()].map((j) => (about.jobs.has(j.id) ? concernedJob(store, j, redact, given, about) : listedJob(store, j, redact, given, about.shown))),
     users: store.listUsers().map((u) => ({ login: u.login, isAdmin: u.isAdmin })),
     /** Standalone ones: the newest, if there are many, and those that the events are about. */
     openSessions: [...open.values()].map((s) => sessionState(store, s, about)),
@@ -471,9 +477,11 @@ export interface AgentHooks {
  * dispatcher starts what fits, soon after `hooks.queuesChanged` (one
  * request per tool call that changed a queue). Once the run is stopped
  * (`signal`) the tools do nothing any more. What they return to the model
- * has no API keys in it. `about` is what the run's prompt was made with.
+ * has no API keys in it. `about` is what the run's prompt was made with, and
+ * `given` are the waiting tasks that it is given: no others can be put in a
+ * queue, but for those that the run itself takes back, which are added.
  */
-export function agentTools(store: Store, runId: number, redact: Redact, signal: AbortSignal, about: Concerned, hooks: AgentHooks) {
+export function agentTools(store: Store, runId: number, redact: Redact, signal: AbortSignal, about: Concerned, hooks: AgentHooks, given: Selection = store.tasksForAgent()) {
   /**
    * Makes one change together with its log entry, or neither: no change
    * without a recorded reason. `apply` returns the details to log, or a
@@ -488,7 +496,8 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       return { ok: true as const, ...detail };
     });
 
-  const records = new Records(store.path);
+  const records = new Records(store.path, given);
+  const began = store.latestTaskEvent();
 
   const unfinished = (jobId: number): JobSummary | string => {
     const job = store.getJobSummary(jobId);
@@ -644,7 +653,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       execute: async () => {
         const globalNote = store.getGlobalNote();
         about.queriedNotes.add(noteKey(null, globalNote));
-        return { globalNote, ...snapshot(store, redact, concernedWith(about.queried, about.queriedNotes)) };
+        return { globalNote, ...snapshot(store, redact, concernedWith(about.queried, about.queriedNotes), given) };
       },
     }),
     list_jobs: tool({
@@ -653,7 +662,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
       execute: async ({ user, afterId = 0 }) => ({
         /** On all pages together. */
         total: store.countJobs({ state: "unfinished", user }),
-        jobs: store.unfinishedJobsAfter(afterId, user, LISTED_JOBS).map((j) => listedJob(store, j, redact, about.queried)),
+        jobs: store.unfinishedJobsAfter(afterId, user, LISTED_JOBS).map((j) => listedJob(store, j, redact, given, about.queried)),
       }),
     }),
     query: queryTool(records, redact, signal),
@@ -786,7 +795,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
     }),
     enqueue: tool({
       description:
-        "Put queued tasks in machines' queues; the dispatcher starts the tasks in a machine's queue in its order as soon as they fit there, and one that fits now goes before one ahead of it that does not. Each entry takes up to count of a job's queued tasks, in submission order, those that meet the condition where if you give one, to the end of the machine's queue, and books memoryMb there for each of them. If you leave that out, each is booked what its briefing says it needs (needsMemoryMb), or what it declares if that is not known. The booking alone decides what starts beside what; the task is not held to it, but on a partition of Slurm it may be. There, askMinutes is how long Slurm is asked to let each of them run; if you leave it out, Slaim goes by how long each is expected to take. An entry is refused if the job's tasks could never run on the machine: another OS, architecture or labels, more cores or GPUs than it has, or a booking above its memoryMb (on a partition, more than its largestTask, an estimateMinutes or askMinutes above its maxMinutes, or an owner who is not among its users); then pick another machine. Tasks that only do not fit at the moment are taken and wait, also for free disk, which counts only when a task starts. Not for a job its owner holds. The answer also tells how much work each machine that got tasks now has (machines), as the state does.",
+        "Put queued tasks in machines' queues; the dispatcher starts the tasks in a machine's queue in its order as soon as they fit there, and one that fits now goes before one ahead of it that does not. Each entry takes up to count of a job's queued tasks that you are given, in submission order, those that meet the condition where if you give one, to the end of the machine's queue, and books memoryMb there for each of them. If you leave that out, each is booked what its briefing says it needs (needsMemoryMb), or what it declares if that is not known. The booking alone decides what starts beside what; the task is not held to it, but on a partition of Slurm it may be. There, askMinutes is how long Slurm is asked to let each of them run; if you leave it out, Slaim goes by how long each is expected to take. An entry is refused if the job's tasks could never run on the machine: another OS, architecture or labels, more cores or GPUs than it has, or a booking above its memoryMb (on a partition, more than its largestTask, an estimateMinutes or askMinutes above its maxMinutes, or an owner who is not among its users); then pick another machine. Tasks that only do not fit at the moment are taken and wait, also for free disk, which counts only when a task starts. Not for a job its owner holds. The answer also tells how much work each machine that got tasks now has (machines), as the state does.",
       inputSchema: z.object({
         entries: z
           .array(
@@ -815,7 +824,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
         const results: ({ machine: string; jobId: number } & ReturnType<typeof change>)[] = [];
         try {
           for (const { machine: name, jobId, count, where, memoryMb: booking, askMinutes } of entries) {
-            const indices = where === undefined ? undefined : matching.shift()!;
+            const indices = where === undefined ? (given.get(jobId) ?? []) : matching.shift()!;
             results.push({
               machine: name,
               jobId,
@@ -847,7 +856,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
                 if (tasks === 0) {
                   if (tooLarge) return `the queued tasks of job ${jobId} ${need} more than ${has}`;
                   const finished = unfinished(jobId);
-                  return typeof finished === "string" ? finished : `job ${jobId} has no queued tasks${where === undefined ? "" : " that meet the condition"}`;
+                  return typeof finished === "string" ? finished : `job ${jobId} has no queued tasks that you are given${where === undefined ? "" : " and that meet the condition"}`;
                 }
                 return {
                   machine: name, jobId, tasks,
@@ -887,6 +896,7 @@ export function agentTools(store: Store, runId: number, redact: Redact, signal: 
           const changes = store.dequeue({ machine, jobId, count, waitingInSlurm, by: { runId, reason } });
           return changes.length ? changes : `no pending tasks${jobId === undefined ? "" : ` of job ${jobId}`}${machine === undefined ? "" : ` in ${machine}'s queue`}${waitingInSlurm ? ", and none in Slurm that can be taken back now" : ""}`;
         });
+        if (result.ok) for (const [job, indices] of store.takenBackBy(runId, began)) given.set(job, [...new Set([...(given.get(job) ?? []), ...indices])]);
         if (!waitingInSlurm) return result;
         if (result.ok) hooks.killsWaiting();
         const stay = store.countMayHaveStarted({ machine, jobId });

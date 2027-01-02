@@ -114,8 +114,9 @@ export class PolicyEngine {
   emit(event: PolicyEvent): void {
     if (!(this.enabled || outlastsOff(event))) return;
     this.store.addAgentEvent(redactEvent(event, this.redact));
-    const gap = { now: 0, ...this.gaps() }[urgency(event, () => this.store.someQueueIsEmpty())];
-    this.due = Math.min(this.due, this.began + gap);
+    const soon = urgency(event, this.store);
+    if (soon === "briefed") return;
+    this.due = Math.min(this.due, this.began + { now: 0, ...this.gaps() }[soon]);
     this.wake();
   }
 

@@ -1,6 +1,8 @@
 # The policy agent
 
-New tasks wait in a global queue. The policy agent, an LLM, reads what people want in
+New tasks wait in a global queue. Small models first look at them, up to 100 at a time, and
+write a [briefing](#briefings-on-the-waiting-tasks) on each batch. The policy agent, an LLM, runs
+about every ten minutes: it is given the tasks that are briefed, reads what people want in
 their own words (the admins' global note, machines' notes, sessions such as "do not run
 my jobs on epyc-020 between 8 am and 10 pm", the intents of jobs) and moves tasks in bulk
 into the machines' queues, in the order they should start.
@@ -33,8 +35,8 @@ if all fail, it starts again at the top after a pause (see
 
 ### What it costs
 
-Every submission costs a run of the model, or a share of one, as a run is given all that
-came since the last. The Policy agent page shows what each run cost, at the prices of the
+While there is work the agent runs about six times an hour, and more often if people write to
+it or submit jobs; each batch of up to 100 tasks costs a run of the small model. The Policy agent page shows what each run cost, at the prices of the
 time it ran. For `gpt-6.2-sol`, `gpt-6.1-terra` and `gpt-6-luna` at OpenAI Slaim knows the list
 prices; for any other model, and for a server at a base URL, enter them with the model, in US
 dollars per million tokens. They are the prices of the agent's own model: for a briefing by
@@ -102,21 +104,35 @@ run starts depends on what happened:
 
 | | What happened | The next run starts |
 | --- | --- | --- |
-| At once | A new job, the start of a held one, a new session, a message, the end of a session, a global note or a machine's note changed by an admin, a wake-up | at once, or right after the present run |
-| Soon | A machine's queue ran empty while tasks wait in the global queue; a machine's status or limits changed; tasks were lost, or came back to their queue instead of starting; a job waited long in machines' queues; tasks were added to an open job while the queue of a machine is empty | one minute after the last run began, at the earliest |
-| Routine | Tasks ended; tasks were added to an open job | 10 minutes after the last run began, at the earliest ("Minutes between routine runs" on Admin > Policy agent) |
+| At once | A new session, a message, the end of a session, a global note or a machine's note changed by an admin, a wake-up | at once, or right after the present run |
+| Soon | Tasks that a person has submitted are briefed; a machine's status or limits changed; a user's account on a Slurm cluster works now | one minute after the last run began, at the earliest |
+| Routine | All else: tasks from a task source are briefed; tasks ended, were lost or came back; a machine's queue ran empty; a job waited long in machines' queues | 10 minutes after the last run began, at the earliest ("Minutes between routine runs" on Admin > Policy agent) |
 
-After a longer quiet time every one of them starts a run at once. A longer
-interval costs fewer runs; the agent then gives the machines more work at a
-time (three times the interval), which it can no longer place as freely.
+After a longer quiet time every one of them starts a run at once. New tasks start none
+before they are briefed, as the agent is not given them earlier.
+
+Nobody wakes the agent for a machine that has run out of work. So it gives each machine an
+hour of work or more at a time, and with an interval above 20 minutes three times the interval. A
+longer interval costs fewer runs, but what waits in a machine's queue can no longer be placed
+as freely.
 Events about tasks of the same job on the same machine add up
 while they wait for a run.
+
+### Which tasks a run is given
+
+Those that have a briefing, at most as many as ended in the last six hours, but at least 1000: so a
+run has more than enough to fill the machines, and its cost does not grow with the queue. If there
+are more, the jobs take turns, so that a large one does not hide a small one; of each job what came
+back comes first. What a run does not place comes again after all others, so that tasks that fit
+nowhere for now do not keep the others waiting. The agent is told how many more wait, and gets them
+in later runs. It can put no others in a machine's queue. They stay the same during a run, but for
+those that it takes back from a queue itself, which are added.
 
 ## Briefings on the waiting tasks
 
 With thousands of tasks waiting, the agent does not go through them one by one. A smaller
-model first writes it a **briefing** on the waiting tasks of each job, from Slaim's records
-of all tasks that ran before. It has two parts:
+model first writes it a **briefing** on each batch of them, up to 100 tasks of one job, from
+Slaim's records of all tasks that ran before. It has two parts:
 
 - **Kinds and memory.** Each waiting task gets a kind and an estimate of the memory it
   needs: by what the same task used before, by how memory grows with an argument, or by
@@ -126,25 +142,29 @@ of all tasks that ran before. It has two parts:
   time, what fails on which machine and with which error, what was lost with a machine, what
   users said about some of the tasks, what is uncertain.
 
-The agent sees the kinds, with how many tasks of each wait, came back and why, and what
-they need; and the notes. From that it decides, task by task or kind by kind, where they
+The agent sees the kinds of a job, over all its briefings, with how many tasks of each wait,
+came back and why, and what they need; and the notes. From that it decides, task by task or kind by kind, where they
 run. A task is booked its own estimate if the agent gives no other number, and what it
 declares if there is no estimate. What the agent wants to know beyond that it looks up in
 the same records.
 
-Everybody sees the briefing on the job's page while tasks of it wait, and the run that
-wrote it on the Policy agent page.
+Everybody sees on the job's page what the briefings say while tasks of it wait, and the runs
+that wrote them on the Policy agent page.
 
-- A job gets a briefing when its tasks begin to wait, in turn with other jobs: Slaim looks
-  every 10 seconds, and writing one takes some minutes. While tasks wait it gets a new one
-  when some were added, came back or ended, or what was said about it changed, at most once
-  in the minutes between routine runs.
-- An estimate counts for one attempt: a task that comes back is briefed again. Until then
-  the agent sees it among those that are not briefed yet, and can place it nevertheless,
-  by the records.
-- Briefings are written one at a time, beside the agent's own runs, which never wait for them.
-  If one fails, or has no answer after 20 minutes, the next model of the list tries, and in
-  the end the agent's own.
+- Tasks are briefed as soon as they wait, be it a single one: Slaim looks every 5 seconds, and
+  writing a briefing takes a minute or some. Up to eight are written at a time, the jobs in turn, beside
+  the agent's own runs; neither waits for the other. What comes while all eight are busy makes
+  fuller batches.
+- An estimate counts for one attempt: a task that comes back is briefed again. Waiting tasks also
+  get a new briefing when a user says something that counts for them: of each job as many as a
+  run of the agent is given.
+- The model does not write the estimates one by one, but a `SELECT` that gives them. When a run of the
+  agent begins, Slaim runs those of all briefings that it is given once more, without a model: so
+  they go by all that has ended until then. What fails, or is not done within 20 seconds, stays as it was.
+- If a briefing fails, or has no answer after 10 minutes, the small model of the next one in the list
+  tries, and then all of them again: after 10 seconds, after a minute, and then every 10
+  minutes. After the third time the agent is given the tasks without a briefing, and looks at the records itself. The
+  agent's own model writes none, unless it is the one that is set for briefings.
 
 The records do not know that a program has changed. If a new version needs less memory, or
 more, say so in plain words, such as "version 5 uses about a third less memory":

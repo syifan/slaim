@@ -4,17 +4,17 @@ import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { tool } from "ai";
 import { z } from "zod";
-import type { Estimate } from "../db.ts";
+import type { Estimate, Selection } from "../db.ts";
 import type { Answer, Request } from "./records-process.ts";
 import type { Redact } from "./redact.ts";
 
 /** In the prompts: what there is to ask about, as records-process.ts defines it. */
 export const VIEWS = `
-- pool: the tasks that wait in the global queue. job, idx (its index in the job), attempt (from 0),
+- pool: the tasks that wait in the global queue, as far as you are given them. job, idx (its index in the job), attempt (from 0),
   command, env (JSON: its environment variables), cores, gpus, diskMb, declaredMinutes (how
   long its owner said it takes, or null), timesRun, and of one that came back cameBackFor (why),
   cameBackFrom (the machine), usedThenMb (its memory at that time), ranThenMinutes and askedThenMinutes
-  (the time that Slurm had been asked for). From its briefing, null while it has none: kind,
+  (the time that Slurm had been asked for). From its briefing, null if it has none: kind,
   needsMemoryMb (null also if nothing told it), basis.
 - runs: attempts that are over, also of other jobs, the latest 200,000. job, idx, attempt, command, env,
   cores, gpus, machine, outcome (succeeded, failed, cancelled, or why it was stopped), peakMemoryMb (the
@@ -53,21 +53,27 @@ const label = (value: unknown): string => String(value ?? "").slice(0, 100).toWe
  * The records of tasks as models may ask about them, in SQL. What is wrong
  * with a question is thrown as an error, whose message is for the model. Each
  * run has its own `Records`, which work on one question at a time, as each
- * may use much memory: so there are two at most, the agent's and a briefing's.
+ * may use much memory: so there are few at a time, the agent's and one for
+ * each briefing that is being written.
  */
 export class Records {
   /** Settles when the last question is done. */
   private last: Promise<unknown> = Promise.resolve();
   private path: string;
+  private tasks: Selection | undefined;
 
-  /** @param path of the database, which a `Store` has opened before. */
-  constructor(path: string) {
+  /**
+   * @param path of the database, which a `Store` has opened before.
+   * @param tasks which `pool` has as long as they wait, as it is at each question; if not given, it has all.
+   */
+  constructor(path: string, tasks?: Selection) {
     this.path = path;
+    this.tasks = tasks;
   }
 
   /** The first rows of an answer, and how many there are. */
-  async query(sql: string, options: { jobId?: number | undefined; signal: AbortSignal }): Promise<Answer["results"][number]> {
-    const { results } = await this.ask({ jobId: options.jobId, sql: [sql], shown: { rows: ROWS, characters: 12_000 } }, SECONDS, options.signal);
+  async query(sql: string, { signal }: { signal: AbortSignal }): Promise<Answer["results"][number]> {
+    const { results } = await this.ask({ sql: [sql], shown: { rows: ROWS, characters: 12_000 } }, SECONDS, signal);
     return results[0]!;
   }
 
@@ -82,13 +88,15 @@ export class Records {
   }
 
   /**
-   * Runs an estimate for all waiting tasks of a job. It must have one row for
-   * each of them, with a number or null: an error says what is wrong. Whether the
+   * Runs an estimate for the tasks, which are of one job. It must have one row for
+   * each of them that waits, with a number or null: an error says what is wrong. Whether the
    * numbers are good is not looked at.
    */
-  async estimate(jobId: number, sql: string, signal: AbortSignal): Promise<Estimate[]> {
+  async estimate(sql: string, signal: AbortSignal): Promise<Estimate[]> {
     const columns = ["idx", "kind", "memoryMb", "basis", "id", "attempt"];
-    const { results } = await this.ask({ jobId, sql: [sql, `SELECT idx, id, attempt FROM main.tasks WHERE jobId = ${Number(jobId)} AND state = 'queued'`], columns }, SECONDS, signal);
+    const [[jobId, indices]] = [...this.tasks!] as [[number, number[]]];
+    const which = `SELECT idx, id, attempt FROM main.tasks WHERE jobId = ${Number(jobId)} AND state = 'queued' AND idx IN (${indices.map(Number).join(", ")})`;
+    const { results } = await this.ask({ sql: [sql, which], columns }, SECONDS, signal);
     const waiting = new Map(results[1]!.rows.map((r) => [r.idx, { taskId: r.id as number, attempt: r.attempt as number }]));
     const rows = results[0]!.rows;
     if (rows.length === 0 && waiting.size === 0) return [];
@@ -110,13 +118,13 @@ export class Records {
     });
   }
 
-  /** What a program can say of a job's waiting tasks, as Markdown. */
-  async summary(jobId: number, signal: AbortSignal): Promise<string> {
-    return (await this.ask({ jobId, sql: [], summary: true }, SUMMARY_SECONDS, signal)).summary!;
+  /** What a program can say of the tasks, which are of one job, as Markdown. */
+  async summary(signal: AbortSignal): Promise<string> {
+    return (await this.ask({ sql: [], summary: true }, SUMMARY_SECONDS, signal)).summary!;
   }
 
-  private ask(request: Omit<Request, "path">, seconds: number, signal: AbortSignal): Promise<Answer> {
-    const answer = this.last.then(() => this.askNow(request, seconds, signal));
+  private ask(request: Omit<Request, "path" | "tasks">, seconds: number, signal: AbortSignal): Promise<Answer> {
+    const answer = this.last.then(() => this.askNow({ ...request, tasks: this.tasks && [...this.tasks] }, seconds, signal));
     this.last = answer.catch(() => {});
     return answer;
   }
@@ -157,14 +165,14 @@ export class Records {
   }
 }
 
-/** Lets a model ask the records; of one job's waiting tasks only, if one is given. */
-export const queryTool = (records: Records, redact: Redact, signal: AbortSignal, jobId?: number) =>
+/** Lets a model ask the records. */
+export const queryTool = (records: Records, redact: Redact, signal: AbortSignal) =>
   tool({
     description: "Asks the records with one SELECT of SQLite. The answer has the first rows, 60 at most and fewer if they are long, and how many there are in all (total). A long text is cut short.",
     inputSchema: z.object({ sql: z.string().min(1) }),
     execute: async ({ sql }) => {
       try {
-        return redact(await records.query(sql, { jobId, signal }));
+        return redact(await records.query(sql, { signal }));
       } catch (e) {
         signal.throwIfAborted();
         return { ok: false, error: redact((e as Error).message) };

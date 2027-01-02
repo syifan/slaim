@@ -1,6 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import type { LanguageModel } from "ai";
 import { createSlaim, type Dependencies, type Slaim } from "../src/app.ts";
 import { parseConfig, type Config } from "../src/config.ts";
@@ -63,6 +64,16 @@ export function startOn(store: Store, task: Pick<Task, "id" | "jobId" | "idx">, 
   if (!store.startTask(task.id)) throw new Error(`task ${task.id} could not be started`);
 }
 
+/** From here on the agent is given all waiting tasks at once, as if no briefing on them could be written: for tests that are about something else. */
+export function withoutBriefings(store: Store): void {
+  const give = (which: string) => `INSERT OR REPLACE INTO task_briefings (taskId, attempt, kind, basis) SELECT id, attempt, '', '' FROM tasks WHERE ${which}`;
+  (store as unknown as { db: DatabaseSync }).db.exec(`
+    ${give("id NOT IN (SELECT taskId FROM task_briefings)")};
+    CREATE TEMP TRIGGER given AFTER INSERT ON main.tasks BEGIN ${give("id = NEW.id")}; END;
+    CREATE TEMP TRIGGER given_again AFTER UPDATE OF attempt ON main.tasks BEGIN ${give("id = NEW.id")}; END;
+  `);
+}
+
 /** A head with a fake executor; users `admin` (admin), `alice` and `bob` exist. */
 export function testCluster(
   options: {
@@ -75,6 +86,8 @@ export function testCluster(
     agentPausesMs?: Dependencies["agentPausesMs"];
     /** How long events that are not urgent wait after a run; none by default, so that each starts one. `real`: as the real head does. */
     agentGaps?: Dependencies["agentGaps"] | "real";
+    /** Whether waiting tasks are to be briefed before the agent is given them, as they really are; else see `withoutBriefings`. */
+    briefings?: boolean;
     executor?: FakeExecutor;
     fetch?: typeof fetch;
     config?: Record<string, unknown>;
@@ -104,6 +117,7 @@ export function testCluster(
   });
   if (options.monitor || slaim.store.getParam("monitor") === undefined) slaim.store.setParam("monitor", options.monitor ?? { unreachableAfterPolls: 2 });
   slaim.store.newRunTag = () => RUN_TAG;
+  if (!options.briefings) withoutBriefings(slaim.store);
   slaim.store.upsertUser("alice", false);
   slaim.store.upsertUser("bob", false);
 

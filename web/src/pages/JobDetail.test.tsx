@@ -458,7 +458,7 @@ test("the policy agent's changes tell what each task was given: the memory booke
 test("the briefing shows what the agent is told of the waiting tasks, while some wait", async () => {
   let current = job({ queued: 2500, running: 3 });
   const briefing = {
-    briefing: { runId: 41, at: Date.now() - 120_000, notes: [{ kind: "size 64", text: "Ran out of time twice, after 3 hours." }] },
+    briefing: { count: 25, runId: 41, at: Date.now() - 120_000, notes: [{ kind: "size 64", text: "Ran out of time twice, after 3 hours." }] },
     waiting: [
       { kind: "size 32", tasks: 2000, cameBack: {}, memoryMb: { lowest: 2048, median: 2048, highest: 4096 } },
       { kind: "size 64", tasks: 400, cameBack: { memory_limit: 30, low_memory: 2, time_limit: 2 }, memoryMb: { lowest: 8192, median: 8192, highest: 8192 } },
@@ -479,6 +479,7 @@ test("the briefing shows what the agent is told of the waiting tasks, while some
     ["not briefed yet", "40", "40 lost", ""],
   ]);
   expect(section.textContent).toContain("size 64: Ran out of time twice, after 3 hours.");
+  expect(section.textContent).toContain("The last of 25 was written 2 min ago, in run #41.");
   expect(within(section).getByRole("link", { name: "run #41" }).getAttribute("href")).toBe("/agent/runs/41");
   unmount();
 

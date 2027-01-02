@@ -95,7 +95,7 @@ more cores, memory or GPUs than the machine has for tasks; free disk changes,
 so a task that needs more than is free waits until it is).
 
 The queues have no size limit: the agent gives each machine enough work to last until it
-runs again and some to spare, about 30 minutes by default. What is beyond that waits
+runs again and much to spare, an hour or more. What is beyond that waits
 in the global queue, from where it can still go to any machine. A machine's page
 shows its queue: its tasks, the cores they declare, and how long the oldest has waited.
 

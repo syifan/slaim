@@ -122,7 +122,7 @@ npm run dev               # or: npm run build
 | `src/accounts.ts`, `src/keys.ts` | Under which account and with which SSH key Slaim reaches a machine for a user. |
 | `src/executor/` | What the head does on workers: `SshExecutor`, the sh scripts it runs, those for Slurm (`slurm.ts`), `FakeExecutor`. |
 | `src/join.ts` | The join command's script, and the machines that ask to join. |
-| `src/policy/` | Events, when they start a run, batches and retries; the agent and its tools; how much work each machine has. |
+| `src/policy/` | Events, when they start a run, batches and retries; the agent and its tools; the briefings that small models write, and the records that both can ask; how much work each machine has. |
 | `src/submission.ts` | What a job and its tasks may be, from the API or a task source. |
 | `src/sources.ts`, `src/source-results.ts`, `src/outside.ts` | Fetches work from task sources and reports what came of it; its HTTP client, which keeps out of the head's own network. |
 | `src/api.ts`, `src/auth.ts` | REST API, GitHub device flow and tokens. |

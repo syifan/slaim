@@ -191,16 +191,30 @@ outputs stay where they are written.
 
 ## Scheduling
 
-Two levels. New tasks wait in a **global queue**. The policy agent moves
-them in bulk into **per-machine queues**; on each machine the deterministic
-dispatcher starts what fits. All policy is the agent's; the dispatcher keeps
+Two levels. New tasks wait in a **global queue**, where small models brief them. The
+policy agent moves them in bulk into **per-machine queues**; on each machine the
+deterministic dispatcher starts what fits. All policy is the agent's; the dispatcher keeps
 only to hardware safety.
+
+### Briefings
+
+- There are two tiers of models, and neither waits for the other. **Small models** look at the
+  waiting tasks, as soon as there is one: each run at up to 100 tasks of one job, eight runs at a
+  time. Of each batch one writes what kinds of tasks it has, how much memory each will need,
+  and what else is special about them. The **policy agent** decides where they run, and is given
+  only tasks that are briefed.
+- A run of the policy agent is given at most as many waiting tasks as ended in the last six hours,
+  but at least 1000. Jobs take turns, and of each job what came back is first. What a run does
+  not place comes again after the others. It is told how many more wait.
+- No task waits for ever for a briefing: after three attempts that failed the agent is given it
+  without one.
+- Estimates are renewed from the newest records, without a model, when a run of the agent begins.
 
 ### Machines' queues
 
 - A machine's queue is an ordered list of pending tasks. It has no size
-  limit: the agent gives each machine about three times as much work as lasts
-  for the interval between its routine runs (30 minutes by default). Tasks beyond that stay
+  limit: the agent gives each machine work for an hour or more, clearly longer than the
+  interval between its routine runs, as no empty queue wakes it. Tasks beyond that stay
   in the global queue, from where they can still go to any machine. A small or
   urgent job does not wait behind a big one merely because the queues are
   full: the agent then puts its tasks first. An urgency that is tied to a date
@@ -402,21 +416,19 @@ only to hardware safety.
   website.
 - It is **event-triggered**, not periodic. Every event wakes it, but few and
   large runs are wanted, so not every one does so at once:
-  - At once: new job, a held job started by its owner, new session, a
-    message, end of a lasting session, an admin's change of the global note or
-    of a machine's note, a wake-up.
-  - Not before one minute after the last run began: a machine's queue ran
-    empty while tasks wait in the global queue (told once, and not if the
-    agent emptied it), running tasks lost, pending tasks sent back as their
-    owner's account on a Slurm cluster stopped working, such an account that
-    works now if its user has queued tasks, tasks back in their queue instead
-    of started, a machine's status changed (ready, draining, unreachable,
-    error, removed), an admin's change of how much of a machine Slaim may use,
-    long-waiting jobs (also those with a task that has waited
-    long in Slurm), and tasks added to an open job while
-    the queue of a machine that takes tasks is empty.
-  - Not before 10 minutes after the last run began (a setting): tasks that
-    ended (succeeded, failed or cancelled), other tasks added to an open job.
+  - At once, what people say or change: new session, a message, end of a lasting
+    session, an admin's change of the global note or of a machine's note; and a wake-up.
+  - Not before one minute after the last run began: tasks that a person submitted are
+    briefed, a machine's status changed (ready, draining, unreachable,
+    error, removed), an admin's change of how much of a machine Slaim may use, an account
+    on a Slurm cluster works now and its user has queued tasks.
+  - Not before 10 minutes after the last run began (a setting), all else: tasks from a task
+    source are briefed, tasks that ended (succeeded, failed or cancelled), tasks that
+    were lost, or sent back to the global queue or to their machine's, a machine's queue that
+    ran empty while tasks wait in the global queue (told once, and not if the
+    agent emptied it), long-waiting jobs (also those with a task that has waited
+    long in Slurm).
+  - A new job, and tasks that were added or came back, start no run before they are briefed.
 - Events are coalesced: at most one agent run at a time, which is given all
   that wait, urgent or not, up to 100 events; if more wait, the next run
   follows at once. Events arriving during a run are batched into the next run.
@@ -661,7 +673,7 @@ accounts there are personal.
 
 ## Task sources
 
-A service with work of its own cannot know how much of it Slaim can use, so Slaim
+A service with work of its own cannot know when Slaim is there to take it, so Slaim
 fetches it. The service implements six calls, which
 [task-sources.md](task-sources.md) describes for those who write one.
 
@@ -677,12 +689,11 @@ fetches it. The service implements six calls, which
   does for these tasks as for any.
 - The runs of one **job** of the source go into one open job, which Slaim closes when a
   day has passed without a run. To the policy agent it is a job like any other.
-- Slaim asks for **as many runs as it can use**: what fits on the machines now, or as
-  many tasks as ended in the last half hour if that is more, less all that waits
-  already; but always so many that ten of a source wait, or the agent would not know
-  of them. Sources that are asked at the same moment are each asked for that much, and
-  what is too much then waits. It asks for none while the source is paused, or the agent
-  is off or fails.
+- Slaim takes **all runs that the source has**, a hundred at a time, and they wait here: so
+  the agent knows of all work that there is, and machines never wait for more to be
+  fetched. It asks for none while the source is paused, or the agent is off or fails; and
+  for no more of a job while files of it are being fetched, as all runs of a job are
+  refused if one of its files is wrong.
 - A job names its **files** by their SHA-256. The head asks the source for each by that,
   checks it and puts it among the job's uploads. Where the source has its files is its
   own matter: it may answer with a redirect. They cannot change within a job, nor can

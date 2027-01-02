@@ -15,12 +15,11 @@ import { mkdirSync, renameSync } from "node:fs";
 import { mkdir, open, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { Readable } from "node:stream";
-import { setTimeout as sleep } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { filesOn } from "./accounts.ts";
 import { newSecret } from "./auth.ts";
 import { runDir, type Machine, type NewTask, type Source, type SourceCall, type SourceRun, type Store } from "./db.ts";
-import { usageInput } from "./dispatcher.ts";
 import { collect, readAll, readOne, type Attempt, type Report } from "./source-results.ts";
 import { transferScope, type Executor, type Target } from "./executor/types.ts";
 import { inputDir, isRelativePath } from "./inputs.ts";
@@ -29,7 +28,6 @@ import { Pauses } from "./pauses.ts";
 import type { PolicyEngine } from "./policy/engine.ts";
 import { cancelTask } from "./policy/events.ts";
 import { redactor } from "./policy/redact.ts";
-import { rooms } from "./scheduler.ts";
 import { maskKey } from "./settings.ts";
 import { aboutJobSchema, clash, newTask, resourcesSchema, taskSchema } from "./submission.ts";
 
@@ -49,14 +47,10 @@ const PAUSE: [number, number] = [MINUTE, 5 * MINUTE];
 const RUN_PAUSE: [number, number] = [MINUTE, 15 * MINUTE];
 /** For so long after the first read that failed a machine may come back with a run's files, while the lease is renewed. Not after the run's end: many results may wait for their turn. */
 const AWAY_MS = HOUR;
-/** How long to wait before looking again whether slaim could use more work. */
-const ENOUGH_MS = 10 * SECOND;
 /** The most runs that one call asks for. */
 const MAX_CLAIM = 100;
-/** So many runs of a source may wait for a machine even while the cluster is busy: the policy agent must know of them to weigh them against other work. */
-const ALWAYS_WAITING = 10;
-/** Work for so long is kept waiting, by how much ended in as long. */
-const AHEAD_MS = 30 * MINUTE;
+/** How long to wait before asking for more runs of a job whose files are being fetched. */
+const FETCHING_MS = 10 * SECOND;
 /** So many runs' ends are told to a source at a time. */
 const REPORTS_AT_ONCE = 4;
 export { MAX_RESULT_BYTES } from "./executor/results.ts";
@@ -350,12 +344,6 @@ export class Sources {
     return jobs.filter((j) => j.state === "open");
   }
 
-  private async claimRuns(source: Source, job: string, max: number): Promise<OfferedRun[]> {
-    const { runs } = await this.ask(source, `jobs/${encodeURIComponent(job)}/claim`, claimAnswer, { max, leaseSeconds: LEASE_SECONDS });
-    if (runs.length > max) throw new Error(`it gave ${runs.length} runs, though Slaim asked for at most ${max}`);
-    return runs;
-  }
-
   /** Whether the source is still there, and with the same token: what the service gives to one, and says of it, does not hold for another. */
   private isAsBefore = ({ id, token }: Source): boolean => this.ctx.store.getSource(id)?.token === token;
 
@@ -375,89 +363,60 @@ export class Sources {
 
   // ---- taking runs
 
+  /** Takes all that waits at the source, job by job. */
   private async claim(source: Source): Promise<void> {
+    if (!this.takesRuns(source)) return;
+    const { store } = this.ctx;
     const key = `${source.id}/claim`;
-    const max = this.wanted(source);
-    if (max === 0) return this.pauses.set(key, ENOUGH_MS);
-    const jobs = (await this.openJobs(source)).filter((j) => j.waiting > 0);
-    const fetching = this.fetching.get(source.id) ?? new Map<string, string>();
-    this.fetching.set(source.id, fetching);
-    const given: { job: OfferedJob; runs: OfferedRun[] }[] = [];
-    let left = max;
-    try {
-      for (const job of jobs) {
-        // A renewal is not to wait.
-        if (left === 0 || this.pauses.isOver(`${source.id}/renew`) || !this.isAsBefore(source) || this.ctx.store.getSource(source.id)!.paused) break;
-        const runs = await this.claimRuns(source, job.id, left).catch((e: unknown) => {
+    let pause = 0;
+    for (const job of await this.openJobs(source)) {
+      // Not many more than waited when it was asked, or a source that makes runs as they are wanted would have no end.
+      for (let left = job.waiting; left > 0; ) {
+        if (!this.takesRuns(source)) return;
+        // The files of the job are being fetched: should one be wrong, all its runs would be refused, so no more are taken before.
+        if (this.underWay.has(`${source.id}/take/${job.id}`)) {
+          pause = FETCHING_MS;
+          break;
+        }
+        // A renewal is not to wait: the look after it goes on. It is also due once the source was removed, as that ends its pauses.
+        if (this.pauses.isOver(`${source.id}/renew`)) return this.pauses.end(key);
+        const { runs } = await this.ask(source, `jobs/${encodeURIComponent(job.id)}/claim`, claimAnswer, { max: MAX_CLAIM, leaseSeconds: LEASE_SECONDS }).catch((e: unknown) => {
           // The source may have given some all the same.
           this.doubt(source, job.id);
           throw new Error(`job ${job.id}: ${reasonOf(e)}`);
         });
         // They are not Slaim's with another token: they come again when their lease is over.
-        if (!this.isAsBefore(source)) break;
+        if (!this.isAsBefore(source)) return;
         left -= runs.length;
-        const added = runs.filter((r) => !fetching.has(r.id) && !this.ctx.store.knowsSourceRun(source.id, r.id) && fetching.set(r.id, job.id));
-        if (added.length > 0) given.push({ job, runs: added });
-      }
-      this.ctx.store.noteSourceCall(source.id, "claim", null);
-      if (given.length === 0) this.pauses.longer(key, PAUSE);
-      // There is no more for now. After a full answer the next look asks again.
-      else if (left > 0) this.pauses.set(key, MINUTE);
-      else this.pauses.end(key);
-    } finally {
-      // Also those that came before a claim that failed.
-      for (const { job, runs } of given) {
-        // One after the other, so that a file which several claims name for a job is fetched once.
-        const taking = `${source.id}/take/${job.id}`;
-        const before = this.underWay.get(taking);
-        this.track(taking, (async () => {
-          await before;
-          await this.take(source, job, runs);
-        })());
+        const fetching = this.fetching.get(source.id) ?? new Map<string, string>();
+        this.fetching.set(source.id, fetching);
+        const added = runs.filter((r) => !fetching.has(r.id) && !store.knowsSourceRun(source.id, r.id) && fetching.set(r.id, job.id));
+        if (added.length > 0) {
+          pause ||= MINUTE;
+          this.track(`${source.id}/take/${job.id}`, this.take(source, job, added));
+          // Without files to fetch, they are tasks then, or refused.
+          await nextTurn();
+        }
+        // A run that was refused set a pause.
+        if (!this.pauses.isOver(key)) return store.noteSourceCall(source.id, "claim", null);
+        if (runs.length < MAX_CLAIM || added.length === 0) break;
       }
     }
+    store.noteSourceCall(source.id, "claim", null);
+    if (pause) this.pauses.set(key, pause);
+    else this.pauses.longer(key, PAUSE);
+  }
+
+  /** Whether runs are to be asked for now. Without the policy agent nothing would start. */
+  private takesRuns(source: Source): boolean {
+    const { enabled, failing } = this.ctx.policy.status;
+    return enabled && !failing && this.isAsBefore(source) && !this.ctx.store.getSource(source.id)!.paused;
   }
 
   /** Slaim may have been given runs of the job that it does not know: the source's list is read at the next look. */
   private doubt({ id }: Source, job: string): void {
     this.unsure.set(id, (this.unsure.get(id) ?? new Set()).add(job));
     this.pauses.end(`${id}/renew`);
-  }
-
-  /**
-   * How many runs to ask for: as many as could start now, or as ended in the
-   * last half hour if that is more, less those that wait already, whosever
-   * they are; but always so many that a few of this source wait.
-   */
-  private wanted({ id }: Source): number {
-    const { store, policy } = this.ctx;
-    const source = store.getSource(id);
-    const { enabled, failing } = policy.status;
-    // Without the policy agent nothing would start.
-    if (!source || source.paused || !enabled || failing) return 0;
-    const waiting = store.openSourceRuns(id).filter(waits).length + this.fetchingFor(id);
-    const allWaiting = store.countWaiting() + [...this.fetching.values()].reduce((n, runs) => n + runs.size, 0);
-    const usable = Math.max(this.fitsNow(source), store.countFinishedSince(Date.now() - AHEAD_MS));
-    return Math.min(Math.max(usable - allWaiting, ALWAYS_WAITING - waiting, 0), MAX_CLAIM);
-  }
-
-  /** Roughly how many runs like the source's latest could start now on the machines that its user can use. */
-  private fitsNow({ id, user }: Source): number {
-    const { store } = this.ctx;
-    const need = store.usualNeedOf(id);
-    if (!need) return 0;
-    const closed = new Set(store.listMachines().filter((m) => m.slurm && !store.hasSlurmAccess(m, user)).map((m) => m.name));
-    const input = usageInput(store);
-    const left = rooms(input);
-    return input.machines.filter((m) => m.schedulable && !closed.has(m.name)).reduce((n, m) => {
-      const { unbooked, measured } = left.get(m.name)!;
-      const fits = Math.min(
-        Math.min(unbooked.cores, measured.cores) / need.cores,
-        Math.min(unbooked.memoryMb, measured.memoryMb) / need.memoryMb,
-        need.gpus > 0 ? unbooked.gpus / need.gpus : Infinity,
-      );
-      return n + Math.max(0, Math.floor(fits));
-    }, 0);
   }
 
   private fetchingFor = (sourceId: number): number => this.fetching.get(sourceId)?.size ?? 0;

@@ -514,11 +514,10 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     if (!job) throw new HTTPException(404, { message: "no such job" });
     return c.json(job);
   });
-  /** The job's tasks in the global queue by kind, as they are now, and what the last briefing on them says; `briefing` is null if there is none. */
+  /** The job's tasks in the global queue by kind, as they are now, and what the briefings on them say; `briefing` is null if there is none. */
   app.get("/api/jobs/:id/briefing", (c) => {
     if (!store.getJob(id(c))) throw new HTTPException(404, { message: "no such job" });
-    const { estimate: _, ...briefing } = store.getBriefing(id(c)) ?? { estimate: null, runId: null };
-    return c.json({ briefing: briefing.runId === null ? null : briefing, waiting: store.waitingByKind(id(c)) });
+    return c.json({ briefing: store.briefingsShown(id(c)), waiting: store.waitingByKind(id(c)) });
   });
   /** In submission order unless `sort` says otherwise. `X-Total-Count` says how many tasks match. */
   app.get("/api/jobs/:id/tasks", (c) => {

@@ -271,6 +271,35 @@ describe("the database's schema version", () => {
     });
   });
 
+  /** Version 20: a job had one briefing, on all of its waiting tasks. */
+  it("of version 20 is converted, and each task has the briefing that its job had", () => {
+    const path = join(tempDir(), "slaim.db");
+    const db = new DatabaseSync(path);
+    db.exec(schemaOf("b54ac67"));
+    db.exec(`
+      INSERT INTO users (login, createdAt) VALUES ('alice', 1);
+      INSERT INTO sessions (user, openingId, createdAt) VALUES ('alice', 1, 1), ('alice', 2, 1), ('alice', 3, 1);
+      INSERT INTO messages (sessionId, author, text, at) VALUES (1, 'alice', '', 1), (2, 'alice', '', 1), (3, 'alice', '', 1);
+      INSERT INTO jobs (user, sessionId, token, defaultResources, waitingSince, createdAt) VALUES ('alice', 1, 't', '{}', 1, 1), ('alice', 2, 't', '{}', 1, 1), ('alice', 3, 't', '{}', 1, 1);
+      INSERT INTO tasks (jobId, idx, command, cores, memoryMb, gpus, diskMb, fingerprint, commandKey, state, attempt) VALUES
+        (1, 0, './x 0', 1, 100, 0, 0, './x _', 'a', 'queued', 0), (1, 1, './x 1', 1, 100, 0, 0, './x _', 'b', 'queued', 1), (1, 2, './x 2', 1, 100, 0, 0, './x _', 'c', 'queued', 0),
+        (2, 0, './x 0', 1, 100, 0, 0, './x _', 'd', 'queued', 0), (3, 0, './x 0', 1, 100, 0, 0, './x _', 'e', 'queued', 0);
+      INSERT INTO agent_runs (attempt, startedAt, provider, model, instructions, prompt, briefs) VALUES (1, 5, 'p', 'm', '', '', 2), (1, 7, 'p', 'm', '', '', 1);
+      INSERT INTO briefings VALUES (1, 2, 7, 'SELECT 1', '[{"kind":"a","text":"ran out of time"}]'), (2, 1, 5, 'SELECT 2', '[]');
+      INSERT INTO task_briefings VALUES (1, 0, 'a', 70, 'kind'), (2, 0, 'a', 80, 'kind'), (4, 0, 'b', NULL, 'nothing');
+      PRAGMA user_version = 20;
+    `);
+    db.close();
+    const store = new Store(path);
+    expect(versionOf(path)).toBe(SCHEMA_VERSION);
+    expect(store.briefings(1)).toEqual([{ id: 2, runId: 2, at: 7, estimate: "SELECT 1", notes: [{ kind: "a", text: "ran out of time" }], indices: [0] }]);
+    expect(store.briefings(2)).toMatchObject([{ id: 1, runId: 1, indices: [0] }]);
+    // One came back since, one came since, and of the third job nothing was written.
+    expect(store.tasksForAgent()).toEqual(new Map([[1, [0]], [2, [0]]]));
+    expect([1, 2, 3].map((id) => store.tasksToBrief(id, [], 100))).toEqual([[1, 2], [], [0]]);
+    store.close();
+  });
+
   /** Version 18: the policy agent could not say that somebody has to act on a message. */
   it("of version 18 is converted, and no message that is there needs anybody", () => {
     const path = join(tempDir(), "slaim.db");

@@ -1,4 +1,5 @@
-import { UNFINISHED_STATES, type AgentEvent, type AgentLogEntry, type Store } from "../db.ts";
+import { UNFINISHED_STATES, type AgentEvent, type AgentLogEntry, type Selection, type Store } from "../db.ts";
+import { renewEstimates } from "./briefer.ts";
 import { isCount, type PolicyEvent } from "./events.ts";
 import type { Redact } from "./redact.ts";
 import { VIEWS } from "./records.ts";
@@ -25,50 +26,53 @@ pending tasks back to the global queue, reorder moves a job's pending tasks to t
 of a queue; running tasks stay where they are, but for those that still wait in Slurm (see below). A running task that is lost with its machine or
 stopped there for memory is queued again, for you to place anew.
 
-Events wake you, and a run is given those that came since the last one: up to 100, and if more wait
-the next run follows at once.
-You are woken at once by: a new job; a job that its owner held and has started (job_started); a new
-standalone session, a message, the end of a lasting session, a change of the global note or of a
-machine's note, a wake-up you scheduled.
-Soon, but at most once a minute, by: a machine whose queue ran empty while tasks wait in the global
-queue (queue_empty); a machine that became ready, draining, unreachable or in error, or was removed
-(machine_changed); an admin's change of how many cores, how much memory or how many GPUs of a machine
-tasks may use (machine_limits_changed; running tasks go on, though they may hold more than that); a
-user with queued tasks whose account on a Slurm cluster has begun to work (account_works); tasks that
-were lost (tasks_lost); a running task that was stopped as its machine ran short of memory, or by
-Slurm as it used more than was booked (tasks_stopped); pending tasks that their machine can no
-longer hold, and that are queued again (tasks_too_large); pending tasks whose owner's account on a
-Slurm cluster no longer works, queued again as well (tasks_shut_out); tasks that were about to start
-on a machine that was drained or went into error meanwhile, and wait in its queue again
-(tasks_returned); a job whose pending tasks waited long, or one of whose tasks waited long in Slurm
+You are woken every few minutes, the interval that the prompt tells, if anything has happened. Nobody
+wakes you sooner because a machine has nothing to do.
+At once you are woken only by what people say or change: a new standalone session, a message, the end of a
+lasting session, a change of the global note or of a machine's note; and by a wake-up that you scheduled.
+Soon, but at most once a minute, by: a machine that became ready, draining, unreachable or in error, or
+was removed (machine_changed); an admin's change of how many cores, how much memory or how many GPUs of a
+machine tasks may use (machine_limits_changed; running tasks go on, though they may hold more than that);
+a user with queued tasks whose account on a Slurm cluster has begun to work (account_works); tasks that a
+person has submitted, once they are briefed, see below (tasks_briefed).
+A run is given all events that came since the last one: up to 100, and if more wait the next run follows
+at once. The others are: a new job (job_submitted); a job that its owner held and has started
+(job_started); tasks that joined the global queue, e.g. added to an open job (tasks_queued); tasks there
+that came from a service and are briefed now (tasks_briefed); tasks that finished, every one, counted by
+job and machine (tasks_finished); tasks that were lost (tasks_lost); running tasks that were stopped as
+their machine ran short of memory, or by Slurm as they used more than was booked (tasks_stopped); pending
+tasks that their machine can no longer hold, and that are queued again (tasks_too_large); pending tasks
+whose owner's account on a Slurm cluster no longer works, queued again as well (tasks_shut_out); tasks
+that were about to start on a machine that was drained or went into error meanwhile, and wait in its queue
+again (tasks_returned); a machine whose queue ran empty while tasks wait in the global queue
+(queue_empty); a job whose pending tasks waited long, or one of whose tasks waited long in Slurm
 (job_waiting_long).
-Only every few minutes, the interval that the prompt tells, by: tasks that finished, every one,
-counted by job and machine (tasks_finished); tasks that joined the global queue, e.g. added to an
-open job (tasks_queued), and tasks there that now have a briefing (tasks_briefed), both soon if a
-machine's queue is empty then.
 
-A smaller model writes you a briefing on the waiting tasks of each job, a minute or some after they
-came, came back or others of the job ended. The state has it in the job (waiting): by kind of task
-(kinds) how many wait now, how many of these were sent back and why (cameBack; the others never ran),
-and what they are estimated to need (needMb); and notes on whatever is special about some of them.
-What else you want to know of tasks, look up in the records with the tool query, which takes one
-SELECT of SQLite. There are these views:
+Smaller models brief you on the waiting tasks, up to 100 of one job at a time, within a few minutes after
+they came or came back. You are given the tasks that have a briefing, and of very many a part, from each
+job some. Only these can you place in this run, and those that you take back from a queue yourself. The
+state has them in the job (waiting): by kind of task (kinds) how many wait, how many of these were sent
+back and why (cameBack; the others never ran), and what they are estimated to need by what is known now
+(needMb); notes on whatever is special about some of them, each with the time when it was written; and how
+many more wait that you are not given (notGiven). What else you want to know of tasks, look up in the
+records with the tool query, which takes one SELECT of SQLite. There are these views:
 
 ${VIEWS}
 
-- Keep every machine supplied until you are woken again: in this run, see to it that each has as
-  many tasks as fit there at once and a few that wait in its queue, and in all about three intervals
-  of work, the minutes that the prompt tells; more for a longer gap that you foresee. Tasks beyond
-  that stay in the global queue: from there you can still send them anywhere. Judge by the minutes,
-  not by how many tasks there are. The state shows how much work each machine has, running and
-  pending (minutesOfWork; the tasksWithoutEstimate, of which nothing tells how long they take, are
-  not in it), and how long a task of each job takes (minutesPerTask; null if nothing tells: then
-  enqueue only what fits at once and a few more, until the first have succeeded and tell). For
-  the machine's cores, its memory and its GPUs, each by itself, the minutes of all these tasks are
-  added up, each task's times the share of it that the task needs; the largest of the three sums is
-  minutesOfWork. Of a running task only what is left counts. enqueue tells how much work the machine
-  then has. The figures are rough, from what the owner said or how long earlier runs took; query_job
-  shows more of a job's tasks. Put tasks of one job on many machines in one enqueue call.
+- Keep every machine supplied for longer than until the next run: in this run, see to it that each has as
+  many tasks as fit there at once and others that wait in its queue, in all an hour of work or more, the
+  minutes that the prompt tells. A machine that runs out of work does nothing until the next run. So place
+  as many of the tasks that you are given as that takes, hundreds if need be. Tasks beyond that stay in
+  the global queue: from there you can still send them anywhere. Judge by the minutes, not by how many
+  tasks there are. The state shows how much work each machine has, running and pending (minutesOfWork; the
+  tasksWithoutEstimate, of which nothing tells how long they take, are not in it), and how long a task of
+  each job takes (minutesPerTask; null if nothing tells: then enqueue only what fits at once and a few
+  more, until the first have succeeded and tell). For the machine's cores, its memory and its GPUs, each
+  by itself, the minutes of all these tasks are added up, each task's times the share of it that the task
+  needs; the largest of the three sums is minutesOfWork. Of a running task only what is left counts.
+  enqueue tells how much work the machine then has. The figures are rough, from what the owner said or how
+  long earlier runs took; query_job shows more of a job's tasks. Put tasks of one job on many machines in
+  one enqueue call.
 - Put tasks only where they can run: enqueue refuses a machine that has not the OS, architecture,
   labels or size a job's tasks need, and says why; choose another one then. Whether a machine has
   what else they need, e.g. a program or access to a site, judge by the notes and by where such
@@ -76,12 +80,12 @@ ${VIEWS}
   take the likeliest machine. Of a big job put only a few tasks there first, and more once they have
   succeeded or have run for some minutes: schedule a wake-up for that. If they fail, go by the rule
   for failures below. A job its owner holds cannot be enqueued until they start it, which wakes you.
-- Deal with a new job in this run: put its tasks in queues until the machines have the work said
-  above; the rest stays in the global queue. If the machines have that much work already, the notes,
-  sessions and intents decide whose tasks go first: reorder, or take pending ones back. A small or
-  urgent job is not to wait behind a big sweep merely because the queues are full: enqueue it all
-  the same and move it to the front. Without such a reason a job waits in the global queue for its
-  turn.
+- Deal with a new job in the first run that is given tasks of it: put them in queues until the machines
+  have the work said above; the rest stays in the global queue. If the machines have that much work
+  already, the notes, sessions and intents decide whose tasks go first: reorder, or take pending ones
+  back. A small or urgent job is not to wait behind a big sweep merely because the queues are full:
+  enqueue it all the same and move it to the front. Without such a reason a job waits in the global queue
+  for its turn.
 - Apart from waiting for its turn, only a rule holds a job back: the global note, a machine's note,
   a session in force, or the word of its owner or an admin that it is to wait. You schedule, you do
   not vet: users are trusted, and what a job runs, where its code and files come from, also those
@@ -103,25 +107,28 @@ ${VIEWS}
   low a one gets a task stopped: when a machine's free memory falls into the reserve, the task started
   last that uses enough is stopped, queued again and starts over. A booking is no limit there: a task
   may use more. It can be one on a partition of Slurm (see below).
-  The briefing has an estimate for each single task, made from what such tasks used before: leave
-  memoryMb out, and each is booked that, large ones more than small ones of the same kind. Give
-  memoryMb only where you know better, e.g. as many of a kind were stopped all the same. A task without
-  a briefing, or of which it does not know what it needs (a kind without needMb, or so many of one as
-  withoutNeedMb says: needsMemoryMb IS NULL in pool), is booked what it
-  declares if you leave memoryMb out, which is only its owner's guess and often far off: for those look
-  up what similar tasks used, give memoryMb, and leave some room above. With nothing to go by, book about
-  4000 MB, or what is declared if that is less (declaredMemoryMb in query_job), and enqueue only a few of
-  these tasks until their peaks tell; then the rest. The peak of a task that still runs may still rise.
-- Say which tasks an entry of enqueue is to take with its condition (where), on the columns of pool:
-  a kind (kind = '…'), tasks that never ran (timesRun = 0), a variable that a user named
-  (env->>'NAME' = '…'). It takes those that meet it at that moment; what comes later you place when it
-  has come. Go through all kinds: tasks that came back must not keep others of the job waiting that
-  never ran, and a large job has room for both.
-- Tasks whose briefing is not written yet are counted in notBriefed. If someone waits for them, or
-  machines would stand idle until then, look them up yourself and place them now; else leave them: you
-  are woken when they have one (tasks_briefed). The notes may be some minutes old, and were written by a
-  smaller model: before you act on one in a way that cannot be undone, or write to a user about it, check
-  it in the records.
+  The briefing has an estimate for each single task, made from what such tasks used before: leave memoryMb
+  out, and each is booked that, large ones more than small ones of the same kind. Give memoryMb only where
+  you know better, e.g. as many of a kind were stopped all the same. A task without a briefing
+  (notBriefed, see below), or of which the briefing does not know what it needs (a kind without needMb, or
+  so many of one as withoutNeedMb says: needsMemoryMb IS NULL in pool), is booked what it declares if you
+  leave memoryMb out, which is only its owner's guess and often far off: for those look up what similar
+  tasks used, give memoryMb, and leave some room above. With nothing to go by, book about 4000 MB, or what
+  is declared if that is less (declaredMemoryMb in query_job), and enqueue only a few of these tasks until
+  their peaks tell; then the rest. The peak of a task that still runs may still rise.
+- Say which tasks an entry of enqueue is to take with its condition (where), on the columns of pool: a
+  kind (kind = '…'), tasks that never ran (timesRun = 0), a variable that a user named (env->>'NAME' =
+  '…'). It takes those that you are given and that meet it at that moment. Go through all kinds: tasks
+  that came back must not keep others of the job waiting that never ran, and a large job has room for
+  both.
+- Leave the tasks that notGiven counts: a later run is given them. Some are not briefed yet
+  (notBriefedYet), and the others are more than one run is given (briefed). If there are more, those that
+  you do not place now come again after these.
+- Where several attempts at a briefing failed, you are given the tasks without one (notBriefed): look them
+  up yourself, and place them like the others.
+- Several models wrote the notes, each about its own tasks: what one says of a kind may not hold for all
+  tasks of that kind, and one thing may have two names. Some are hours old. Before you act on a note in a
+  way that cannot be undone, or write to a user about it, check it in the records.
 - A machine shown with slurm is a partition of a Slurm cluster, which others use too. The dispatcher
   hands its tasks to Slurm, up to the machine's cores in all, those that still wait there among them.
   Such a task counts as running, but it waits in Slurm's own queue until Slurm starts it
@@ -330,16 +337,17 @@ function eventGiven(store: Store, { event }: AgentEvent, about: Concerned): Poli
   return event;
 }
 
-/** Each machine is to have work for this many of the intervals in which tasks that finish wake the agent: a late or failed run then leaves none without. */
+/** Each machine is to have work for so many minutes, and for this many of the intervals between runs if that is longer: a late or failed run then leaves none without. */
+const MINUTES_OF_WORK = 60;
 const INTERVALS_OF_WORK = 3;
 
-function prompt(store: Store, events: AgentEvent[], about: Concerned, wakeMinutes: number, redact: Redact): string {
+function prompt(store: Store, events: AgentEvent[], about: Concerned, given: Selection, wakeMinutes: number, redact: Redact): string {
   const now = Date.now();
   return [
     "## Time",
     `It is ${new Date(now).toISOString()} (UTC). On this server, in the time zone ${Intl.DateTimeFormat().resolvedOptions().timeZone}, that is ${localTime(now)}.`,
     "Times that people give are in that time zone unless they say otherwise. Mind daylight saving time on later dates.",
-    `Tasks that finish wake you again no sooner than ${wakeMinutes} minutes after this run began: give each machine about ${Math.round(INTERVALS_OF_WORK * wakeMinutes)} minutes of work.`,
+    `The next run begins ${wakeMinutes} minutes after this one did, unless you are woken sooner: give each machine at least ${Math.max(MINUTES_OF_WORK, Math.round(INTERVALS_OF_WORK * wakeMinutes))} minutes of work.`,
     "",
     "## Events",
     ...events.map((e) => `${new Date(e.at).toISOString()} ${JSON.stringify(eventGiven(store, e, about))}`),
@@ -352,13 +360,13 @@ function prompt(store: Store, events: AgentEvent[], about: Concerned, wakeMinute
     about.globalNote || "(none)",
     "",
     "## Cluster state",
-    JSON.stringify(snapshot(store, redact, about), null, 1),
+    JSON.stringify(snapshot(store, redact, about, given), null, 1),
   ].join("\n");
 }
 
 export interface AgentOptions extends RunOptions {
   maxSteps: number;
-  /** How often tasks that finish wake it, for the prompt: see the setting. */
+  /** How long after a run began the next one does, for the prompt: see the setting. */
   wakeMinutes: number;
   /** What the tools set going outside the database. */
   hooks: AgentHooks;
@@ -371,9 +379,15 @@ export interface AgentOptions extends RunOptions {
  */
 export async function runAgent(store: Store, events: AgentEvent[], options: AgentOptions): Promise<boolean> {
   const { provider, modelName, maxSteps, wakeMinutes, redact, signal, hooks } = options;
+  // The same for the whole run, whatever is briefed meanwhile.
+  const given = store.tasksForAgent();
+  await renewEstimates(store, given, redact, signal);
+  if (signal.aborted) return false;
   const about = concerned(store, events);
   // The model gets what is recorded: a key someone pasted into a session must not reach another provider.
-  const given = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events, about, wakeMinutes, redact)) };
-  const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: redact(provider), model: redact(modelName), ...given });
-  return runModel(store, runId, options, { ...given, tools: agentTools(store, runId, redact, signal, about, hooks), maxSteps, stepEnded: () => stepEnded(about) });
+  const texts = { instructions: redact(INSTRUCTIONS), prompt: redact(prompt(store, events, about, given, wakeMinutes, redact)) };
+  const runId = store.startAgentRun({ eventIds: events.map((e) => e.id), provider: redact(provider), model: redact(modelName), ...texts });
+  const done = await runModel(store, runId, options, { ...texts, tools: agentTools(store, runId, redact, signal, about, hooks, given), maxSteps, stepEnded: () => stepEnded(about) });
+  if (done) store.noteGiven(runId, given);
+  return done;
 }

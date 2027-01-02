@@ -181,7 +181,7 @@ function Models() {
 
 const RUN_LABELS: Record<keyof Settings["agent"], string> = {
   maxSteps: "Maximum steps per run: upper bound on model calls in one run of the agent",
-  wakeMinutes: "Minutes between routine runs: tasks that finish start a run no sooner than this after the last one began; new jobs and messages start one at once. The agent is told to give each machine about three times as much work",
+  wakeMinutes: "Minutes between routine runs: most things, such as tasks that finish, start a run no sooner than this after the last one began; messages start one at once, and jobs that a person submits soon after they are briefed. The agent is told to give each machine at least an hour of work, and three times as much as this",
 };
 
 const MONITOR_LABELS: Record<keyof Settings["monitor"], string> = {

@@ -15,7 +15,7 @@ import { SshExecutor } from "../../src/executor/ssh.ts";
 import { INPUTS_EXAMPLE, PULL_EXAMPLE } from "../../src/instructions.ts";
 import { ensureHeadKey } from "../../src/keys.ts";
 import { matches } from "../../src/scheduler.ts";
-import { NO_GAPS } from "../helpers.ts";
+import { NO_GAPS, withoutBriefings } from "../helpers.ts";
 import { call, say } from "../model.ts";
 
 /**
@@ -68,6 +68,7 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
     },
   });
   let model: LanguageModel = placer;
+  const noBriefings = new MockLanguageModelV4({ doGenerate: async () => say("None.") });
 
   /** Starts a head on the shared data directory, as a (re)started service would. */
   async function startHead(): Promise<Head> {
@@ -85,10 +86,11 @@ describe.skipIf(!hasDocker)("cluster of sshd containers", () => {
       dataDir,
       executor,
       headPublicKey: key.publicKey,
-      agentModel: () => model,
+      agentModel: (_, use) => (use?.briefing ? noBriefings : model),
       agentGaps: () => NO_GAPS,
     });
     store = slaim.store;
+    withoutBriefings(store);
     slaim.settings.update("monitor", { pollIntervalSeconds: 0.5, unreachableAfterPolls: 2 }, "admin");
     slaim.settings.update("ssh", { extraArgs: ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"] }, "admin");
     if (!slaim.settings.agentModels().length) slaim.settings.addModel({ provider: "openai", apiKey: "not-a-key" }, "admin");

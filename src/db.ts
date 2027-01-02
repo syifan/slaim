@@ -45,6 +45,20 @@ const STEPS = [
   "ALTER TABLE messages ADD COLUMN needsAction INTEGER NOT NULL DEFAULT 0;",
   // To 20: some runs write a briefing instead of making decisions. None of those that are there did.
   "ALTER TABLE agent_runs ADD COLUMN briefs INTEGER REFERENCES jobs(id);",
+  // To 21: a job has many briefings, each on some of its tasks. The one that each job had is that of all its tasks with an estimate.
+  `CREATE TABLE IF NOT EXISTS briefings (jobId INTEGER PRIMARY KEY REFERENCES jobs(id), runId INTEGER NOT NULL REFERENCES agent_runs(id),
+     at INTEGER NOT NULL, estimate TEXT NOT NULL, notes TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS task_briefings (taskId INTEGER PRIMARY KEY REFERENCES tasks(id), attempt INTEGER NOT NULL,
+     kind TEXT NOT NULL, memoryMb REAL, basis TEXT NOT NULL);
+   ALTER TABLE briefings RENAME TO briefings_before;
+   CREATE TABLE briefings (id INTEGER PRIMARY KEY AUTOINCREMENT, jobId INTEGER NOT NULL REFERENCES jobs(id),
+     runId INTEGER NOT NULL REFERENCES agent_runs(id), at INTEGER NOT NULL, estimate TEXT NOT NULL, notes TEXT NOT NULL);
+   INSERT INTO briefings (jobId, runId, at, estimate, notes) SELECT jobId, runId, at, estimate, notes FROM briefings_before ORDER BY at;
+   DROP TABLE briefings_before;
+   ALTER TABLE task_briefings ADD COLUMN briefingId INTEGER REFERENCES briefings(id);
+   ALTER TABLE task_briefings ADD COLUMN givenTo INTEGER REFERENCES agent_runs(id);
+   UPDATE task_briefings SET briefingId = (SELECT b.id FROM tasks t CROSS JOIN briefings b ON b.jobId = t.jobId WHERE t.id = taskId);
+   DROP INDEX IF EXISTS task_events_sent_back_job;`,
 ];
 
 /** Kept in the file as SQLite's `user_version`, which is 0 in those from before versions were counted. */
@@ -249,7 +263,6 @@ CREATE TABLE IF NOT EXISTS task_events (  -- each change of a task's state, one 
 CREATE INDEX IF NOT EXISTS task_events_task ON task_events(taskId, id);
 -- Those that call for another look at the task (Store.waitingByKind), and how often a job's were stopped for memory (Store.taskPeaks).
 CREATE INDEX IF NOT EXISTS task_events_sent_back ON task_events(taskId, reason) WHERE ${SENT_BACK};
-CREATE INDEX IF NOT EXISTS task_events_sent_back_job ON task_events(jobId, at) WHERE ${SENT_BACK};
 CREATE INDEX IF NOT EXISTS task_events_low_memory ON task_events(jobId, taskId) WHERE reason IN ('low_memory', 'memory_limit');
 -- How often a job's tasks ran out of time, and where (Store.countOutOfTime, Store.taskDurationsByMachine).
 CREATE INDEX IF NOT EXISTS task_events_time_limit ON task_events(jobId, machine) WHERE reason = 'time_limit';
@@ -327,19 +340,23 @@ CREATE TABLE IF NOT EXISTS agent_runs (     -- one row per attempt; kept for goo
   briefs INTEGER REFERENCES jobs(id)        -- the run wrote a briefing on this job's waiting tasks (policy/briefer.ts); null: it was the policy agent's own
 );
 CREATE INDEX IF NOT EXISTS agent_runs_briefs ON agent_runs(briefs) WHERE briefs IS NOT NULL;
-CREATE TABLE IF NOT EXISTS briefings (      -- the latest on each job's waiting tasks
-  jobId INTEGER PRIMARY KEY REFERENCES jobs(id),
+CREATE TABLE IF NOT EXISTS briefings (      -- each on some waiting tasks of a job
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  jobId INTEGER NOT NULL REFERENCES jobs(id),
   runId INTEGER NOT NULL REFERENCES agent_runs(id),
   at INTEGER NOT NULL,                      -- when the run began: of what has happened since it may know nothing
   estimate TEXT NOT NULL,                   -- the SELECT that gave each task its row in task_briefings
   notes TEXT NOT NULL                       -- JSON: [{kind, text}]
 );
+CREATE INDEX IF NOT EXISTS briefings_job ON briefings(jobId, at);
 CREATE TABLE IF NOT EXISTS task_briefings ( -- what the latest briefing that was about a task said of it
   taskId INTEGER PRIMARY KEY REFERENCES tasks(id),
   attempt INTEGER NOT NULL,                 -- it holds for this one only: of a task that came back since, it does not know why
   kind TEXT NOT NULL,
   memoryMb REAL,                            -- what the task is estimated to need; null if nothing told it
-  basis TEXT NOT NULL                       -- what that goes by, in the model's words
+  basis TEXT NOT NULL,                      -- what that goes by, in the model's words
+  briefingId INTEGER REFERENCES briefings(id), -- null: several attempts at a briefing failed, and the policy agent is given the task without
+  givenTo INTEGER REFERENCES agent_runs(id)   -- the last run of the policy agent that was given the task since; null: none yet
 );
 CREATE TABLE IF NOT EXISTS agent_steps (    -- the model's answers in a run, each written as soon as its tools have run
   runId INTEGER NOT NULL REFERENCES agent_runs(id),
@@ -804,8 +821,12 @@ export interface ByAgent {
   reason: string;
 }
 
-/** What a small model wrote about a job's waiting tasks: see policy/briefer.ts. */
+/** Tasks by job, each by its index there. */
+export type Selection = Map<number, number[]>;
+
+/** What a small model wrote about waiting tasks of a job, 100 at most: see policy/briefer.ts. */
 export interface Briefing {
+  id: number;
   runId: number;
   /** It knows what had happened until then. */
   at: number;
@@ -819,7 +840,19 @@ export interface BriefingNote {
   text: string;
 }
 
-/** What the briefing says of one task. */
+/** What several briefings noted, the same thing said twice only once, with the time of the latest that says so. */
+export function distinctNotes(briefings: Pick<Briefing, "at" | "notes">[]): (BriefingNote & { at: number })[] {
+  const notes = new Map<string, BriefingNote & { at: number }>();
+  for (const { at, notes: of } of briefings) {
+    for (const { kind, text } of of) {
+      const key = JSON.stringify([kind, text]);
+      if ((notes.get(key)?.at ?? 0) < at) notes.set(key, { kind, text, at });
+    }
+  }
+  return [...notes.values()];
+}
+
+/** What a briefing says of one task. */
 export interface Estimate {
   taskId: number;
   attempt: number;
@@ -829,7 +862,7 @@ export interface Estimate {
   basis: string;
 }
 
-/** Waiting tasks of a job that the briefing takes for one kind, or that it does not know yet (`kind` null). */
+/** Waiting tasks of a job that their briefings take for one kind, or that have none (`kind` null). */
 export interface WaitingKind {
   kind: string | null;
   tasks: number;
@@ -1435,6 +1468,14 @@ const WAITS_IN_SLURM = "(state = 'running' AND startedAt IS NULL AND machine IN 
 /** Of a task that is put in a queue: what is booked for it, the amount given (null if none is), else what its briefing says, else what it declares. */
 const booking = (given: string) =>
   `coalesce(${given}, (SELECT b.memoryMb FROM task_briefings b WHERE b.taskId = tasks.id AND b.attempt = tasks.attempt), tasks.memoryMb)`;
+/** Of a task `t` and a row `b` of task_briefings: that is what a briefing says of the task's next attempt. */
+const BRIEFED = "b.taskId = t.id AND b.attempt = t.attempt AND b.briefingId IS NOT NULL";
+/**
+ * The order in which the policy agent is given a job's waiting tasks `t`, by their rows `b` of task_briefings: first those that
+ * it was not given yet, then those that it was given longest ago, or tasks that fit nowhere would keep all later ones from it;
+ * and of these first those that came back.
+ */
+const NEXT = "b.givenTo, t.attempt = 0, t.idx";
 /** Of a task: with this much memory booked for it it needs no more than one of a JSON list of what `admits` returns allows. */
 const fitsOneOf = (memoryMb: string, list: string) =>
   `EXISTS (SELECT 1 FROM json_each(${list}) f WHERE cores <= f.value ->> 'cores' AND ${memoryMb} <= f.value ->> 'memoryMb'
@@ -2402,6 +2443,11 @@ export class Store {
     });
   }
 
+  /** Whether a job's tasks come from a task source, and not from a person. */
+  isFromSource(jobId: number): boolean {
+    return !!this.get("SELECT 1 FROM source_jobs WHERE jobId = ?", jobId);
+  }
+
   addRefusedRun(sourceId: number, runId: string, refusal: string): void {
     this.run("INSERT INTO source_runs (sourceId, runId, refusal, results) VALUES (?, ?, ?, '[]')", sourceId, runId, refusal);
   }
@@ -2431,27 +2477,9 @@ export class Store {
     this.run("UPDATE source_runs SET settledAt = ? WHERE id = ?", Date.now(), id);
   }
 
-  /** How many tasks wait for a machine, whosever they are, without those that their owner holds back. */
-  countWaiting(): number {
-    return this.get<{ n: number }>(
-      `SELECT (SELECT count(*) FROM tasks WHERE state = 'pending')
-         + (SELECT total(q.n) FROM (SELECT jobId, count(*) AS n FROM tasks WHERE state = 'queued' GROUP BY jobId) q JOIN jobs j ON j.id = q.jobId WHERE j.held = 0) AS n`,
-    )!.n;
-  }
-
   /** How many tasks ran to their end since then, on whatever machine. */
   countFinishedSince(at: number): number {
     return this.get<{ n: number }>("SELECT count(*) AS n FROM tasks WHERE state IN ('succeeded', 'failed') AND finishedAt >= ?", at)!.n;
-  }
-
-  /** What one of a source's latest runs needs, on average; undefined before the first. */
-  usualNeedOf(sourceId: number): Pick<Resources, "cores" | "memoryMb" | "gpus"> | undefined {
-    const r = this.get<{ cores: number | null; memoryMb: number; gpus: number }>(
-      `SELECT avg(cores) AS cores, avg(memoryMb) AS memoryMb, avg(gpus) AS gpus FROM tasks
-       WHERE id IN (SELECT taskId FROM source_runs WHERE sourceId = ? AND taskId IS NOT NULL ORDER BY id DESC LIMIT 100)`,
-      sourceId,
-    )!;
-    return r.cores === null ? undefined : { ...r, cores: r.cores };
   }
 
   // ---- the machines' queues
@@ -2620,14 +2648,6 @@ export class Store {
   /** Whether nothing waits in a machine's queue. */
   queueIsEmpty(machine: string): boolean {
     return !this.get("SELECT 1 FROM tasks WHERE machine = ? AND state = 'pending' LIMIT 1", machine);
-  }
-
-  /** Whether nothing waits in the queue of some machine that takes tasks: it is ready and not draining. */
-  someQueueIsEmpty(): boolean {
-    return !!this.get(
-      `SELECT 1 FROM machines m WHERE status = 'ready' AND draining = 0
-         AND NOT EXISTS (SELECT 1 FROM tasks WHERE machine = m.name AND state = 'pending') LIMIT 1`,
-    );
   }
 
   /** Whether tasks wait in the global queue, of this user if one is given, that may be put in a machine's queue: of a job that its owner does not hold. */
@@ -3618,77 +3638,184 @@ export class Store {
     return this.all<AuditEntry>("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", limit);
   }
 
-  // ---- briefings: what a small model wrote for the policy agent about each job's waiting tasks
+  // ---- briefings: what small models wrote for the policy agent about waiting tasks, some of a job at a time
 
-  /**
-   * The jobs on whose waiting tasks a briefing is to be written, as there is
-   * none, or something has happened since the last one that it does not know of:
-   * tasks came or came back, or some ended, whose records tell more, or its
-   * session goes on, or another one of its owner's goes on or has ended. Not
-   * those whose briefing is of after `since`, nor those their owners hold.
-   */
-  jobsToBrief(since: number): number[] {
+  /** The jobs with tasks in the global queue that may be put in a machine's queue: not those their owners hold. */
+  jobsWithQueuedTasks(): number[] {
     return this.all<{ id: number }>(
-      `SELECT j.id FROM jobs j LEFT JOIN briefings b ON b.jobId = j.id
-       WHERE j.held = 0 AND j.cancelled = 0 AND (b.at IS NULL OR b.at <= ?)
-         AND EXISTS (SELECT 1 FROM tasks WHERE jobId = j.id AND state = 'queued')
-         AND (b.at IS NULL
-           OR EXISTS (SELECT 1 FROM tasks WHERE jobId = j.id AND finishedAt >= b.at)
-           -- Also of a task that was placed again since.
-           OR EXISTS (SELECT 1 FROM task_events WHERE jobId = j.id AND at >= b.at AND ${SENT_BACK})
-           OR EXISTS (SELECT 1 FROM sessions s WHERE (s.id = j.sessionId OR (s.user = j.user COLLATE NOCASE AND s.status IN ('open', 'lasting')))
-             AND EXISTS (SELECT 1 FROM messages WHERE sessionId = s.id AND author IS NOT NULL AND at >= b.at))
-           OR EXISTS (SELECT 1 FROM sessions WHERE user = j.user COLLATE NOCASE AND (endedAt >= b.at OR (status IN ('done', 'declined') AND resolvedAt >= b.at)))
-           OR EXISTS (SELECT 1 FROM tasks t WHERE jobId = j.id AND state = 'queued' AND NOT EXISTS (SELECT 1 FROM task_briefings WHERE taskId = t.id AND attempt = t.attempt)))
-       ORDER BY j.id`,
-      since,
+      "SELECT id FROM jobs WHERE held = 0 AND cancelled = 0 AND EXISTS (SELECT 1 FROM tasks WHERE jobId = jobs.id AND state = 'queued') ORDER BY id",
     ).map((r) => r.id);
   }
 
-  getBriefing(jobId: number): Briefing | undefined {
-    const r = this.get<Row>("SELECT runId, at, estimate, notes FROM briefings WHERE jobId = ?", jobId);
-    return r && ({ ...r, notes: JSON.parse(r.notes as string) } as unknown as Briefing);
+  /**
+   * Waiting tasks of a job on which a briefing is to be written, by index and
+   * in that order, at most `limit` and none of `except`: those that have none
+   * for their next attempt. If there are none of these, those whose briefing
+   * does not know all that users have said since: in the job's session or
+   * another one of its owner's that counts now, or by the end of one. Of
+   * these only as many are looked at as a run of the agent is given: of a
+   * job with many thousands of tasks, each word would else cost hundreds of
+   * briefings, most of them long before they are of use.
+   */
+  tasksToBrief(jobId: number, except: number[], limit: number): number[] {
+    const but = "t.idx NOT IN (SELECT value FROM json_each(?))";
+    const indices = (sql: string, ...args: SQLInputValue[]) => this.all<{ idx: number }>(sql, ...args).map((r) => r.idx);
+    const without = indices(
+      `SELECT t.idx FROM tasks t WHERE t.jobId = ? AND t.state = 'queued' AND NOT EXISTS (SELECT 1 FROM task_briefings b WHERE ${BRIEFED}) AND ${but} ORDER BY t.idx LIMIT ?`,
+      jobId, JSON.stringify(except), limit,
+    );
+    if (without.length > 0) return without;
+    const { at } = this.get<{ at: number | null }>(
+      `SELECT max((SELECT ifnull(max(m.at), 0) FROM sessions s JOIN messages m ON m.sessionId = s.id
+                   WHERE m.author IS NOT NULL AND (s.id = j.sessionId OR (s.user = j.user COLLATE NOCASE AND s.status IN ('open', 'lasting')))),
+                  (SELECT ifnull(max(max(ifnull(endedAt, 0), iif(status IN ('done', 'declined'), resolvedAt, 0))), 0) FROM sessions WHERE user = j.user COLLATE NOCASE)) AS at
+       FROM jobs j WHERE j.id = ?`,
+      jobId,
+    )!;
+    return indices(
+      `SELECT t.idx FROM (SELECT t.idx, b.briefingId FROM tasks t JOIN task_briefings b ON ${BRIEFED} WHERE t.jobId = ? AND t.state = 'queued' ORDER BY ${NEXT} LIMIT ?) t
+         JOIN briefings w ON w.id = t.briefingId
+       WHERE w.at <= ? AND ${but} ORDER BY t.idx LIMIT ?`,
+      jobId, this.mostForAgent(), at, JSON.stringify(except), limit,
+    );
+  }
+
+  /** Whether a briefing is still to come on some of a job's waiting tasks, before which the policy agent is not given them. */
+  awaitsBriefing(jobId: number): boolean {
+    return !!this.get(
+      // The latest first, as it is most often they.
+      `SELECT 1 FROM jobs j JOIN tasks t ON t.jobId = j.id WHERE j.id = ? AND j.held = 0 AND t.state = 'queued'
+         AND NOT EXISTS (SELECT 1 FROM task_briefings WHERE taskId = t.id AND attempt = t.attempt) ORDER BY t.idx DESC LIMIT 1`,
+      jobId,
+    );
+  }
+
+  /** How many waiting tasks a run of the policy agent is given at most: as many as the cluster worked off lately. */
+  mostForAgent(): number {
+    return Math.max(this.countFinishedSince(Date.now() - 6 * 3_600_000), 1000);
   }
 
   /**
-   * Records what a run wrote, in place of the job's last briefing. Tasks of which
+   * The waiting tasks that a run of the policy agent is given: those with a
+   * briefing, or on which several attempts at one failed. If there are more
+   * than `mostForAgent`, the jobs take turns, so that a large one does not
+   * hide a small one. What a run does not place comes again after all others.
+   */
+  tasksForAgent(): Selection {
+    const rows = this.all<{ jobId: number; idx: number }>(
+      `SELECT jobId, idx FROM (
+         SELECT t.jobId, t.idx, row_number() OVER (PARTITION BY t.jobId ORDER BY ${NEXT}) AS turn
+         FROM jobs j CROSS JOIN tasks t ON t.jobId = j.id JOIN task_briefings b ON b.taskId = t.id AND b.attempt = t.attempt
+         WHERE j.held = 0 AND j.cancelled = 0 AND t.state = 'queued')
+       ORDER BY turn, jobId LIMIT ?`,
+      this.mostForAgent(),
+    );
+    return new Map([...Map.groupBy(rows, (r) => r.jobId)].map(([jobId, of]) => [jobId, of.map((r) => r.idx)]));
+  }
+
+  /** Notes that a run of the policy agent was given these tasks: the next ones are given the others first. */
+  noteGiven(runId: number, tasks: Selection): void {
+    this.transaction(() => {
+      for (const [jobId, indices] of tasks)
+        this.run("UPDATE task_briefings SET givenTo = ? WHERE taskId IN (SELECT id FROM tasks WHERE jobId = ? AND state = 'queued' AND idx IN (SELECT value FROM json_each(?)))", runId, jobId, JSON.stringify(indices));
+    });
+  }
+
+  /** The last entry of all tasks' histories. */
+  latestTaskEvent(): number {
+    return this.get<{ id: number }>("SELECT ifnull(max(id), 0) AS id FROM task_events")!.id;
+  }
+
+  /** The tasks that a run of the policy agent has taken back to the global queue since an entry of the tasks' histories. */
+  takenBackBy(runId: number, since: number): Selection {
+    const rows = this.all<{ jobId: number; idx: number }>(
+      "SELECT DISTINCT t.jobId, t.idx FROM task_events e JOIN tasks t ON t.id = e.taskId WHERE e.id > ? AND e.runId = ? AND e.reason = 'dequeued'",
+      since, runId,
+    );
+    return new Map([...Map.groupBy(rows, (r) => r.jobId)].map(([jobId, of]) => [jobId, of.map((r) => r.idx)]));
+  }
+
+  /** The briefings on a job's waiting tasks, the oldest first, each with the indices of those it is about; only on tasks with one of `indices`, if given. */
+  briefings(jobId: number, indices?: number[]): (Briefing & { indices: number[] })[] {
+    return this.all<Row>(
+      `SELECT w.id, w.runId, w.at, w.estimate, w.notes, json_group_array(t.idx) AS indices
+       FROM tasks t JOIN task_briefings b ON ${BRIEFED} JOIN briefings w ON w.id = b.briefingId
+       WHERE t.jobId = ?1 AND t.state = 'queued' AND ${among("?2", indices)} GROUP BY w.id ORDER BY w.id`,
+      jobId, indices ? JSON.stringify(indices) : null,
+    ).map((r) => ({ ...r, notes: JSON.parse(r.notes as string), indices: JSON.parse(r.indices as string) }) as unknown as Briefing & { indices: number[] });
+  }
+
+  /** What everybody is shown of the briefings on a job's waiting tasks: how many there are, the last of them, and the notes of the latest 20. Null if there are none. */
+  briefingsShown(jobId: number): { count: number; runId: number; at: number; notes: BriefingNote[] } | null {
+    const latest = this.all<Row>(
+      `WITH here AS (SELECT DISTINCT b.briefingId AS id FROM tasks t JOIN task_briefings b ON ${BRIEFED} WHERE t.jobId = ? AND t.state = 'queued')
+       SELECT w.runId, w.at, w.notes, (SELECT count(*) FROM here) AS count FROM here JOIN briefings w ON w.id = here.id ORDER BY w.id DESC LIMIT 20`,
+      jobId,
+    ).map((r) => ({ ...r, notes: JSON.parse(r.notes as string) }) as unknown as Briefing & { count: number });
+    const [last] = latest;
+    return last ? { count: last.count, runId: last.runId, at: last.at, notes: distinctNotes(latest).map(({ kind, text }) => ({ kind, text })) } : null;
+  }
+
+  /** The SELECT of the last briefing on tasks of a job, whether they still wait or not. */
+  latestEstimate(jobId: number): string | undefined {
+    return this.get<{ estimate: string }>("SELECT estimate FROM briefings WHERE jobId = ? ORDER BY at DESC, id DESC LIMIT 1", jobId)?.estimate;
+  }
+
+  /**
+   * Records what a run wrote, in place of what the tasks' last briefings said. Tasks of which
    * an attempt ended since its `at` are left without one: it does not know why.
    * Returns for how many waiting tasks it may change what can be done with them:
    * they had none that held for them, no estimate, or a higher one.
    */
-  addBriefing(jobId: number, { tasks, ...b }: Briefing & { tasks: Estimate[] }): number {
+  addBriefing(jobId: number, { tasks, ...b }: Omit<Briefing, "id"> & { tasks: Estimate[] }): number {
     return this.transaction(() => {
-      this.run(
-        `INSERT INTO briefings (jobId, runId, at, estimate, notes) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (jobId) DO UPDATE SET runId = excluded.runId, at = excluded.at, estimate = excluded.estimate, notes = excluded.notes`,
-        jobId, b.runId, b.at, b.estimate, JSON.stringify(b.notes),
-      );
+      const { id } = this.run("INSERT INTO briefings (jobId, runId, at, estimate, notes) VALUES (?, ?, ?, ?, ?)", jobId, b.runId, b.at, b.estimate, JSON.stringify(b.notes));
       const json = JSON.stringify(tasks);
       const known = `NOT EXISTS (SELECT 1 FROM task_events WHERE taskId = value ->> 'taskId' AND attempt < value ->> 'attempt' AND at >= ? AND ${SENT_BACK})`;
       const news = this.get<{ n: number }>(
-        `SELECT count(*) AS n FROM json_each(?) JOIN tasks t ON t.id = value ->> 'taskId' AND t.attempt = value ->> 'attempt' AND t.state = 'queued'
+        `-- The estimates first: SQLite would go through all waiting tasks for each.
+         SELECT count(*) AS n FROM json_each(?) CROSS JOIN tasks t ON t.id = value ->> 'taskId' AND t.attempt = value ->> 'attempt' AND t.state = 'queued'
            LEFT JOIN task_briefings b ON b.taskId = t.id AND b.attempt = t.attempt
          WHERE ${known} AND (b.taskId IS NULL OR (b.memoryMb IS NULL AND value ->> 'memoryMb' IS NOT NULL) OR value ->> 'memoryMb' < b.memoryMb)`,
         json, b.at,
       )!.n;
       // Also of those that were put in a queue meanwhile: they may be taken out again.
       this.run(
-        `INSERT INTO task_briefings (taskId, attempt, kind, memoryMb, basis)
-         SELECT value ->> 'taskId', value ->> 'attempt', value ->> 'kind', value ->> 'memoryMb', value ->> 'basis' FROM json_each(?)
-         WHERE ${known} ON CONFLICT (taskId) DO UPDATE SET attempt = excluded.attempt, kind = excluded.kind, memoryMb = excluded.memoryMb, basis = excluded.basis`,
-        json, b.at,
+        `INSERT INTO task_briefings (taskId, attempt, kind, memoryMb, basis, briefingId)
+         SELECT value ->> 'taskId', value ->> 'attempt', value ->> 'kind', value ->> 'memoryMb', value ->> 'basis', ? FROM json_each(?)
+         WHERE ${known} ON CONFLICT (taskId) DO UPDATE SET attempt = excluded.attempt, kind = excluded.kind, memoryMb = excluded.memoryMb, basis = excluded.basis, briefingId = excluded.briefingId, givenTo = NULL`,
+        id, json, b.at,
       );
       return news;
     });
   }
 
-  /** A job's tasks in the global queue as they are now, by kind, the largest kinds first and last those that no briefing knows. */
-  waitingByKind(jobId: number): WaitingKind[] {
+  /** The policy agent is to be given a job's tasks that wait for a briefing, or those of `indices` among them, although none could be written. Returns how many these are. */
+  giveUpBriefing(jobId: number, indices?: number[]): number {
+    return this.run(
+      `INSERT INTO task_briefings (taskId, attempt, kind, basis) SELECT t.id, t.attempt, '', '' FROM tasks t
+       WHERE t.jobId = ?1 AND t.state = 'queued' AND ${among("?2", indices)} AND NOT EXISTS (SELECT 1 FROM task_briefings WHERE taskId = t.id AND attempt = t.attempt)
+       ON CONFLICT (taskId) DO UPDATE SET attempt = excluded.attempt, kind = excluded.kind, memoryMb = NULL, basis = excluded.basis, briefingId = NULL, givenTo = NULL`,
+      jobId, indices ? JSON.stringify(indices) : null,
+    ).changes;
+  }
+
+  /** What the SELECT of a briefing says by now of its tasks that still wait. */
+  renewEstimates(briefingId: number, tasks: Estimate[]): void {
+    this.run(
+      `UPDATE task_briefings SET kind = value ->> 'kind', memoryMb = value ->> 'memoryMb', basis = value ->> 'basis' FROM json_each(?)
+       WHERE taskId = value ->> 'taskId' AND attempt = value ->> 'attempt' AND briefingId = ?`,
+      JSON.stringify(tasks), briefingId,
+    );
+  }
+
+  /** A job's tasks in the global queue as they are now, by kind, the largest kinds first and last those without a briefing; only those with one of `indices`, if given. */
+  waitingByKind(jobId: number, indices?: number[]): WaitingKind[] {
     const rows = this.all<{ kind: string | null; why: string | null; memoryMb: number | null; tasks: number }>(
       `SELECT b.kind, b.memoryMb, (SELECT reason FROM task_events WHERE id = (SELECT max(id) FROM task_events WHERE taskId = t.id AND ${SENT_BACK})) AS why, count(*) AS tasks
-       FROM tasks t LEFT JOIN task_briefings b ON b.taskId = t.id AND b.attempt = t.attempt
-       WHERE t.jobId = ? AND t.state = 'queued' GROUP BY 1, 2, 3 ORDER BY b.memoryMb`,
-      jobId,
+       FROM tasks t LEFT JOIN task_briefings b ON ${BRIEFED}
+       WHERE t.jobId = ?1 AND t.state = 'queued' AND ${among("?2", indices)} GROUP BY 1, 2, 3 ORDER BY b.memoryMb`,
+      jobId, indices ? JSON.stringify(indices) : null,
     );
     const kinds = [...Map.groupBy(rows, (r) => r.kind)].map(([kind, of]): WaitingKind => {
       const tasks = of.reduce((n, r) => n + r.tasks, 0);
@@ -3701,6 +3828,15 @@ export class Store {
       return { kind, tasks, cameBack, memoryMb, withoutEstimate: tasks - estimated };
     });
     return kinds.sort((a, b) => Number(a.kind === null) - Number(b.kind === null) || b.tasks - a.tasks);
+  }
+
+  /** Of a job's tasks in the global queue but those of `except`: how many the policy agent could be given, and on how many a briefing is still to come. */
+  countBriefed(jobId: number, except: number[]): { briefed: number; notBriefedYet: number } {
+    return this.get(
+      `SELECT count(b.taskId) AS briefed, count(*) - count(b.taskId) AS notBriefedYet FROM tasks t LEFT JOIN task_briefings b ON b.taskId = t.id AND b.attempt = t.attempt
+       WHERE t.jobId = ? AND t.state = 'queued' AND t.idx NOT IN (SELECT value FROM json_each(?))`,
+      jobId, JSON.stringify(except),
+    )!;
   }
 
   // ---- the policy agent: the events that wake it, its runs, and what it changed

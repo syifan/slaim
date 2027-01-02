@@ -20,7 +20,7 @@ export type PolicyEvent =
   | { type: "job_started"; jobId: number; tasks: number }
   // Tasks joined the global queue: added to an open job, or back from the queue of a machine that was removed.
   | { type: "tasks_queued"; jobId: number; tasks: number }
-  // So many tasks in the global queue now have a briefing that they had not (policy/briefer.ts).
+  // The agent is now given so many tasks in the global queue that it was not, as they have a briefing or none could be written; or what one says of them has changed (policy/briefer.ts).
   | { type: "tasks_briefed"; jobId: number; tasks: number }
   // Tasks ended: on a machine, or in the global queue (`machine` null: cancelled before they were put in a machine's queue).
   | { type: "tasks_finished"; jobId: number; machine: string | null; succeeded: number; failed: number; cancelled: number }
@@ -59,38 +59,42 @@ export const isCount = (event: PolicyEvent): event is CountEvent => (COUNT_EVENT
 /**
  * How soon an event starts a run of the agent: `now`, or not before some time
  * after the last run began (`soon` a minute, `routine` as an admin sets it),
- * so that one run deals with more. `now` is what someone waits for, a change
- * of the rules, and a time that has come; `soon` is what may leave a machine
- * without work, or tasks on a machine that does not run them; `routine` is
- * what happens all the time, as machines have work in their queues.
- * `queueIsEmpty` tells whether a machine that takes tasks has none in its queue.
+ * so that one run deals with more; or `briefed`, not at all, as the agent is
+ * not given the tasks it is about before they are briefed, and then another
+ * event follows. `now` is what people say or change, and a time that has
+ * come; `soon` is that there are other machines to fill than before, or tasks
+ * that a person has submitted. All else is `routine`: that tasks end, come
+ * back or come from a source happens all the time, and the machines have work
+ * for longer in their queues.
  */
-export function urgency(event: PolicyEvent, queueIsEmpty: () => boolean): "now" | "soon" | "routine" {
+export function urgency(event: PolicyEvent, store: Pick<Store, "awaitsBriefing" | "isFromSource">): "now" | "soon" | "routine" | "briefed" {
   switch (event.type) {
     case "session_started":
     case "session_ended":
     case "message_posted":
-    case "job_submitted":
-    case "job_started":
     case "global_note_changed":
     case "machine_note_changed":
     case "wakeup_due":
       return "now";
-    case "queue_empty":
+    case "job_submitted":
+    case "job_started":
+      return store.awaitsBriefing(event.jobId) ? "briefed" : "now";
     case "machine_changed":
     case "machine_limits_changed":
     case "account_works":
+      return "soon";
+    case "tasks_briefed":
+      return store.isFromSource(event.jobId) ? "routine" : "soon";
+    case "tasks_queued":
     case "tasks_lost":
-    case "tasks_returned":
     case "tasks_stopped":
     case "tasks_too_large":
     case "tasks_shut_out":
-    case "job_waiting_long":
-      return "soon";
-    case "tasks_queued":
-    case "tasks_briefed":
-      return queueIsEmpty() ? "soon" : "routine";
+      return store.awaitsBriefing(event.jobId) ? "briefed" : "routine";
+    case "queue_empty":
     case "tasks_finished":
+    case "tasks_returned":
+    case "job_waiting_long":
       return "routine";
   }
 }

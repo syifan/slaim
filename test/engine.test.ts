@@ -3,14 +3,14 @@ import { join } from "node:path";
 import { Store, type AgentEvent } from "../src/db.ts";
 import { PolicyEngine, SOON_MS, type AgentRunner, type Gaps } from "../src/policy/engine.ts";
 import { urgency, type PolicyEvent } from "../src/policy/events.ts";
-import { anySize, newJob, tempDir, testCluster } from "./helpers.ts";
+import { anySize, newJob, tempDir, testCluster, withoutBriefings } from "./helpers.ts";
 
 /** When the policy agent runs: what starts a run, how soon, and with which events. */
 
 const MINUTE = 60_000;
 const finished: PolicyEvent = { type: "tasks_finished", jobId: 1, machine: "m1", succeeded: 1, failed: 0, cancelled: 0 };
 const added: PolicyEvent = { type: "tasks_queued", jobId: 1, tasks: 1 };
-const lost: PolicyEvent = { type: "tasks_lost", jobId: 1, machine: "m1", tasks: 1 };
+const ready: PolicyEvent = { type: "machine_changed", machine: "m1", status: "ready" };
 const note: PolicyEvent = { type: "global_note_changed" };
 
 beforeEach(() => void vi.useFakeTimers());
@@ -19,6 +19,7 @@ afterEach(() => void vi.useRealTimers());
 /** An engine with an agent that takes no time: `runs` tells when each run began, in minutes from the start of the test, and what it was given. */
 function engine(options: { store?: Store; gaps?: () => Gaps; pausesMs?: number[] } = {}) {
   const store = options.store ?? new Store(join(tempDir(), "slaim.db"));
+  if (!options.store) withoutBriefings(store);
   if (!store.getJob(1)) store.createJob(newJob(1));
   const start = performance.now();
   const runs: [minute: number, ...events: string[]][] = [];
@@ -74,11 +75,11 @@ describe("a run starts", () => {
 
     await pass(0.25);
     policy.emit(finished);
-    policy.emit(lost);
+    policy.emit(ready);
     await pass(0.7);
     expect(runs).toHaveLength(2);
     await pass(0.05);
-    expect(runs[2]).toEqual([11, "tasks_finished", "tasks_lost"]); // the more urgent one takes the other along
+    expect(runs[2]).toEqual([11, "tasks_finished", "machine_changed"]); // the more urgent one takes the other along
 
     policy.emit(finished);
     await pass(0.5);
@@ -93,19 +94,19 @@ describe("a run starts", () => {
     const { policy, runs } = engine();
     policy.emit(note);
     await pass(5);
-    policy.emit(lost);
+    policy.emit(ready);
     await pass(0);
-    expect(runs).toEqual([[0, "global_note_changed"], [5, "tasks_lost"]]);
+    expect(runs).toEqual([[0, "global_note_changed"], [5, "machine_changed"]]);
   });
 
   it("no later for an event that is less urgent than one that waits", async () => {
     const { policy, runs } = engine();
     policy.emit(note);
     await pass(0);
-    policy.emit(lost);
+    policy.emit(ready);
     policy.emit(finished);
     await pass(1);
-    expect(runs[1]).toEqual([1, "tasks_lost", "tasks_finished"]);
+    expect(runs[1]).toEqual([1, "machine_changed", "tasks_finished"]);
   });
 
   it("after the present one, at once or when it is due, for what comes during it", async () => {
@@ -120,15 +121,53 @@ describe("a run starts", () => {
     await pass(1);
     expect(runs[1]).toEqual([10, "tasks_finished"]);
     await pass(1);
-    policy.emit(lost);
+    policy.emit(ready);
     await pass(1.9);
     expect(runs).toHaveLength(2);
     await pass(0.1);
-    expect(runs[2]).toEqual([13, "tasks_lost"]);
+    expect(runs[2]).toEqual([13, "machine_changed"]);
     await pass(1);
     policy.emit(note);
     await pass(2);
     expect(runs[3]).toEqual([16, "global_note_changed"]);
+  });
+
+  it("not for a job's tasks that wait for a briefing, but once they have one: at once for a person's, else after the interval", async () => {
+    const store = new Store(join(tempDir(), "slaim.db"));
+    const { policy, runs } = engine({ store });
+    const [task] = store.listTasks({ jobId: 1, limit: 1 });
+    policy.emit({ type: "job_submitted", jobId: 1, sessionId: 1, user: "alice", intent: "" });
+    policy.emit(added);
+    await pass(30);
+    expect(runs).toEqual([]);
+    store.addBriefing(1, { runId: store.startAgentRun({ eventIds: [], briefs: 1, provider: "p", model: "m", instructions: "", prompt: "" }), at: Date.now(), estimate: "", notes: [], tasks: [{ taskId: task!.id, attempt: 0, kind: "x", memoryMb: 100, basis: "kind" }] });
+    const briefed: PolicyEvent = { type: "tasks_briefed", jobId: 1, tasks: 1 };
+    policy.emit(briefed);
+    await pass(0);
+    expect(runs).toEqual([[30, "job_submitted", "tasks_queued", "tasks_briefed"]]);
+
+    await pass(0.5);
+    policy.emit(briefed);
+    await pass(0.5);
+    expect(runs[1]).toEqual([31, "tasks_briefed"]);
+    store.upsertUser("alice", false);
+    store.addSourceJob(store.addSource({ user: "alice", name: "s", url: "http://s", token: "t" }), "j", 1);
+    policy.emit(briefed);
+    await pass(9.9);
+    expect(runs).toHaveLength(2);
+    await pass(0.1);
+    expect(runs[2]).toEqual([41, "tasks_briefed"]);
+  });
+
+  it("only by what people do, a wake-up that is due, new room on machines and a person's tasks sooner than after the interval", () => {
+    const store = new Store(join(tempDir(), "slaim.db"));
+    withoutBriefings(store);
+    store.createJob(newJob(1));
+    const how = (...events: PolicyEvent[]) => [...new Set(events.map((e) => urgency(e, store)))];
+    const ids = { jobId: 1, machine: "m1", tasks: 1 };
+    expect(how(note, { type: "machine_note_changed", machine: "m1" }, { type: "job_submitted", jobId: 1, sessionId: 1, user: "alice", intent: "" })).toEqual(["now"]);
+    expect(how(ready, { type: "tasks_briefed", ...ids })).toEqual(["soon"]);
+    expect(how(added, finished, { type: "queue_empty", machine: "m1" }, { type: "tasks_lost", ...ids }, { type: "tasks_returned", ...ids })).toEqual(["routine"]);
   });
 
   it("at once with what one run could not take", async () => {
@@ -198,14 +237,14 @@ describe("a run starts", () => {
     agent.on = false;
     policy.settingsChanged();
     await pass(1);
-    policy.emit(lost);
+    policy.emit(ready);
     policy.emit(note);
     await pass(30);
     expect(runs).toHaveLength(1);
     agent.on = true;
     policy.settingsChanged();
     await pass(0);
-    expect(runs[1]!.slice(0, 3)).toEqual([32, "tasks_finished", "tasks_lost"]);
+    expect(runs[1]!.slice(0, 3)).toEqual([32, "tasks_finished", "machine_changed"]);
   });
 
   it("by the interval as it is set when the event comes", async () => {
@@ -427,21 +466,5 @@ describe("a machine's queue", () => {
     c.slaim.dispatcher.schedule();
     expect(store.runningTasks()).toEqual([]);
     expect(empties(store)).toEqual([]);
-  });
-
-  it("that is empty makes added tasks more urgent, if the machine takes any", async () => {
-    const c = await cluster();
-    const { store } = c.slaim;
-    const how = (event: PolicyEvent) => urgency(event, () => store.someQueueIsEmpty());
-    expect(how(added)).toBe("soon");
-    expect(how(finished)).toBe("routine");
-    const id = store.createJob(newJob(2));
-    for (const machine of ["m1", "m2"]) store.enqueue({ machine, jobId: id, count: 1, fit: anySize });
-    expect(how(added)).toBe("routine");
-    const [t] = store.listTasks({ machine: "m2", limit: 1 });
-    store.startTask(t!.id);
-    expect(how(added)).toBe("soon");
-    store.updateMachine("m2", { draining: true });
-    expect(how(added)).toBe("routine");
   });
 });

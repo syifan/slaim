@@ -109,16 +109,14 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
       return run;
     });
   };
-  /** What writes the briefings: the small model of each of the agent's models, and if none of them can, those themselves. */
+  /** What writes the briefings: the small model of each of the agent's models. Not those themselves, where they are others: with thousands of tasks there are hundreds of briefings to write, and the agent can do without. */
   const briefers = (): BriefingRunner[] => {
     const redact = currentRedactor();
-    const own = settings.agentModels();
-    const all = [...own.map(briefingModel), ...own];
-    return all.filter((m, i) => all.findIndex((o) => o.id === m.id && modelName(o) === modelName(m)) === i).map((m) => {
+    return settings.agentModels().map(briefingModel).map((m) => {
       const prices = pricesOf(m);
       const languageModel = model(m, { briefing: true });
-      const run: BriefingRunner = (jobId, signal) =>
-        runBriefing(store, jobId, {
+      const run: BriefingRunner = (batch, signal) =>
+        runBriefing(store, batch, {
           model: languageModel, provider: m.provider, modelName: modelName(m), cost: (usage) => costOf(usage, prices), redact, signal,
           emit: (e) => policy.emit(e),
         });
@@ -131,7 +129,7 @@ export function createSlaim(config: Config, deps: Dependencies): Slaim {
     pausesMs: deps.agentPausesMs,
     gaps: deps.agentGaps ?? (() => ({ soon: SOON_MS, routine: settings.get("agent").wakeMinutes * 60_000 })),
   });
-  const briefer = new Briefer(store, briefers, () => settings.get("agent").wakeMinutes * 60_000);
+  const briefer = new Briefer(store, briefers, (e) => policy.emit(e));
   const monitorOptions = () => settings.get("monitor");
   const taskPolls = new TaskPolls(store, executor, dispatcher, (e) => policy.emit(e), monitorOptions);
   const partitions = new Partitions(store, executor, taskPolls, target, (e) => policy.emit(e), monitorOptions);

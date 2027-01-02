@@ -4,8 +4,9 @@ Slaim is a job scheduler: it runs shell commands on the machines of a small
 cluster. Usually a person or their agent submits jobs to it. If you have a
 service with work of its own, e.g. a website where people order computations, or
 a nightly test run, Slaim can fetch that work itself. You write six HTTP
-calls. A Slaim user enters your address and a token, and Slaim takes as much as
-its machines can use, and tells you what came of it.
+calls. A Slaim user enters your address and a token, and Slaim takes all the work
+that you have to give out, does it as its machines become free, and tells you what
+came of it.
 
 You never have to know how busy the cluster is, or how to reach it. You need to
 know nothing about Slaim but what is on this page.
@@ -84,7 +85,7 @@ You have one job, and can give out one run of it. You answer with status 200:
 It says how many runs it takes at most, and for how many seconds they are to be its own:
 
 ```json
-{ "max": 10, "leaseSeconds": 2700 }
+{ "max": 100, "leaseSeconds": 2700 }
 ```
 
 You store a new run, and when the lease of this job's runs ends, and answer with the run:
@@ -213,7 +214,7 @@ A job:
 | --- | --- |
 | `id` | Required. |
 | `state` | Required. `open`, or `cancelled` if nobody wants its runs any more: then Slaim cancels all that it has of them, and does not report them. |
-| `waiting` | Required. How many runs of the job you have to give out now: a whole number, 0 if there are none. Slaim claims from the job while it is above 0. |
+| `waiting` | Required. How many runs of the job you have to give out now: a whole number, 0 if there are none. Slaim claims them all. |
 | `name` | What people see in Slaim, at most 200 characters. |
 | `intent` | What matters for when and where the runs are done, in plain words, at most 4000 characters, e.g. "needed by 8 am, New York time". Slaim's scheduling agent reads it as the user's own words. |
 | `constraints` | What machines will do: `{ "os": "linux", "arch": "x86_64", "labels": ["bigmem"] }`. `os` is `linux` or `macos`, `arch` is `x86_64` or `arm64`, and the machine must have all of the `labels` (100 at most), which Slaim's admins have given to machines. Leave out what does not matter. |
@@ -222,6 +223,10 @@ A job:
 - **Name every job that has something to give out.** Slaim takes from them in the order
   in which you name them. A job that is finished may be left out. That alone cancels
   nothing.
+- **Slaim takes all that waits**, tens of thousands of runs if you have them, and keeps
+  them until machines are free. You can still cancel each of them, or the whole job. If
+  there is no end to your work, or you want to decide late what is done next, offer a
+  part of it, and more when that is done.
 - **Count the runs whose lease is over among those that wait**, as `claim` gives their
   work out again. Otherwise Slaim would never claim from a job of which nothing else is
   left, and that work would never be done.
@@ -293,9 +298,13 @@ A field that Slaim does not know, in a job or a run, is wrong too, so that a typ
 mistake does not go unnoticed. The `error` in the report says which one it is. After a
 refusal Slaim waits for a minute before it asks for more.
 
+Slaim claims from a job again and again, until you have given it as many runs as were
+`waiting`, or an answer has fewer than `max`. Then it goes on with the next job. Only if it
+has to fetch files of a job first, it claims no more from that one until they are there. Once
+it has been through all jobs, it asks for `jobs` again after a minute.
+
 If a call fails, or no job has anything to give, Slaim asks again after 1 minute, then 2,
-4, and then every 5 minutes. It does not ask for work while enough of it waits, and also
-not while `renew` is due or fails.
+4, and then every 5 minutes. It does not ask for work while `renew` is due or fails.
 
 ### artifacts: give me a file
 
@@ -652,8 +661,7 @@ with a single run, or with a file that it needs, you find in the report that you
 the run: keep its `error`.
 
 If Slaim adds your service and then takes nothing: it asks for work only while its
-scheduling agent is on and works, and while less waits than its machines can use soon;
-ten runs of each source may always wait.
+scheduling agent is on and works.
 
 To try a service on your own computer, use a Slaim there with `devMode` on (see
 [Development](https://github.com/sarchlab/slaim/blob/main/docs/development.md#quick-start)):
@@ -664,8 +672,8 @@ it also takes `http` addresses, and those of your own network.
 - Files of more than 4 MB do not come back. Let the command upload them to a place of
   yours and report where they are.
 - You do not see what a command writes while it runs.
-- You cannot tell Slaim that there is work: it finds it within 5 minutes, as long as it
-  wants more and your service answers.
+- You cannot tell Slaim that there is work: it finds it within 5 minutes, as long as your
+  service answers.
 - You are not told which machines are free. If runs need a certain kind, say so in the
   job's `constraints`.
 

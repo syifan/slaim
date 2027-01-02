@@ -50,7 +50,7 @@ export function EventName({ event: e }: { event: PolicyEvent }) {
     case "tasks_queued":
       return <>{count(e.tasks)} more queued {e.tasks === 1 ? "task" : "tasks"} of <JobLink id={e.jobId} /></>;
     case "tasks_briefed":
-      return <>a briefing on {count(e.tasks)} waiting {e.tasks === 1 ? "task" : "tasks"} of <JobLink id={e.jobId} /></>;
+      return <>briefings on {count(e.tasks)} waiting {e.tasks === 1 ? "task" : "tasks"} of <JobLink id={e.jobId} /></>;
     case "tasks_finished":
       return <>{finishedTasks(e)} of <JobLink id={e.jobId} />{e.machine === null ? " in the global queue" : <> on {e.machine}</>}</>;
     case "tasks_lost":

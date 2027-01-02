@@ -33,7 +33,7 @@ export function Briefing({ path }: { path: string }) {
   const { briefing, waiting = [] } = query.data ?? {};
   if (!query.error && !waiting.length) return null;
   return (
-    <Section title="Briefing" hint="What the policy agent is told of the tasks that wait in the global queue. A smaller model writes it, from the records of earlier tasks.">
+    <Section title="Briefing" hint="What the policy agent is told of the tasks that wait in the global queue. A smaller model writes it, for up to 100 tasks at a time, from the records of earlier tasks.">
       <QueryError error={query.error} updatedAt={query.data && query.dataUpdatedAt} />
       {query.data && !briefing && <p className="sub">None is written yet.</p>}
       {waiting.length > 0 && (
@@ -56,7 +56,7 @@ export function Briefing({ path }: { path: string }) {
               {briefing.notes.map((n, i) => <div key={i} style={{ overflowWrap: "anywhere" }}><b>{n.kind}</b>: {n.text}</div>)}
             </div>
           )}
-          <div className="muted">Written {ago(briefing.at)}, in <Link href={runPath(briefing.runId)}>run #{briefing.runId}</Link>.</div>
+          <div className="muted">{briefing.count > 1 ? `The last of ${count(briefing.count)} was written` : "Written"} {ago(briefing.at)}, in <Link href={runPath(briefing.runId)}>run #{briefing.runId}</Link>.</div>
         </>
       )}
     </Section>

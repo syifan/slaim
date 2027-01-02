@@ -136,7 +136,7 @@ describe("a run's life", () => {
     const emit = vi.spyOn(c.slaim.policy, "emit");
     pool.add("sim", work({ env: { SEED: "7" }, estimateMinutes: 5 }));
     await look(c);
-    expect(pool.asked("claim")).toEqual([{ job: "sim", max: 10, leaseSeconds: 2700 }]);
+    expect(pool.asked("claim")).toEqual([{ job: "sim", max: 100, leaseSeconds: 2700 }]);
     expect(pool.askedForFiles()).toEqual([{ method: "GET", call: `artifacts/${program}`, url: `/artifacts/${program}`, body: {}, authorization: `Bearer ${TOKEN}` }]);
     expect(await jobs(c)).toMatchObject([{ id: 1, user: "alice", name: "Simulations", intent: "Not urgent.", source: "Pool", acceptsTasks: true, taskCounts: { queued: 1 } }]);
     expect(await task(c, 1)).toMatchObject({ command: "sh work.sh 1", env: { SEED: "7" }, cores: 1, memoryMb: 1000, estimateMinutes: 5, inputs: { "work.sh": "work.sh" } });
@@ -549,7 +549,7 @@ describe("what slaim has, and what the source says that it has", () => {
 
   it("is compared by the number alone, for each job, and nothing else is asked while that is right", async () => {
     const { pool, c } = await twoJobs();
-    expect(pool.asked("claim")).toEqual([{ job: "sim", max: 10, leaseSeconds: 2700 }, { job: "other", max: 8, leaseSeconds: 2700 }]);
+    expect(pool.asked("claim")).toEqual([{ job: "sim", max: 100, leaseSeconds: 2700 }, { job: "other", max: 100, leaseSeconds: 2700 }]);
     expect(await jobs(c)).toMatchObject([{ name: "Others", taskCounts: { queued: 1 } }, { name: "Simulations", taskCounts: { queued: 1, running: 1 } }]);
     for (let i = 0; i < 3; i++) {
       later(5 * MINUTE);
@@ -1306,7 +1306,7 @@ describe("what slaim does not take", () => {
     for (const [call, answer, error] of [
       ["jobs", "", "the answer is not JSON"], ["jobs", {}, "→ at jobs"], ["jobs", { jobs: { sim } }, "→ at jobs"], ["jobs", { jobs: Array(500_000).fill({}) }, "expected array to have <=1000 items → at jobs"],
       ["jobs", { jobs: [sim, { ...sim, id: undefined }] }, "→ at jobs[1].id"], ["jobs", { jobs: [{ ...sim, state: "paused" }] }, "→ at jobs[0].state"], ["jobs", { jobs: [{ ...sim, waiting: undefined }] }, "→ at jobs[0].waiting"],
-      ["claim", "", "the answer is not JSON"], ["claim", {}, "→ at runs"], ["claim", { runs: Array(11).fill(good) }, "it gave 11 runs, though Slaim asked for at most 10"],
+      ["claim", "", "the answer is not JSON"], ["claim", {}, "→ at runs"], ["claim", { runs: Array(101).fill(good) }, "expected array to have <=100 items → at runs"],
       ["claim", { runs: Array(500_000).fill({}) }, "expected array to have <=100 items → at runs"], ["claim", { runs: [good, {}] }, "→ at runs[1].id"],
       // These cannot stand in an address, or not for what they are.
       ...["", "r".repeat(201), ".", "..", "\ud800"].flatMap((id) => [["jobs", { jobs: [{ ...sim, id }] }, "→ at jobs[0].id"], ["claim", { runs: [good, { ...good, id }] }, "→ at runs[1].id"]] as const),
@@ -1378,81 +1378,92 @@ describe("what slaim does not take", () => {
 
   it("does not empty a source all of whose runs are wrong", async () => {
     const pool = await startSource();
-    for (let i = 0; i < 50; i++) pool.add("sim", work({ command: "" }));
+    for (let i = 0; i < 250; i++) pool.add("sim", work({ command: "" }));
     const c = head();
     await add(c, pool.url);
     for (let i = 0; i < 10; i++) {
       await look(c);
       later(2000);
     }
-    expect(pool.runs()).toHaveLength(10);
+    expect(pool.runs()).toHaveLength(100);
   });
 });
 
 describe("how many runs slaim asks for", () => {
-  const RUNS = 1000;
-  const cluster = async (cores: number) => {
-    const pool = await startSource({ sim: {} });
-    for (let i = 0; i < RUNS; i++) pool.add("sim", work({ inputs: {}, resources: { cores: 2, memoryMb: 100 } }));
+  const cluster = async (runs: Record<string, number>, over: object = { inputs: {} }, files = {}) => {
+    const pool = await startSource(Object.fromEntries(Object.keys(runs).map((job) => [job, { files }])));
+    for (const [job, n] of Object.entries(runs)) for (let i = 0; i < n; i++) pool.add(job, work(over));
     const c = head();
-    await c.addMachine("m1", { cores, memoryMb: 1_000_000 });
+    await c.addMachine("m1");
     await add(c, pool.url);
     pool.calls.length = 0;
     return { pool, c };
   };
-  const maxima = (pool: { asked(call: string): any[] }) => pool.asked("claim").map((b) => b.max);
+  /** Of which jobs it asked for runs, each time for a hundred. */
+  const claims = (pool: { asked(call: string): any[] }) => pool.asked("claim").map((b) => (expect(b.max).toBe(100), b.job));
+  /** Of each job how many tasks wait here, the most first: whose files come first is not certain, nor is the order of the jobs then. */
+  const queued = (c: TestCluster) => [1, 2, 3, 4].flatMap((id) => c.slaim.store.getJobSummary(id)?.taskCounts.queued ?? []).sort((a, b) => b - a);
 
-  it("is ten at first, and then as many as fit on an idle cluster", async () => {
-    const { pool, c } = await cluster(500);
-    for (let i = 0; i < 5; i++) await look(c);
-    // 250 fit, by what the first ones need.
-    expect(maxima(pool)).toEqual([10, 100, 100, 40]);
-    expect(await jobs(c)).toMatchObject([{ taskCounts: { queued: 250 } }]);
+  it("is all that wait, of every job, however much waits here and whatever the machines hold", async () => {
+    const { pool, c } = await cluster({ sim: 250, other: 100, last: 3 });
+    await c.api("bob", "POST", "/api/jobs", job(300));
+    await look(c);
+    expect(claims(pool)).toEqual(["sim", "sim", "sim", "other", "last"]);
+    expect(queued(c)).toEqual([300, 250, 100, 3]);
+    await look(c);
+    later(MINUTE - 1);
+    await look(c);
+    expect(pool.asked("jobs")).toHaveLength(1);
+    pool.add("last", work({ inputs: {} }));
+    later(1);
+    await look(c);
+    expect(claims(pool).slice(5)).toEqual(["last"]);
+    expect(queued(c)).toEqual([300, 250, 100, 4]);
   });
 
-  it("is so many on a busy cluster that ten wait, whatever else waits", async () => {
-    const { pool, c } = await cluster(8);
-    await c.api("bob", "POST", "/api/jobs", job(30));
+  it("is not without end at a source that makes runs as they are wanted", async () => {
+    const { pool, c } = await cluster({ sim: 0 });
+    let made = 0;
+    pool.instead = (call, res) => {
+      if (call === "jobs") return !!res.end(JSON.stringify({ jobs: [{ id: "sim", state: "open", waiting: 150 }] }));
+      if (call === "claim") return !!res.end(JSON.stringify({ runs: Array.from({ length: 100 }, () => ({ id: `r${made++}`, ...work({ inputs: {} }) })) }));
+      return false;
+    };
     await look(c);
-    await look(c);
-    expect(maxima(pool)).toEqual([10]);
-    c.enqueue(2, "m1", 3);
-    await c.tick();
-    later(10_000);
-    await look(c);
-    expect(maxima(pool)).toEqual([10, 3]);
-    later(10_000);
-    await look(c);
-    expect(maxima(pool)).toEqual([10, 3]);
+    expect(queued(c)).toEqual([200]);
   });
 
-  it("is as many as ended in the last half hour", async () => {
-    const { pool, c } = await cluster(8);
-    await c.api("bob", "POST", "/api/jobs", job(40, { resources: { cores: 0.1, memoryMb: 10 } }));
-    c.enqueue(1, "m1");
-    await c.tick();
-    for (let i = 1; i <= 40; i++) c.executor.finish(dir(`${i}-0`, 1, "bob"), i % 2);
-    await c.tick();
+  it("is none while a renewal is due, after which it goes on with the rest", async () => {
+    const { pool, c } = await cluster({ sim: 450 });
+    pool.instead = (call) => {
+      if (call === "claim" && pool.asked("claim").length === 2) later(5 * MINUTE);
+      return false;
+    };
     await look(c);
-    expect(maxima(pool)).toEqual([40]);
-    later(31 * MINUTE);
+    expect(queued(c)).toEqual([200]);
     await look(c);
-    expect(maxima(pool)).toEqual([40]);
+    expect(pool.asked("renew")).toMatchObject([{ waiting: 200 }]);
+    await look(c);
+    expect(queued(c)).toEqual([450]);
+    expect(pool.calls.map((x) => x.call)).toEqual(["jobs", "claim", "claim", "jobs", "renew", "jobs", "claim", "claim", "claim"]);
   });
 
-  it("leaves out partitions on which the user has no account that works", async () => {
-    const { pool, c } = await cluster(8);
-    c.executor.addWorker("login");
-    const { status } = await c.api("admin", "POST", "/api/admin/machines", { name: "p1", host: "login", capCores: 400, slurm: { partition: "batch" } });
-    expect(status).toBe(201);
-    c.slaim.store.updateMachine("p1", { status: "ready", measuredAt: Date.now(), cores: 400, memoryMb: 1_000_000 });
-    for (let i = 0; i < 4; i++) await look(c);
-    expect(maxima(pool)).toEqual([10]);
-    c.slaim.store.saveSlurmAccount({ user: "alice", address: "login:22", username: "al", account: null });
-    c.slaim.store.setSlurmAccess(c.slaim.store.getMachine("p1")!, "alice", null);
+  it("is no more of a job whose files are still being fetched, as they may be wrong", async () => {
+    const { pool, c } = await cluster({ sim: 250, other: 1 }, {}, { "work.sh": program });
+    let go!: () => void;
+    const fetched = new Promise<void>((done) => (go = done));
+    pool.instead = (call, res) => (call.startsWith("artifacts") ? !!fetched.then(() => res.end(PROGRAM)) : false);
+    c.slaim.sources.look();
+    await vi.waitFor(() => expect(pool.askedForFiles()).toHaveLength(2));
+    expect(claims(pool)).toEqual(["sim", "other"]);
+    go();
+    await c.slaim.sources.settled();
+    expect(queued(c)).toEqual([100, 1]);
     later(10_000);
     await look(c);
-    expect(maxima(pool)).toEqual([10, 100]);
+    expect(claims(pool)).toEqual(["sim", "other", "sim", "sim"]);
+    expect(queued(c)).toEqual([250, 1]);
+    expect(pool.askedForFiles()).toHaveLength(2);
   });
 
   it.each([["paused", { paused: true }], ["given another token", { token: "another-token-1" }]])("is none once the source was %s, also if it is being asked for its jobs", async (_, change) => {
@@ -1494,12 +1505,12 @@ describe("how many runs slaim asks for", () => {
   });
 
   it("is none while the policy agent is off or fails, or the source is paused; what slaim has goes on", async () => {
-    const { pool, c } = await cluster(8);
+    const { pool, c } = await cluster({ sim: 10 });
     const status = vi.spyOn(c.slaim.policy, "status", "get");
     const none = async () => {
       later(HOUR);
       await look(c);
-      expect(maxima(pool)).toEqual([]);
+      expect(claims(pool)).toEqual([]);
     };
     status.mockReturnValue({ enabled: false, failing: null });
     await none();
@@ -1511,12 +1522,12 @@ describe("how many runs slaim asks for", () => {
     await c.api("alice", "PUT", "/api/sources/1", { paused: false });
     later(10_000);
     await look(c);
-    expect(maxima(pool)).toEqual([10]);
+    expect(claims(pool)).toEqual(["sim"]);
     await c.api("alice", "PUT", "/api/sources/1", { paused: true });
     await c.api("alice", "POST", "/api/tasks/1/cancel");
     later(HOUR);
     await look(c);
-    expect(maxima(pool)).toEqual([10]);
+    expect(claims(pool)).toEqual(["sim"]);
     expect(pool.asked("renew").at(-1)).toMatchObject({ waiting: 9 });
     expect(pool.asked("report")).toMatchObject([{ outcome: "cancelled" }]);
   });

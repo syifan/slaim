@@ -45,7 +45,7 @@ describe("how often the agent runs", () => {
     const c = testCluster({ model, agentGaps: "real" });
     await c.addMachine("m1");
     await submit(c, job(2));
-    expect(shown(model, 0)).toContain("no sooner than 10 minutes after this run began: give each machine about 30 minutes of work.");
+    expect(shown(model, 0)).toContain("The next run begins 10 minutes after this one did, unless you are woken sooner: give each machine at least 60 minutes of work.");
     c.enqueue(1, "m1");
     await settle(c);
     c.executor.finish(dir("1-0"), 0);
@@ -56,7 +56,7 @@ describe("how often the agent runs", () => {
     expect(saved.body.agent.wakeMinutes).toBe(1.5);
     await settle(c);
     expect((await runs(c))[0].events).toMatchObject([{ type: "tasks_finished", jobId: 1 }]);
-    expect(shown(model, -1)).toContain("no sooner than 1.5 minutes after this run began: give each machine about 5 minutes of work.");
+    expect(shown(model, -1)).toContain("The next run begins 1.5 minutes after this one did, unless you are woken sooner: give each machine at least 60 minutes of work.");
     expect(c.slaim.store.listAudit(1)).toMatchObject([{ user: "admin", key: "agent.wakeMinutes", oldValue: "10", newValue: "1.5" }]);
 
     // Urgent things do not wait.

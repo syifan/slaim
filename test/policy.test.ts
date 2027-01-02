@@ -353,12 +353,12 @@ describe("agent", () => {
       { machine: "x86", jobId: 4, ok: true, tasks: 1, tooLarge: 1, why: `1 of its queued tasks need more than ${has}: they stay queued` },
       { machine: "x86", jobId: 5, ok: false, error: "job 5 is held by its owner until they start it: you are told when they do" },
       { machine: "fresh", jobId: 1, ok: false, error: "fresh has not been probed yet: its size is not known" },
-      { machine: "x86", jobId: 1, ok: false, error: "job 1 has no queued tasks that meet the condition" },
+      { machine: "x86", jobId: 1, ok: false, error: "job 1 has no queued tasks that you are given and that meet the condition" },
       { machine: "x86", jobId: 1, ok: true, tasks: 1, where: "idx >= 1" },
       { machine: "x86", jobId: 1, ok: true, tasks: 2 },
     ].map(({ machine, jobId, ...r }) => ({ machine, jobId, ...r })));
     expect(results(2)).toEqual([
-      { machine: "x86", jobId: 1, ok: false, error: "job 1 has no queued tasks" },
+      { machine: "x86", jobId: 1, ok: false, error: "job 1 has no queued tasks that you are given" },
       { machine: "x86", jobId: 6, ok: false, error: "job 6 is finished: cancelled" },
     ]);
     expect(store.listTasks({ jobId: 1, limit: 3 }).map((t) => [t.idx, t.state, t.machine])).toEqual([[0, "running", "x86"], [1, "running", "x86"], [2, "running", "x86"]]);

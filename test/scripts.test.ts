@@ -140,8 +140,9 @@ describe("worker scripts on this machine", () => {
       executor.poll(here, ["16-0", "17-0", "18-0", "19-0"], []),
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the poll hung")), 5000)),
     ]);
-    expect(poll.tasks.get("16-0")).toEqual({ state: "exited", exitCode: 4, peakMemoryMb: expect.anything(), ...NOTHING_KEPT });
-    expect(poll.tasks.get("17-0")).toEqual({ state: "exited", exitCode: 5, peakMemoryMb: expect.anything(), ...NOTHING_KEPT });
+    // Of such short ones the memory may not have been measured.
+    expect(poll.tasks.get("16-0")).toMatchObject({ state: "exited", exitCode: 4, ...NOTHING_KEPT });
+    expect(poll.tasks.get("17-0")).toMatchObject({ state: "exited", exitCode: 5, ...NOTHING_KEPT });
     expect(poll.tasks.get("18-0")).toMatchObject({ state: "exited", exitCode: 1, stderrTail: "fine\n" });
     expect(poll.tasks.get("19-0")).toMatchObject({ state: "exited", exitCode: 6, peakMemoryMb: null });
     expect(poll.freeDiskMb).toBeGreaterThan(0);
@@ -252,7 +253,8 @@ describe("worker scripts on this machine", () => {
     // A record as left by a task from before a reboot: its pid and process
     // group now belong to something else (here: to the live task 20-0), and
     // only the recorded start time tells them apart.
-    cpSync(executor.dir("20-0"), executor.dir("21-0"), { recursive: true });
+    // The live task goes on writing there: a file may be gone before it is copied.
+    await vi.waitFor(() => cpSync(executor.dir("20-0"), executor.dir("21-0"), { recursive: true }));
     writeFileSync(join(executor.dir("21-0"), ".slaim/ident"), "Thu Jan  1 00:00:00 1970\n");
 
     const polled = await executor.poll(here, ["20-0", "21-0"], ["21-0"]);
