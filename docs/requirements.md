@@ -662,12 +662,12 @@ accounts there are personal.
 ## Task sources
 
 A service with work of its own cannot know how much of it Slaim can use, so Slaim
-fetches it. The service implements four calls, which
+fetches it. The service implements six calls, which
 [task-sources.md](task-sources.md) describes for those who write one.
 
-- **Slaim always asks**: it claims runs, renews their leases while it has them, and
-  reports each when it is over. The service needs no address of Slaim, and no token
-  for it. Nothing in Slaim is made for one service.
+- **Slaim always asks**: which jobs there are, and for runs of those that have some. It
+  renews their lease while it has them, and reports each when it is over. The service
+  needs no address of Slaim, and no token for it. Nothing in Slaim is made for one service.
 - A source belongs to **one user**, who adds it on the Account page with a name, a base
   address and a token. Its runs are that user's tasks: they run where the user's own
   may. Only that user sees the source, an admin neither; that a job came from it, and
@@ -692,7 +692,17 @@ fetches it. The service implements four calls, which
   the service cannot get at them otherwise. If the machine that has them is away, the report
   waits for up to an hour from the first try to read them, however long ago the run ended.
 - What has ended stays to be reported until the source has taken it, also over a
-  restart of the head. A run that the source does not want any more is cancelled.
+  restart of the head.
+- There is **one lease for all runs of a job** that Slaim has. Slaim renews it every 5
+  minutes by saying how many they are, and the source answers with its own number. A source
+  need not write anything per run for that, however many it gave.
+- If the **numbers differ**, by more than the reports that are under way can explain, or the
+  answer to a claim did not arrive, Slaim reads the source's list of its runs. What it has
+  and the source does not name is cancelled: so a source cancels a single run. What the
+  source names and Slaim does not have is reported as lost: so the source can give that work
+  out again at once. Slaim does this only with the whole list.
+- A source can also cancel a **whole job**. A job that it just does not name any more goes on,
+  and so do all runs when a call fails, whatever the status.
 - When a **lease is over** the source may give the work out again, but until it says so
   Slaim goes on: if the source was away for an hour, its work is not thrown away. After
   such an interruption, or its own, Slaim renews what it has before it claims more, as

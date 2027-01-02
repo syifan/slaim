@@ -3,7 +3,7 @@
 Slaim is a job scheduler: it runs shell commands on the machines of a small
 cluster. Usually a person or their agent submits jobs to it. If you have a
 service with work of its own, e.g. a website where people order computations, or
-a nightly test run, Slaim can fetch that work itself. You write four HTTP
+a nightly test run, Slaim can fetch that work itself. You write six HTTP
 calls. A Slaim user enters your address and a token, and Slaim takes as much as
 its machines can use, and tells you what came of it.
 
@@ -12,9 +12,11 @@ know nothing about Slaim but what is on this page.
 
            your service                                Slaim
       +--------------------+                  +---------------------+
+      |                    | <---- jobs ----- |                     |
       |                    | <--- claim ----- |                     |
-      |  a pool of tasks   | <- artifacts --- |  runs them on its   |
-      |  and their files   | <--- renew ----- |  machines           |
+      |  jobs, their       | <- artifacts --- |  runs them on its   |
+      |  tasks and files   | <--- renew ----- |  machines           |
+      |                    | <---- runs ----- |                     |
       |                    | <--- report ---- |                     |
       +--------------------+                  +---------------------+
 
@@ -27,10 +29,12 @@ Four words are used all the time:
   service gives it an id. If it fails and you want another try, that is a new
   run with a new id.
 - A **job** puts runs together that belong together: they have the same files,
-  such as the program, and people see them as one thing in Slaim.
-- A **lease** is the time for which you promise a run to Slaim. Slaim keeps renewing
-  it while it has the run. When a lease is over, you may mark the run as lost, and give
-  the work out again as a new run. Until you mark it, the run is still Slaim's.
+  such as the program, and people see them as one thing in Slaim. Your service gives it
+  an id, too.
+- A **lease** is the time for which you promise runs to Slaim. There is one for all runs
+  of a job that Slaim has, and Slaim keeps renewing it while it has any. When a lease is
+  over, you may mark those runs as lost, and give the work out again as new runs. Until
+  you mark them, they are still Slaim's.
 - A **task** is what you call your own piece of work. Slaim knows nothing of it.
   One task has one run if all goes well, and more if some fail.
 
@@ -40,29 +44,24 @@ copy it and start from there.
 
 ## 1. The life of a run
 
-Say that your base address is `https://example.com/slaim`. Slaim adds the name of
-the call to it. Every call carries the token that the user entered, and all but one are
-a `POST` with a JSON body:
+Say that your base address is `https://example.com/slaim`. Slaim adds to it what it
+wants to know. Every call carries the token that the user entered.
 
-    POST /slaim/claim HTTP/1.1
+**Slaim asks what there is to do:**
+
+    GET /slaim/jobs HTTP/1.1
     Host: example.com
     Authorization: Bearer a-long-random-secret
-    Content-Type: application/json
 
-**Slaim asks for work.** It says how many runs it takes at most, and for how many
-seconds they are to be its own:
-
-```json
-{ "max": 10, "leaseSeconds": 2700 }
-```
-
-You have one task to give. You store a new run for it, with the time when its
-lease ends, and answer with status 200:
+You have one job, and can give out one run of it. You answer with status 200:
 
 ```json
 {
-  "jobs": {
-    "primes-v1": {
+  "jobs": [
+    {
+      "id": "primes-v1",
+      "state": "open",
+      "waiting": 1,
       "name": "Count primes",
       "intent": "They are short, and none is urgent.",
       "constraints": { "os": "linux" },
@@ -71,11 +70,30 @@ lease ends, and answer with status 200:
         "bin/primes-linux-arm64": "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9"
       }
     }
-  },
+  ]
+}
+```
+
+**Slaim asks for work** from a job of which runs are waiting:
+
+    POST /slaim/jobs/primes-v1/claim HTTP/1.1
+    Host: example.com
+    Authorization: Bearer a-long-random-secret
+    Content-Type: application/json
+
+It says how many runs it takes at most, and for how many seconds they are to be its own:
+
+```json
+{ "max": 10, "leaseSeconds": 2700 }
+```
+
+You store a new run, and when the lease of this job's runs ends, and answer with the run:
+
+```json
+{
   "runs": [
     {
       "id": "6f1c0a52-7a35-4f43-9d8e-0a4c1a8f1c11",
-      "job": "primes-v1",
       "command": "./primes --below 1000000 > result.json",
       "env": { "VERBOSE": "1" },
       "resources": { "cores": 1, "memoryMb": 500 },
@@ -100,25 +118,29 @@ Then the run waits until a machine has room for it. It starts in an empty direct
 with the files that `inputs` names; here, the program for that machine's system, under
 the name `primes`.
 
-**Slaim keeps the run.** Every 15 minutes it names all runs that it has:
+**Slaim keeps the run.** Every 5 minutes it says how many runs of the job it has, with
+a `POST` to `/slaim/jobs/primes-v1/renew`:
 
 ```json
-{ "leaseSeconds": 2700, "runs": [{ "id": "6f1c0a52-7a35-4f43-9d8e-0a4c1a8f1c11", "state": "running" }] }
+{ "leaseSeconds": 2700, "waiting": 0, "running": 1 }
 ```
 
-You put off the end of the lease and answer which of these runs you do not want
-any more. There is none:
+You put off the end of the lease, and answer how many runs of this job are Slaim's, as
+you see it:
 
 ```json
-{ "gone": [] }
+{ "taken": 1 }
 ```
+
+The numbers agree, so there is nothing more to say. If they did not, e.g. because you
+had cancelled the run, Slaim would ask you for the list of its runs.
 
 **Slaim reports.** The command has ended. Slaim reads the files that `results`
-names and sends them to you:
+names and sends them to you, with a `POST` to
+`/slaim/runs/6f1c0a52-7a35-4f43-9d8e-0a4c1a8f1c11/report`:
 
 ```json
 {
-  "id": "6f1c0a52-7a35-4f43-9d8e-0a4c1a8f1c11",
   "outcome": "succeeded",
   "exitCode": 0,
   "error": null,
@@ -135,90 +157,122 @@ names and sends them to you:
 You store what you want to keep and answer with status 200; the body does not
 matter. Slaim never speaks of this run again.
 
-## 2. The four calls
+## 2. The six calls
 
-`claim`, `renew` and `report` are about runs, and
-[`artifacts`](#artifacts-give-me-a-file) gives Slaim a file. Your service must answer all
-four. If its jobs have no `files`, it answers every `artifacts` with 404.
+| Call | What Slaim wants |
+| --- | --- |
+| [`GET <base>/jobs`](#jobs-what-is-there-to-do) | To know what jobs there are, and which have work. |
+| [`POST <base>/jobs/<job>/claim`](#claim-give-me-work) | Runs of a job. |
+| [`GET <base>/artifacts/<sha256>`](#artifacts-give-me-a-file) | A file. |
+| [`POST <base>/jobs/<job>/renew`](#renew-these-are-still-mine) | To keep its runs of a job. |
+| [`GET <base>/jobs/<job>/runs`](#runs-which-are-mine) | To know which runs of a job are its own. |
+| [`POST <base>/runs/<run>/report`](#report-this-is-what-came-of-it) | To tell you what came of a run. |
 
-For all four: check the token first, and answer 401 if it is wrong.
+Your service must answer all six. If its jobs have no `files`, it answers every
+`artifacts` with 404.
 
-What holds for `claim`, `renew` and `report`:
+For all six: check the token first, and answer 401 if it is wrong.
+
+What holds for all but `artifacts`:
 
 - Any status from 200 to 299 means that you did what was asked. Anything else, or
   no answer, means that you did not, and Slaim tries again later. (To `report`, 409
-  and 410 are answers as well.)
+  and 410 are answers as well.) Otherwise no status tells Slaim that a job or a run is
+  over, a 404 neither.
 - Slaim does not follow redirects of these calls. The base address must be the
   final one.
-- The answers to `claim` and `renew` are JSON objects, as described below. They must
-  begin within 1 minute, be complete within 2, and have 4 MB at most, or as much as the
-  request if that is more. If one is not like that, Slaim takes nothing of it, and it
-  counts as a call that failed.
-- For `report` only the status counts. The body may be empty.
+- The answers are JSON objects, as described below, but for `report`, where only the
+  status counts and the body may be empty. They must begin within 1 minute, be complete
+  within 2, and have 4 MB at most. If one is not like that, Slaim takes nothing of it, and
+  it counts as a call that failed.
 - If the status is not one of success, say in the body what is wrong, as plain text or
   JSON: the user is shown the first 300 characters.
 - Leave out what you have no value for. A `null` is an error where Slaim expects a
   value.
+- The **id** of a job or a run is any text of 1 to 200 characters, but not `.` or `..`.
+  In an address it is percent-encoded as one part of the path: the job `nightly/7` is at
+  `/jobs/nightly%2F7/claim`. So split the path at its slashes first, and decode the parts
+  after that. Some proxies do not pass on an encoded slash as it is; with letters, digits,
+  `-` and `_` alone you need not care.
 - Times are in milliseconds since 1970-01-01 UTC, as `Date.now()` gives them in
   JavaScript.
 - A **plain relative path**, as Slaim wants them for files, has no line break, and none
   of its parts between slashes is empty, `.` or `..`: `bin/run.sh`, but not
   `/bin/run.sh`, `./run.sh` or `bin/`.
 
+### jobs: what is there to do
+
+`GET <base>/jobs`. The request has no body.
+
+The answer has one field, `jobs`, which is required: a list of at most 1000 jobs. If you
+have none: `{ "jobs": [] }`.
+
+A job:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Required. |
+| `state` | Required. `open`, or `cancelled` if nobody wants its runs any more: then Slaim cancels all that it has of them, and does not report them. |
+| `waiting` | Required. How many runs of the job you have to give out now: a whole number, 0 if there are none. Slaim claims from the job while it is above 0. |
+| `name` | What people see in Slaim, at most 200 characters. |
+| `intent` | What matters for when and where the runs are done, in plain words, at most 4000 characters, e.g. "needed by 8 am, New York time". Slaim's scheduling agent reads it as the user's own words. |
+| `constraints` | What machines will do: `{ "os": "linux", "arch": "x86_64", "labels": ["bigmem"] }`. `os` is `linux` or `macos`, `arch` is `x86_64` or `arm64`, and the machine must have all of the `labels` (100 at most), which Slaim's admins have given to machines. Leave out what does not matter. |
+| `files` | What the runs need: by path, the SHA-256 of the file's content, as 64 hexadecimal digits in lower case. A path is a plain relative one, of at most 255 bytes between slashes and 800 in all. |
+
+- **Name every job that has something to give out.** Slaim takes from them in the order
+  in which you name them. A job that is finished may be left out. That alone cancels
+  nothing.
+- **Count the runs whose lease is over among those that wait**, as `claim` gives their
+  work out again. Otherwise Slaim would never claim from a job of which nothing else is
+  left, and that work would never be done.
+- **But change nothing in this call**, and mark no run as lost. Slaim also makes it before
+  it renews, and when a user adds your service, gives it another token or checks it, to see
+  whether address and token are right.
+- Name a cancelled job for some days. If you leave it out at once, Slaim finds out
+  all the same, as long as you count none of its runs as Slaim's: see
+  [renew](#renew-these-are-still-mine).
+
+Slaim makes one job of its own for an id and puts the runs in it, as long as you use that
+id: `name`, `intent` and `constraints` are taken from the answer before the first claim.
+Once a day has passed without a new run and all runs are reported, Slaim closes the job.
+If there are runs of the same id after that, or after somebody closed or cancelled the job
+in Slaim, Slaim makes a new one.
+
+About `files`:
+
+- List all files that the runs of the job need, every time. Slaim asks you
+  only for those that its job does not have yet, with
+  [`artifacts`](#artifacts-give-me-a-file).
+- Within a job, a file cannot change: the same path always has the same
+  SHA-256. For a new version of a program use a new job.
+- Two paths of a job must not differ only in upper and lower case, or in how Unicode
+  writes a letter such as é, which macOS does not tell apart. And none can be a directory
+  of another.
+
 ### claim: give me work
 
-`POST <base>/claim`
+`POST <base>/jobs/<job>/claim`
 
 | Field of the request | Meaning |
 | --- | --- |
 | `max` | The most runs that Slaim takes now, from 1 to 100. |
 | `leaseSeconds` | For how long to promise the runs to Slaim: 2700, which is 45 minutes. |
 
-The answer:
-
-| Field | Meaning |
-| --- | --- |
-| `runs` | Required. A list of runs, at most `max`. If you have none: `{ "runs": [] }`. |
-| `jobs` | The jobs that these runs belong to, by key. A key is any text. Every one that a run names must be here, every time. |
-
-A job:
-
-| Field | Meaning |
-| --- | --- |
-| `name` | What people see in Slaim, at most 200 characters. |
-| `intent` | What matters for when and where the runs are done, in plain words, at most 4000 characters, e.g. "needed by 8 am, New York time". Slaim's scheduling agent reads it as the user's own words. |
-| `constraints` | What machines will do: `{ "os": "linux", "arch": "x86_64", "labels": ["bigmem"] }`. `os` is `linux` or `macos`, `arch` is `x86_64` or `arm64`, and the machine must have all of the `labels` (100 at most), which Slaim's admins have given to machines. Leave out what does not matter. |
-| `files` | What the runs need: by path, the SHA-256 of the file's content, as 64 hexadecimal digits in lower case. A path is a plain relative one, of at most 255 bytes between slashes and 800 in all. |
-
-None of these is required: `{}` is a job. Slaim makes one job of its own for a key and
-puts the runs in it, as long as you use that key: `name`, `intent` and `constraints`
-are taken from the first answer that has it. Once a day has passed without a new run
-and all runs are reported, Slaim closes the job. If the key comes again after that, or
-after somebody closed or cancelled the job in Slaim, Slaim makes a new one.
-
-About `files`:
-
-- List all files that the runs of the answer need, every time. Slaim asks you
-  only for those that its job does not have yet, with
-  [`artifacts`](#artifacts-give-me-a-file).
-- Within a job, a file cannot change: the same path always has the same
-  SHA-256. For a new version of a program use a new job key.
-- Two paths of a job must not differ only in upper and lower case, or in how Unicode
-  writes a letter such as é, which macOS does not tell apart. And none can be a directory
-  of another.
+The answer has one field, `runs`, which is required: a list of runs of this job, at most
+`max`. If you have none: `{ "runs": [] }`.
 
 A run:
 
 | Field | Meaning |
 | --- | --- |
-| `id` | Required. Any text of 1 to 200 characters; a UUID is a good choice. Never use one again, not even for the same task. |
-| `job` | Required. A key of `jobs`. |
+| `id` | Required. A UUID is a good choice. Never use one again, not even for the same task. |
 | `command` | Required, and not empty. Shell text, which `/bin/sh` runs in a directory of its own. |
 | `resources` | Required. What the run needs: `{ "cores": 1, "memoryMb": 500 }`, and if you like `"gpus"` and `"diskMb"`, which are 0 otherwise. `cores` and `memoryMb` are above 0 and may be fractions, `gpus` is a whole number. |
 | `inputs` | The files to put in the run's directory before it starts: by the name there, the path in the job's `files`. In the path, `{os}` and `{arch}` stand for those of the machine, with the values above. Without `inputs` the directory is empty. |
 | `results` | The names of up to 100 files that you want back, as plain relative paths in the run's directory. `stdout` and `stderr` are files too: what the command printed. |
 | `env` | Environment variables, `{ "SEED": "7" }`. A name has letters, digits and `_`, and does not begin with a digit. A value is text, also if it is a number: `"7"`, not `7`. |
 | `estimateMinutes` | How long the run takes, if you can tell; above 0. It helps Slaim to plan. Nothing ends a run for its time, except where Slaim uses another scheduler, Slurm: there it is stopped after three times as long (an hour at least, and at most what Slurm allows) and started again with the longest time allowed, unless Slaim's policy agent decides on other times. Slaim does not put a run there whose estimate is above that longest time. |
+| `job` | The id of its job. You need not give it, and Slaim does not look at it: it has asked for runs of this job. |
 
 A name in `inputs` is a plain relative path, of at most 255 bytes between slashes and
 1000 in all. `stdout`, `stderr` and `.slaim` are taken, in any case and also as
@@ -230,17 +284,18 @@ If something is wrong, it depends on what, how much Slaim leaves out:
 
 | What is wrong | What Slaim does |
 | --- | --- |
-| The answer as a whole: it is no JSON object, `runs` is not a list or `jobs` no object, there are more than `max` runs, or one of them has no valid `id` or no `job`. | It takes **nothing** of the answer, and shows the user why. It cannot tell you: it reports none of these runs and does not renew them, so their leases end. The call has failed. |
-| A run's job: `jobs` has nothing under its key, or something wrong; or one of its files cannot be had, has another checksum, or had another one before. | It reports **all runs of this job** in the answer as `refused`, also those that do not need that file. |
+| The answer to `jobs` as a whole: it is no JSON object, `jobs` is not a list, or one of them has no valid `id`, `state` or `waiting`. | It takes **nothing** of the answer, and shows the user why. The call has failed. |
+| The answer to `claim` as a whole: it is no JSON object, `runs` is not a list, there are more than `max`, or one of them has no valid `id`. | It takes **nothing** of the answer, and shows the user why. The call has failed. Slaim asks you then which runs you have given it, and reports them as `lost`: see [runs](#runs-which-are-mine). |
+| Another field of the job; or one of its files cannot be had, has another checksum, or had another one before. | It reports **all runs** in the answer to `claim` as `refused`, also those that do not need that file. |
 | A run by itself: any other field. | It reports **this run** as `refused`, and takes the others. |
 
 A field that Slaim does not know, in a job or a run, is wrong too, so that a typing
 mistake does not go unnoticed. The `error` in the report says which one it is. After a
 refusal Slaim waits for a minute before it asks for more.
 
-If a call fails or finds nothing, Slaim asks again after 1 minute, then 2, 4, and
-then every 5 minutes. It does not ask for work while enough of it waits, and also not
-while `renew` is due or fails.
+If a call fails, or no job has anything to give, Slaim asks again after 1 minute, then 2,
+4, and then every 5 minutes. It does not ask for work while enough of it waits, and also
+not while `renew` is due or fails.
 
 ### artifacts: give me a file
 
@@ -255,7 +310,7 @@ Slaim wants the file. The request has no body.
 | 301, 302, 303, 307 or 308, with a `Location` | It asks there, and follows up to five redirects in a row. So the file can be somewhere else. Each must lead to a public `https` address. If that is below your base address, Slaim sends the token along; to others it does not. |
 | 404 if you do not have the file; any other status, or no answer | It asks again after 5 seconds, and once more after another 30. |
 
-Without the right file, Slaim refuses all runs of the job in that answer to `claim`, and
+Without the right file, Slaim refuses all runs in that answer to `claim`, and
 their reports say why.
 
 - Send the file as it is. Slaim does not ask for compression and does not undo any: a
@@ -268,41 +323,72 @@ their reports say why.
 
 ### renew: these are still mine
 
-`POST <base>/renew`, every 15 minutes, for all runs that Slaim has and has not
-reported.
+`POST <base>/jobs/<job>/renew`, every 5 minutes, for each job of which Slaim has runs
+that it has not reported.
 
 | Field of the request | Meaning |
 | --- | --- |
 | `leaseSeconds` | For how long from now to promise the runs to Slaim: 2700. |
-| `runs` | The runs: the `id` of each, and its `state`, `waiting` or `running`. A run that has ended but is not reported yet counts as running. |
+| `waiting` | How many of them wait for a machine. |
+| `running` | How many of them run. One that has ended but is not reported yet counts as running. |
 
-The list of runs can be empty. So Slaim asks when a user adds your service, gives it
-another token or checks it, to see whether address and token are right, and after a
-report that you did not take. Answer as always: `{ "gone": [] }`.
+It holds for **all** runs of this job that you gave to this token and that are still
+Slaim's. They have one lease together, so you write one row, however many they are.
+You may show the two numbers to your users. You need not check them: Slaim does that.
 
-The answer has one field, `gone`, which is required: a list of the ids of those runs
-that are not Slaim's any more, because you have marked them as lost, because you do not
-want them any more, or because you do not know them. Slaim cancels them and does not
-report them. This is also how you cancel a run. More ids than there are in the request
-are an error.
+The answer has one field, `taken`, which is required: how many runs of the job are
+Slaim's, as you see it. That is as many as [`runs`](#runs-which-are-mine) would name. If
+Slaim has as many, all is well. If not, it asks for `runs` to see which they are. It allows
+for reports that are on their way. If you know nothing of the job, answer
+`{ "taken": 0 }`.
+
+**To cancel a run**, count it no more, and do not name it in `runs`. Slaim then finds out at
+the next renewal, cancels it, and does not report it. **To cancel a job**, give its `state`
+as `cancelled` in [`jobs`](#jobs-what-is-there-to-do).
 
 If a call fails, Slaim asks again after 1 minute, then 2, 4, and then every 5
-minutes. So your service can be away for half an hour before the first lease is over.
+minutes. So your service can be away for 40 minutes before the first lease is over.
 
-**When a lease is over**, Slaim goes on with the run all the same: only `gone` ends it.
-If your service was away for an hour, the work of that hour need not be lost. The run is
-Slaim's until you mark it as lost, and the place to do that is the beginning of `claim`.
-Until then, take a late renewal like any other, and a late report, too. Slaim does its
-part: after an interruption, on whichever side, it renews what it has before it asks
-for more work.
+**When a lease is over**, Slaim goes on with the runs all the same: they end only when you
+count them no more. If your service was away for an hour, the work of that hour need not be
+lost. The runs are Slaim's until you mark them as lost, and the place to do that is the
+beginning of `claim`. Until then, take a late renewal like any other, and a late report,
+too. Slaim does its part: after an interruption, on whichever side, it renews what it has
+before it asks for more work.
+
+### runs: which are mine
+
+`GET <base>/jobs/<job>/runs`, and for the pages after the first
+`GET <base>/jobs/<job>/runs?after=<id>`. The request has no body. Slaim asks only if
+`taken` is not what it has, if it did not get a proper answer to a `claim`, or once after
+it was started.
+
+| Field of the answer | Meaning |
+| --- | --- |
+| `runs` | Required. At most 1000 runs, each with its `id`: `[{ "id": "6f1c…" }]`. Slaim ignores other fields. |
+| `next` | Required. The id of the last run in `runs`, if there are more: Slaim asks for the next page with that as `after`. Null on the last page. |
+
+Name the runs of this job that are Slaim's: you gave them to this token, and they are
+neither reported nor lost nor cancelled. Keep to one order, whichever it is, and begin after
+the run that `after` gives, also if that one is over by then.
+
+Once Slaim has all pages, it compares them with what it has:
+
+| | What Slaim does |
+| --- | --- |
+| It has a run that you do not name. | It cancels the run and does not report it. |
+| You name a run that it does not have. | It reports the run as `lost`. Give the work out again, as a new run. |
+
+The second happens if the connection broke before your answer to a `claim` was there: you have
+given out runs that never came to Slaim. They are found at once, and you need not wait for the
+end of their lease.
 
 ### report: this is what came of it
 
-`POST <base>/report`, one call for each run, soon after it ended.
+`POST <base>/runs/<run>/report`, one call for each run, soon after it ended.
 
 | Field of the request | Meaning |
 | --- | --- |
-| `id` | The run. |
 | `outcome` | See below. |
 | `exitCode` | Of the command. Null if it did not run to its end. |
 | `error` | Why the run failed or was refused: for a failed command the last line of its `stderr`, for a refused run what is wrong with it. Null if it `succeeded` or was `cancelled`, or if a failed command wrote nothing there. |
@@ -314,8 +400,9 @@ for more work.
 | `files` | The content of the files that `results` named, by name, as base64. |
 | `missing` | Those that are not in `files`, by name, and why, in words: the command did not write it, it is too large, or its machine is gone. |
 
-All fields are always there. `files` and `missing` together have every name in
-`results`, but nothing for a run that was `cancelled` or `refused`.
+All fields are always there, unless the run is `lost`: then there is only the `outcome`.
+`files` and `missing` together have every name in `results`, but nothing for a run that was
+`cancelled` or `refused`.
 
 | `outcome` | What happened |
 | --- | --- |
@@ -323,6 +410,7 @@ All fields are always there. `files` and `missing` together have every name in
 | `failed` | It ended with another exit code, or could not start, as a file in `inputs` is not among those of the job. Then `exitCode` and `startedAt` are null. |
 | `cancelled` | Somebody cancelled it in Slaim, before it started or while it ran. |
 | `refused` | Slaim did not take the run: see [claim](#claim-give-me-work). |
+| `lost` | Slaim does not have the run, though you named it in [`runs`](#runs-which-are-mine). |
 
 If a machine is lost while it runs a command, or runs short of memory, or if Slurm
 stops the command as its time is up, Slaim starts the command again, and you hear only
@@ -347,7 +435,7 @@ What Slaim does with your answer:
 | --- | --- |
 | 200 to 299 | Done. The body does not matter. |
 | 409 or 410 | The run is not Slaim's any more, as you have marked it as lost or do not want it. Slaim forgets it. The body does not matter. |
-| any other, or no answer | It calls `renew` with no runs. If you answer that as you should, the failure is about this run, e.g. as its report is too large for your host: Slaim reports it again after 1 minute, then 2, 4, 8, and then every 15 minutes, for as long as it takes, and goes on with the others. If not, e.g. as the token is wrong, all reports wait: for 1 minute, then 2, 4, and then every 5 minutes. |
+| any other, or no answer | It asks for `jobs`. If you answer that as you should, the failure is about this run, e.g. as its report is too large for your host: Slaim reports it again after 1 minute, then 2, 4, 8, and then every 15 minutes, for as long as it takes, and goes on with the others. If not, e.g. as the token is wrong, all reports wait: for 1 minute, then 2, 4, and then every 5 minutes. |
 
 ## 3. What your service must do right
 
@@ -355,102 +443,147 @@ What Slaim does with your answer:
    `claim`, and a result before you answer `report`. After your answer Slaim does
    not ask again.
 2. **Take a report twice and count it once.** If your answer gets lost, Slaim reports
-   the run again. The `id` and the `outcome` are the same then, but `files` and `missing`
-   may differ, e.g. if the machine with the files has gone away since. So go by the `id`:
-   if you have stored a report of this run, keep that one and answer 200.
+   the run again. The `outcome` is the same then, but `files` and `missing` may differ,
+   e.g. if the machine with the files has gone away since. So go by the run's id: if you have
+   stored a report of this run, keep that one and answer 200.
 3. **Give a run to one claim only.** Several users can have your service as a
    source, and one of them can ask while you still answer another. Section 4 has
    a query that is safe.
 4. **Never use a run id again.** Slaim takes each id once and ignores it from then
    on.
-5. **Give up on lost runs.** At the beginning of each `claim`, mark all runs as lost
-   whose lease is over. Their tasks can then be given out as new runs, by this claim or
-   a later one. Do not mark them earlier: until then, Slaim may still come back with
-   them, as said under [renew](#renew-these-are-still-mine).
-6. **Then say so.** If Slaim still comes with a run that you have marked as lost, name it
-   in `gone`, and answer its report with 409, also if its task was not given out again
-   yet.
-7. **Limit the tries.** A run that always fails would come back for ever. Count
-   the runs of a task and stop after, say, three. After `cancelled`, do not try
-   again at all: somebody wanted it to stop.
-8. **Keep the files.** Have a file ready until all tasks that need it are over, also if
+5. **Count what you would name.** `taken` is the number of runs that `runs` names, by the
+   same condition. Otherwise Slaim reads the whole list at every renewal.
+6. **Give up on lost runs.** At the beginning of each `claim`, if the lease of the job's
+   runs is over, mark them as lost. Their tasks can then be given out as new runs, by this
+   claim or a later one. Do not mark them earlier: until then, Slaim may still come back with
+   them, as said under [renew](#renew-these-are-still-mine). But count them as `waiting`, so
+   that Slaim claims.
+7. **Then say so.** Count a run that you have marked as lost no more, do not name it, and
+   answer its report with 409, also if its task was not given out again yet. The same goes for
+   a run that you have cancelled.
+8. **Limit the tries.** A run that always fails would come back for ever. Count
+   the runs of a task and stop after, say, three. Leave out those that were lost: that says
+   nothing of the task. After `cancelled`, do not try again at all: somebody wanted it to
+   stop.
+9. **Keep the files.** Have a file ready until all tasks that need it are over, also if
    Slaim has fetched it before: for every new job that Slaim makes, it asks for all of its
    files again.
 
-You need not think about claims whose answer got lost. Slaim never renews those
-runs, so you find them as lost.
-
-## 4. Two tables
+## 4. Three tables
 
 Keep your tasks and their runs apart: a task is what you want done, and a run is one
-try. For Postgres:
+try. The third table has the leases. For Postgres:
 
 ```sql
 CREATE TABLE task (
   id     bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  job    text NOT NULL,                -- the key of its job
+  job    text NOT NULL,                -- the id of its job
   work   jsonb NOT NULL,               -- command, resources, inputs, results
   state  text NOT NULL DEFAULT 'open', -- 'running' while Slaim has a run of it; at last 'done', 'failed' or 'cancelled'
   result jsonb
 );
-CREATE INDEX task_open ON task (id) WHERE state = 'open';
+CREATE INDEX task_open ON task (job, id) WHERE state = 'open';
 
 CREATE TABLE run (
-  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  task        bigint NOT NULL REFERENCES task,
-  state       text NOT NULL DEFAULT 'claimed', -- then the outcome that was reported, or 'lost'
-  lease_until timestamptz NOT NULL,
-  error       text,
-  url         text                             -- the task's page in Slaim
+  id     uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  task   bigint NOT NULL REFERENCES task,
+  holder text NOT NULL,                    -- the user whose token it was given to
+  state  text NOT NULL DEFAULT 'claimed',  -- then the outcome that was reported; or 'lost' or 'cancelled'
+  error  text,
+  url    text                              -- the task's page in Slaim
 );
 CREATE INDEX run_task ON run (task);
-CREATE INDEX run_claimed ON run (lease_until) WHERE state = 'claimed';
+CREATE INDEX run_claimed ON run (id) WHERE state = 'claimed';
+
+CREATE TABLE lease (                       -- of all runs of a job that one user's Slaim has
+  job    text NOT NULL,
+  holder text NOT NULL,
+  until  timestamptz NOT NULL,
+  PRIMARY KEY (job, holder)
+);
 ```
 
-**claim**, in one transaction. First, the runs whose leases have ended:
+In what follows, `$1` is the job and `$2` the user whose token came with the call.
+
+**jobs**: how many runs wait, by job. Those whose lease is over are among them. Add what
+else you know of each job, and the jobs that were cancelled, with `waiting` 0:
 
 ```sql
-WITH lost AS (
-  UPDATE run SET state = 'lost' WHERE state = 'claimed' AND lease_until < now() RETURNING task
-)
-UPDATE task
-SET state = CASE WHEN (SELECT count(*) FROM run WHERE run.task = task.id) < 3 THEN 'open' ELSE 'failed' END
-WHERE id IN (SELECT task FROM lost);
+SELECT task.job, count(*) AS waiting
+FROM task
+LEFT JOIN run ON run.task = task.id AND run.state = 'claimed'
+LEFT JOIN lease ON lease.job = task.job AND lease.holder = run.holder
+WHERE task.state = 'open' OR lease.until < now()
+GROUP BY task.job;
 ```
 
-Then the new runs, with `$1` for `max` and `$2` for `leaseSeconds`. `FOR UPDATE SKIP
-LOCKED` lets claims that come at the same time take different tasks, without
-waiting for each other:
+**claim**, in one transaction. First, lock the job's leases: a `renew` that comes at the same
+time waits, and then does not count what is lost by now. Then the runs of this job whose
+leases have ended, whoever had them:
+
+```sql
+SELECT FROM lease WHERE job = $1 ORDER BY holder FOR UPDATE;
+
+WITH lost AS (
+  UPDATE run SET state = 'lost' FROM task, lease
+  WHERE run.state = 'claimed' AND task.id = run.task AND task.job = $1
+    AND lease.job = task.job AND lease.holder = run.holder AND lease.until < now()
+  RETURNING run.task
+)
+UPDATE task SET state = 'open' WHERE id IN (SELECT task FROM lost);
+```
+
+Then the new runs, with `$3` for `max`. `FOR UPDATE SKIP LOCKED` lets claims that come
+at the same time take different tasks, without waiting for each other:
 
 ```sql
 WITH open AS MATERIALIZED (
-  SELECT id FROM task WHERE state = 'open' ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED
+  SELECT id FROM task WHERE state = 'open' AND job = $1 ORDER BY id LIMIT $3 FOR UPDATE SKIP LOCKED
 ), picked AS (
-  UPDATE task SET state = 'running' FROM open WHERE task.id = open.id RETURNING task.id, task.job, task.work
+  UPDATE task SET state = 'running' FROM open WHERE task.id = open.id RETURNING task.id, task.work
 ), started AS (
-  INSERT INTO run (task, lease_until) SELECT id, now() + make_interval(secs => $2) FROM picked RETURNING id, task
+  INSERT INTO run (task, holder) SELECT id, $2 FROM picked RETURNING id, task
 )
-SELECT started.id, picked.job, picked.work FROM started JOIN picked ON picked.id = started.task;
+SELECT started.id, picked.work FROM started JOIN picked ON picked.id = started.task;
 ```
 
-**renew**, with the ids as `$1`. Those that do not come back are `gone`. This also keeps
+And last the lease, with `$3` for `leaseSeconds`:
+
+```sql
+INSERT INTO lease (job, holder, until) VALUES ($1, $2, now() + make_interval(secs => $3))
+ON CONFLICT (job, holder) DO UPDATE SET until = excluded.until;
+```
+
+**renew**: the same lease once more, and then the number for `taken`. This also keeps
 runs whose lease is over, if `claim` has not marked them as lost yet:
 
 ```sql
-UPDATE run SET lease_until = now() + make_interval(secs => $2)
-WHERE id = ANY ($1::uuid[]) AND state = 'claimed' RETURNING id;
+SELECT count(*) AS taken FROM run JOIN task ON task.id = run.task
+WHERE task.job = $1 AND run.holder = $2 AND run.state = 'claimed';
 ```
 
-**report**, in one transaction. If this gives no row, the run was reported before, or
-is not Slaim's any more. Look at its `state`: answer 200 if it is `$2`, else 409.
+**runs**, with `$3` for `after`, which is null on the first page. If there are 1000 rows,
+`next` is the id of the last one, and otherwise null:
+
+```sql
+SELECT run.id FROM run JOIN task ON task.id = run.task
+WHERE task.job = $1 AND run.holder = $2 AND run.state = 'claimed' AND ($3::uuid IS NULL OR run.id > $3)
+ORDER BY run.id LIMIT 1000;
+```
+
+**report**, in one transaction, with `$1` for the run and `$2` for the outcome. If this
+gives no row, the run was reported before, or is not Slaim's any more. Look at its `state`:
+answer 200 if it is `$2`, else 409.
 
 ```sql
 UPDATE run SET state = $2, error = $3, url = $4 WHERE id = $1 AND state = 'claimed' RETURNING task;
 ```
 
 If there is a row, set the `state` and the `result` of that task: `done` if the run
-succeeded and no result is `missing`, `cancelled` if it was cancelled, and otherwise
-`open` or `failed`, as for lost runs.
+succeeded and no result is `missing`, `cancelled` if it was cancelled, `open` if it was
+lost, and otherwise `open` or, if it was tried often enough, `failed`.
+
+**To cancel** a task, set its `state` and that of its `claimed` run to `cancelled`.
 
 ## 5. Safety
 
@@ -459,7 +592,9 @@ succeeded and no result is `missing`, `cancelled` if it was cancelled, and other
   that side well. Do not let it be filled from outside, e.g. by pull requests from
   forks, or by a form on a public page that takes a command.
 - **The token is a password.** Make it long and random, e.g. with
-  `openssl rand -hex 32`, and give each Slaim user one of their own. Slaim needs at
+  `openssl rand -hex 32`, and give each Slaim user one of their own, and each Slaim another
+  one: by the token you tell apart whose a run is, and a Slaim reports as lost what you name
+  and it does not have. Slaim needs at
   least 8 characters without spaces, quotes and backslashes. It sends the token only
   to addresses below your base address and never shows it again.
 - **The checksums guard the files.** Slaim takes no file that has another SHA-256 than
@@ -481,26 +616,31 @@ example, which runs with Node.js 24 and needs nothing else:
     TOKEN=a-long-random-secret node examples/task-source.ts
 
     BASE=http://127.0.0.1:8421
-    call() { curl -sS -w '\n%{http_code}\n' -H "Authorization: Bearer a-long-random-secret" -H "Content-Type: application/json" -d "$2" "$BASE/$1"; }
+    get() { curl -sS -w '\n%{http_code}\n' -H "Authorization: Bearer a-long-random-secret" "$BASE/$1"; }
+    post() { curl -sS -w '\n%{http_code}\n' -H "Authorization: Bearer a-long-random-secret" -H "Content-Type: application/json" -d "$2" "$BASE/$1"; }
 
-    call renew '{"leaseSeconds": 2700, "runs": []}'   # 200, and nothing is gone
-    call claim '{"max": 1, "leaseSeconds": 2700}'     # a run; its id is ID in what follows, and SHA256 is that of its job's file
+    get jobs                                                                   # 200, and a job; its id is JOB in what follows, and SHA256 is that of its file
+    post jobs/JOB/claim '{"max": 1, "leaseSeconds": 2700}'                     # a run; its id is RUN
     curl -sS -H "Authorization: Bearer a-long-random-secret" "$BASE/artifacts/SHA256" | openssl dgst -sha256   # the same again
-    call renew '{"leaseSeconds": 2700, "runs": [{"id": "ID", "state": "running"}]}'
-    call report '{"id": "ID", "outcome": "succeeded", "exitCode": 0, "error": null, "startedAt": 1798452000000, "finishedAt": 1798452093000, "peakMemoryMb": 10, "machine": "m1", "url": null, "files": {"result.json": "e30="}, "missing": {}}'
+    post jobs/JOB/renew '{"leaseSeconds": 2700, "waiting": 0, "running": 1}'   # taken is 1
+    get jobs/JOB/runs                                                          # the run, and next is null
+    post runs/RUN/report '{"outcome": "succeeded", "exitCode": 0, "error": null, "startedAt": 1798452000000, "finishedAt": 1798452093000, "peakMemoryMb": 10, "machine": "m1", "url": null, "files": {"result.json": "e30="}, "missing": {}}'
 
 Send the report a second time: the answer must be 200 again, and nothing may be
-counted twice. Then renew that run: it must be in `gone`. Try a wrong token: 401.
+counted twice. Then renew once more: `taken` must be 0. Claim another run and report
+`{"outcome": "lost"}` of it: the next claim must give its work again, with another id. Try a
+wrong token: 401.
 
 Then log in to Slaim, open **Account**, and choose **Add source** under "Task
-sources". Enter a name, the base address and the token. Slaim calls `renew` with no runs
+sources". Enter a name, the base address and the token. Slaim asks for `jobs`
 at once and adds the source only if the answer is right; if not, it says why. It does not
 try the other calls then. From then on the page shows:
 
 - when your service last answered, and how many of its runs wait, run, or have ended and
   are not reported yet;
-- for `claim`, `renew` and `report`, why the last one failed, if it did. **Check now** tries
-  again without waiting for a pause to end;
+- for `claim`, `renew` and `report`, why the last one failed, if it did. To `claim` and
+  `renew` belongs that Slaim asks for `jobs` first, and to `renew` also `runs`. **Check now**
+  tries again without waiting for a pause to end;
 - **Pause**: Slaim takes nothing new, and finishes and reports what it has;
 - **Remove**: Slaim cancels what it has not finished, and begins no more calls to you:
   what has ended and is not reported yet is never reported. The leases of all those
@@ -528,3 +668,21 @@ it also takes `http` addresses, and those of your own network.
   wants more and your service answers.
 - You are not told which machines are free. If runs need a certain kind, say so in the
   job's `constraints`.
+
+## 8. Coming from the older API
+
+Before version 0.2, Slaim made four calls. Slaim now speaks only the API on this page. If
+your service still has the older one, Slaim says so where it shows what is wrong with the
+source.
+
+| Before | Now |
+| --- | --- |
+| `POST <base>/claim`, for runs of any job, with the `jobs` in the answer | `GET <base>/jobs`, and then `POST <base>/jobs/<job>/claim` for runs of one job |
+| `POST <base>/renew`, with all runs; you answered which are `gone` | `POST <base>/jobs/<job>/renew`, with their number; you answer with yours, and if it is another one, `GET <base>/jobs/<job>/runs` tells which they are |
+| `POST <base>/report`, with the `id` in the body | `POST <base>/runs/<run>/report`; the `outcome` can also be `lost` |
+| `GET <base>/artifacts/<sha256>` | the same |
+
+Let your service answer both first. Then upgrade Slaim, and take the older calls out after
+that. Slaim goes on with the runs that it has, under the same ids of runs and jobs, and
+renews them at once. So a run that came by the older `claim` must be counted and named as
+well, and is not lost before the lease is over that it got there.

@@ -59,20 +59,26 @@ const sources = new Sources({
   publicUrl: "http://head.test", anywhere: true, killsWaiting() {},
 });
 const seen = new Set<string>();
+/** The run that a call reports, by its path. */
+const reported = (path: string) => /^\/runs\/(\w+)\/report$/.exec(path)?.[1];
 const server = createServer(async (req, res) => {
-  const body = JSON.parse(await text(req));
-  if (req.url === "/renew") return void res.end('{"gone":[]}');
-  assert.equal(req.url, "/report");
+  const sent = await text(req);
+  if (req.url === "/jobs") return void res.end('{"jobs":[]}');
+  if (req.url === "/jobs/example/renew") return void res.end(JSON.stringify({ taken: count - seen.size }));
+  const id = reported(req.url!);
+  assert(id);
+  const body = JSON.parse(sent);
   assert.deepEqual(body.missing, {});
-  assert.equal(Buffer.from(body.files["result.json"], "base64").toString(), JSON.stringify({ id: body.id }));
-  assert(!seen.has(body.id));
-  seen.add(body.id);
+  assert.equal(Buffer.from(body.files["result.json"], "base64").toString(), JSON.stringify({ id }));
+  assert(!seen.has(id));
+  seen.add(id);
   res.end();
 });
 const send = Outside.prototype.send;
 Outside.prototype.send = async function (url, options) {
-  if (url.pathname !== "/report") return send.call(this, url, options);
-  const s = samples.get(JSON.parse(options.body!).id)!;
+  const id = reported(url.pathname);
+  if (!id) return send.call(this, url, options);
+  const s = samples.get(id)!;
   s.send = now();
   const response = await send.call(this, url, options);
   s.ack = now();

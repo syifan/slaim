@@ -56,7 +56,7 @@ function Source({ source }: { source: TaskSource }) {
   const path = `${SOURCES}/${source.id}`;
   const check = useAction({
     run: () => api<TaskSource>("POST", `${path}/check`),
-    // It is asked for a renewal; what else had failed is not known to be mended before it is tried again, which slaim now does.
+    // It is asked for its jobs, and how that went is kept with the renewals; what else had failed is not known to be mended before it is tried again, which slaim now does.
     success: ({ errors }) =>
       errors.renew ? `“${name}” does not work: see why below` : Object.keys(errors).length > 0 ? `“${name}” answers: Slaim now tries again what had failed` : `“${name}” answers as it should`,
     invalidates: CHANGED,
@@ -124,7 +124,7 @@ export function TaskSources() {
       {adding ? (
         <>
           <Text size="sm">
-            The service must answer four calls: <a href="/task-sources.md" target="_blank" rel="noreferrer">how to write one</a>. Whoever can put work into it runs programs as you, on every machine that you can use.
+            The service must answer six calls: <a href="/task-sources.md" target="_blank" rel="noreferrer">how to write one</a>. Whoever can put work into it runs programs as you, on every machine that you can use.
           </Text>
           <SourceForm onClose={() => setAdding(false)} />
         </>

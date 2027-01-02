@@ -775,6 +775,11 @@ export function createApi(ctx: ApiContext): Hono<Env> {
     return source;
   };
   const sourceView = ({ id, user }: Pick<Source, "id" | "user">) => sources.views(user).find((s) => s.id === id);
+  /** Each of two with one token would find the other's runs in the service's lists, and report them as lost. */
+  const requireSingle = ({ id, url, token }: Pick<Source, "url" | "token"> & { id?: number }) => {
+    if (store.listSources().some((s) => s.id !== id && s.url === url && s.token === token))
+      throw new HTTPException(409, { message: "there is a task source with this address and token already: each needs a token of its own" });
+  };
   const requireAnswer = async (source: Pick<Source, "url" | "token">) => {
     const error = await sources.check(source);
     if (error !== null) throw new HTTPException(400, { message: `the service at ${source.url} does not work as a task source: ${error}` });
@@ -791,18 +796,22 @@ export function createApi(ctx: ApiContext): Hono<Env> {
       throw new HTTPException(400, { message: `url: ${(e as Error).message}` });
     }
     await requireAnswer({ url, token });
+    requireSingle({ url, token });
     const user = c.get("user").login;
     return c.json(sourceView({ id: store.addSource({ user, name, url, token }), user }), 201);
   });
   app.put("/api/sources/:id", async (c) => {
     const { url } = ownSource(c);
     const changes = parse(sourceSchema.partial(), await json(c));
-    if (changes.token !== undefined) await requireAnswer({ url, token: changes.token });
+    if (changes.token !== undefined) {
+      await requireAnswer({ url, token: changes.token });
+      requireSingle({ id: ownSource(c).id, url, token: changes.token });
+    }
     // It may have changed, or be gone, since it was asked.
     store.updateSource({ ...ownSource(c), ...changes });
     return c.json(sourceView(ownSource(c)));
   });
-  /** Asks the source for nothing, to see whether it answers, and tries again at once what had failed. */
+  /** Asks the source for its jobs, to see whether it answers, and tries again at once what had failed. */
   app.post("/api/sources/:id/check", async (c) => {
     await sources.checkNow(ownSource(c));
     return c.json(sourceView(ownSource(c)));

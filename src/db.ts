@@ -514,7 +514,7 @@ export interface SlurmAccount {
   account: string | null;
 }
 
-/** What slaim asks of a task source all the time: work, more time for what it has, and to take what came of it. It also asks for the files of the work, but only once a run needs them. */
+/** What slaim wants of a task source all the time: work, to keep what it has, and to tell what came of it. Each takes one or more calls. It also asks for the files of the work, but only once a run needs them. */
 export type SourceCall = "claim" | "renew" | "report";
 
 /** A service from which slaim fetches work for a user (see sources.ts). */
@@ -529,7 +529,7 @@ export interface Source {
   paused: boolean;
   /** When it last answered a call as it should; null: never. */
   contactAt: number | null;
-  /** Why the last call of a kind failed, for those that did. Why a file could not be had is only told to the source, with the run that it was for. */
+  /** Why it last failed, for what did. Why a file could not be had is only told to the source, with the run that it was for. */
   errors: Partial<Record<SourceCall, string>>;
   createdAt: number;
 }
@@ -539,6 +539,8 @@ export interface SourceRun {
   id: number;
   /** The source's name for it. */
   runId: string;
+  /** The source's name for the job that it is from; null for a refused run. */
+  job: string | null;
   /** Null for one that slaim refused, as `refusal` says. */
   taskId: number | null;
   refusal: string | null;
@@ -2341,7 +2343,7 @@ export class Store {
     this.run("DELETE FROM sources WHERE id = ?", id);
   }
 
-  /** How a call to it went; `error` null: well. */
+  /** How it went with what slaim wants of it; `error` null: well. */
   noteSourceCall(id: number, call: SourceCall, error: string | null): void {
     if (error === null) this.run("UPDATE sources SET contactAt = ?, errors = json_remove(errors, '$.' || ?) WHERE id = ?", Date.now(), call, id);
     else this.run("UPDATE sources SET errors = json_set(errors, '$.' || ?, ?) WHERE id = ?", call, error, id);
@@ -2412,7 +2414,8 @@ export class Store {
   /** The runs of a source that are not settled, the oldest first; with `ended` only those whose end it can be told. */
   openSourceRuns(sourceId: number, { ended = false } = {}): SourceRun[] {
     return this.all<Row>(
-      `SELECT r.id, r.runId, r.taskId, r.refusal, r.results, t.state FROM source_runs r LEFT JOIN tasks t ON t.id = r.taskId
+      `SELECT r.id, r.runId, s.key AS job, r.taskId, r.refusal, r.results, t.state
+       FROM source_runs r LEFT JOIN tasks t ON t.id = r.taskId LEFT JOIN source_jobs s ON s.jobId = t.jobId
        WHERE r.sourceId = ? AND r.settledAt IS NULL ${ended ? `AND (r.taskId IS NULL OR t.state NOT IN ${LIVE})` : ""} ORDER BY r.id`,
       sourceId,
     ).map((r) => ({ ...(r as unknown as SourceRun), results: JSON.parse(r.results as string) }));
